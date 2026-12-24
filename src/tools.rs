@@ -23,6 +23,7 @@ icon_assets!(
         Globe,
         ListTodo,
         MessageCircleQuestionMark,
+        Paperclip,
         Pencil,
         Search,
         Target,
@@ -96,7 +97,12 @@ mod tests {
             "task",
             "mcp_other_tool",
         ];
-        for icon in tools.map(|tool| look(tool).0).into_iter().chain([THINKING]) {
+        for icon in tools.map(|tool| look(tool).0).into_iter().chain([
+            THINKING,
+            IconName::Bookmark,
+            IconName::Paperclip,
+            IconName::ArrowUp,
+        ]) {
             assert!(Icons.load(&icon.path()).unwrap().is_some(), "{icon:?}");
         }
         assert_eq!(look("mcp_other_tool").1, "mcp other tool");

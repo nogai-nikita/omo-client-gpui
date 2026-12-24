@@ -30,14 +30,33 @@ pub fn window_bar(window: &Window, cx: &App) -> Option<impl IntoElement + use<>>
     })
 }
 
-fn section(title: &'static str, aside: Option<AnyElement>) -> Div {
-    v_flex().gap_1().child(
+fn section(title: &'static str, aside: Option<AnyElement>, cx: &App) -> Div {
+    v_flex().gap_2().child(
         h_flex()
             .justify_between()
             .gap_2()
-            .child(div().font_semibold().child(title))
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_xs()
+            .child(div().font_semibold().child(title.to_uppercase()))
             .children(aside),
     )
+}
+
+fn meter(progress: Progress, cx: &App) -> Div {
+    let background = cx.theme().sidebar;
+    div()
+        .relative()
+        .w_full()
+        .child(progress.small().rounded_none())
+        .children((1..40).map(|tick| {
+            div()
+                .absolute()
+                .top_0()
+                .left(relative(tick as f32 / 40.))
+                .h_full()
+                .w(px(2.))
+                .bg(background)
+        }))
 }
 
 /// The color of a meter, and of its text if that needs attention.
@@ -135,9 +154,8 @@ impl ThreadView {
             Some(name.to_string_lossy().into_owned())
         });
         let git = self.git.as_ref().map(|git| match git.changed {
-            0 => format!("{} · no changes", git.branch),
-            1 => format!("{} · 1 changed file", git.branch),
-            changed => format!("{} · {changed} changed files", git.branch),
+            0 => format!("{} · clean", git.branch),
+            changed => format!("{} · {changed} changed", git.branch),
         });
         // On Windows, the window buttons take the end of this row.
         let (name_width, end) = if cfg!(windows) {
@@ -166,6 +184,7 @@ impl ThreadView {
                     .children(git.map(|git| {
                         div()
                             .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
                             .text_color(cx.theme().muted_foreground)
                             .truncate()
                             .child(git)
@@ -217,13 +236,15 @@ impl ThreadView {
         let (bar, color) = colors(self.usage.level(), cx);
         let ready = self.phase == Phase::Ready;
         let size = div().text_color(color).child(self.usage.context());
-        section("Context", Some(size.into_any_element()))
+        section("Context", Some(size.into_any_element()), cx)
             .gap_2()
-            .child(
+            .child(meter(
                 Progress::new("context-bar")
+                    .accessibility_label("Context used")
                     .value(self.usage.percent().unwrap_or_default() as f32)
                     .color(bar),
-            )
+                cx,
+            ))
             .children(self.usage.totals().map(|totals| {
                 div()
                     .text_xs()
@@ -288,7 +309,7 @@ impl ThreadView {
                 cx.notify();
             }));
         Some(
-            section("Goal", Some(status.into_any_element()))
+            section("Goal", Some(status.into_any_element()), cx)
                 .child(text)
                 .child(
                     h_flex()
@@ -359,7 +380,7 @@ impl ThreadView {
         });
         let list = v_flex().gap_2().children(phases);
         let count = div().text_color(muted).child(format!("{done}/{total}"));
-        let section = section("To-do", Some(count.into_any_element())).child(list);
+        let section = section("To-do", Some(count.into_any_element()), cx).child(list);
         let toggle = (done > 0).then(|| {
             let label = if self.show_todos {
                 "Hide done tasks"
@@ -441,7 +462,7 @@ impl ThreadView {
             })
         });
         Some(
-            section("Subagents", Some(count))
+            section("Subagents", Some(count), cx)
                 .child(rows)
                 .children(toggle),
         )
@@ -468,7 +489,7 @@ impl ThreadView {
                     })),
             )
         });
-        Some(section("In the background", None).child(v_flex().gap_2().children(rows)))
+        Some(section("In the background", None, cx).child(v_flex().gap_2().children(rows)))
     }
 
     /// What is used of the subscriptions. It counts for all threads.
@@ -493,40 +514,38 @@ impl ThreadView {
             let limits = self.usage.limits(provider).into_iter();
             limits.map(move |limit| (usage::provider_name(provider), limit))
         });
-        let rows: Vec<_> = limits
-            .enumerate()
-            .map(|(ix, (name, limit))| {
-                let (bar, color) = colors(Level::of(limit.percent), cx);
-                let bar = Progress::new(("limit", ix))
-                    .value(limit.percent as f32)
-                    .color(bar);
-                h_flex()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(
-                        div()
-                            .w(rems(4.375))
-                            .flex_none()
-                            .truncate()
-                            .child(format!("{name} {}", limit.label)),
-                    )
-                    .child(div().flex_1().min_w_0().child(bar))
-                    .child(
-                        div()
-                            .w(rems(2.))
-                            .flex_none()
-                            .text_right()
-                            .text_color(color)
-                            .child(format!("{:.0}%", limit.percent)),
-                    )
-                    .children(
-                        limit
-                            .resets
-                            .map(|time| div().flex_none().child(format!("until {time}"))),
-                    )
-            })
-            .collect();
+        let rows: Vec<_> =
+            limits
+                .enumerate()
+                .map(|(ix, (name, limit))| {
+                    let (bar, color) = colors(Level::of(limit.percent), cx);
+                    let label = format!("{name} {}", limit.label);
+                    let bar = Progress::new(("limit", ix))
+                        .accessibility_label(label.clone())
+                        .value(limit.percent as f32)
+                        .color(bar);
+                    v_flex()
+                        .gap_1()
+                        .text_xs()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().min_w_0().truncate().child(label))
+                                .children(limit.resets.map(|time| {
+                                    div().text_color(muted).child(format!("until {time}"))
+                                }))
+                                .child(
+                                    div()
+                                        .ml_auto()
+                                        .flex_none()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(color)
+                                        .child(format!("{:.0}%", limit.percent)),
+                                ),
+                        )
+                        .child(meter(bar, cx))
+                })
+                .collect();
         // The engine can't read the limits of every kind of account.
         let unknown = accounts::PROVIDERS.iter().filter(|provider| {
             self.signed_in.contains(**provider) && self.usage.limits(provider).is_empty()
@@ -538,7 +557,7 @@ impl ThreadView {
                 .text_color(muted)
                 .child(format!("{name}: signed in, limits not available"))
         });
-        section("Limits used", Some(sign_in.into_any_element()))
+        section("Limits used", Some(sign_in.into_any_element()), cx)
             .children(rows)
             .children(unknown)
     }

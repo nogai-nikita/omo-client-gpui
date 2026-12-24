@@ -13,6 +13,7 @@ use gpui_kit::{
     ParentElement as _, PathPromptOptions, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification, Task,
     UniformListScrollHandle, Window, actions,
+    base::StyledExt as _,
     component::{
         ActiveTheme as _, Sizable as _, TitleBar,
         button::{Button, ButtonVariants as _},
@@ -709,11 +710,22 @@ impl Workspace {
             .when(highlighted, |row| {
                 row.pr(space).border_1().border_color(theme.ring)
             })
-            .when(selected, |row| row.bg(theme.secondary))
+            .when(selected, |row| {
+                row.bg(theme.secondary).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .h_full()
+                        .w(px(2.))
+                        .bg(theme.foreground),
+                )
+            })
             .child(
                 div()
                     .text_sm()
                     .truncate()
+                    .when(selected, |title| title.font_semibold())
                     .when(unread, |title| title.font_weight(FontWeight::BOLD))
                     .child(thread.title.clone()),
             )
@@ -722,7 +734,15 @@ impl Workspace {
                     .gap_2()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(div().min_w_0().truncate().child(details))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .when(found.is_none(), |text| {
+                                text.font_family(theme.mono_font_family.clone())
+                            })
+                            .child(details),
+                    )
                     .children(
                         status.map(|status| div().flex_none().text_color(color).child(status)),
                     ),
@@ -835,7 +855,7 @@ impl Render for Workspace {
                             .child(h_flex().gap_2().when(cfg!(windows), |brand| {
                                 brand
                                     .child(img(LOGO.clone()).size(rems(1.25)))
-                                    .child("Vellkite")
+                                    .child(div().font_semibold().child("Vellkite"))
                             }))
                             .child(self.render_new_thread(cx)),
                     )

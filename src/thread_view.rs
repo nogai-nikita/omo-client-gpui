@@ -984,8 +984,10 @@ impl ThreadView {
         let view = cx.entity();
         Button::new("prompts")
             .ghost()
+            .icon(IconName::Bookmark)
+            .accessibility_label("Prompts")
+            .tooltip("Prompts")
             .when(compact, |button| button.small())
-            .label("Prompts")
             .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, window, cx| {
                 let empty = view.read(cx).input.read(cx).value().trim().is_empty();
                 let saving = view.clone();
@@ -2022,7 +2024,6 @@ impl ThreadView {
                 .w_full()
                 .border_l_2()
                 .border_color(theme.border)
-                .bg(theme.sidebar)
                 .px_3()
                 .text_color(theme.muted_foreground)
         } else {
@@ -2056,11 +2057,12 @@ impl ThreadView {
                 }))
                 .children((!text.is_empty()).then(|| {
                     div()
-                        .max_w(relative(0.75))
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .bg(theme.secondary)
+                        .max_w(relative(0.85))
+                        .pl_4()
+                        .py_1()
+                        .border_l_2()
+                        .border_color(theme.muted_foreground)
+                        .text_size(rems(1.))
                         .child(text.clone())
                 }))
                 .into_any_element(),
@@ -2519,104 +2521,140 @@ impl Render for ThreadView {
                     .children(self.render_suggestions(cx))
                     .child(
                         div()
-                            .capture_action(
-                                cx.listener(|this, _: &MoveDown, _, cx| this.move_pick(true, cx)),
-                            )
-                            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                                this.recall(window, cx);
-                                this.move_pick(false, cx);
-                            }))
-                            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                                if this.pick(window, cx) {
-                                    cx.stop_propagation();
-                                }
-                            }))
-                            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
-                                if !this.suggestions(cx).is_empty() {
-                                    this.unpicked = Some(this.input.read(cx).value().to_string());
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                } else if this.peeking {
-                                    cx.stop_propagation();
-                                    this.peeking = false;
-                                    cx.notify();
-                                } else if this.busy {
-                                    cx.stop_propagation();
-                                    this.stop(cx);
-                                }
-                            }))
+                            .bg(cx.theme().muted)
+                            .border_1()
+                            .border_color(if self.input.focus_handle(cx).is_focused(window) {
+                                cx.theme().ring
+                            } else {
+                                cx.theme().input
+                            })
+                            .rounded_md()
+                            .px_2()
+                            .pb_1()
                             .child(
-                                Textarea::new(&self.input)
-                                    .disabled(self.phase == Phase::Stopped)
-                                    .on_paste(move |item, window, cx| {
-                                        let Some(files) = attachments::from_clipboard(item) else {
-                                            return false;
-                                        };
-                                        paste.update(cx, |this, cx| {
-                                            this.queue_files(files, window, cx)
-                                        });
-                                        true
-                                    }),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_y_1()
-                            .text_color(cx.theme().muted_foreground)
+                                div()
+                                    .px_1()
+                                    .py_3()
+                                    .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                                        this.move_pick(true, cx)
+                                    }))
+                                    .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                                        this.recall(window, cx);
+                                        this.move_pick(false, cx);
+                                    }))
+                                    .capture_action(cx.listener(
+                                        |this, _: &IndentInline, window, cx| {
+                                            if this.pick(window, cx) {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                                        if !this.suggestions(cx).is_empty() {
+                                            this.unpicked =
+                                                Some(this.input.read(cx).value().to_string());
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        } else if this.peeking {
+                                            cx.stop_propagation();
+                                            this.peeking = false;
+                                            cx.notify();
+                                        } else if this.busy {
+                                            cx.stop_propagation();
+                                            this.stop(cx);
+                                        }
+                                    }))
+                                    .child(
+                                        Textarea::new(&self.input)
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .disabled(self.phase == Phase::Stopped)
+                                            .on_paste(move |item, window, cx| {
+                                                let Some(files) = attachments::from_clipboard(item)
+                                                else {
+                                                    return false;
+                                                };
+                                                paste.update(cx, |this, cx| {
+                                                    this.queue_files(files, window, cx)
+                                                });
+                                                true
+                                            }),
+                                    ),
+                            )
                             .child(
                                 h_flex()
-                                    .min_w_0()
+                                    .border_t_1()
+                                    .border_color(cx.theme().border)
+                                    .pt_1()
                                     .flex_wrap()
-                                    .gap_x_2()
                                     .gap_y_1()
-                                    .when(compact, |row| row.gap_x_1())
-                                    .child(self.render_model(compact, cx))
-                                    // A model that can't think only has "off".
-                                    .children(
-                                        (self.thinking_levels.len() > 1)
-                                            .then(|| self.render_thinking(compact, cx)),
-                                    )
-                                    // The open panel shows it.
-                                    .children((!open).then(|| self.render_context(compact, cx)))
-                                    .when(!compact || self.compacting, |row| row.child(status)),
-                            )
-                            .child(
-                                h_flex()
-                                    .ml_auto()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .when(compact, |row| row.gap_1())
-                                    .when(self.busy, |row| {
-                                        row.child(
-                                            Button::new("stop")
-                                                .danger()
-                                                .when(compact, |button| button.small())
-                                                .label("Stop")
-                                                .on_click(
-                                                    cx.listener(|this, _, _, cx| this.stop(cx)),
-                                                ),
-                                        )
-                                    })
-                                    .child(self.render_prompts(compact, cx))
+                                    .text_color(cx.theme().muted_foreground)
                                     .child(
-                                        Button::new("attach")
-                                            .ghost()
-                                            .when(compact, |button| button.small())
-                                            .label("Attach")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.choose_files(window, cx)
-                                            })),
+                                        h_flex()
+                                            .min_w_0()
+                                            .flex_wrap()
+                                            .gap_x_2()
+                                            .gap_y_1()
+                                            .when(compact, |row| row.gap_x_1())
+                                            .child(self.render_model(compact, cx))
+                                            // A model that can't think only has "off".
+                                            .children(
+                                                (self.thinking_levels.len() > 1)
+                                                    .then(|| self.render_thinking(compact, cx)),
+                                            )
+                                            // The open panel shows it.
+                                            .children(
+                                                (!open).then(|| self.render_context(compact, cx)),
+                                            )
+                                            .when(!compact || self.compacting, |row| {
+                                                row.child(status)
+                                            }),
                                     )
                                     .child(
-                                        Button::new("send")
-                                            .primary()
-                                            .when(compact, |button| button.small())
-                                            .label("Send")
-                                            .disabled(!ready || self.reading_file.is_some())
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.submit(window, cx)
-                                            })),
+                                        h_flex()
+                                            .ml_auto()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .when(compact, |row| row.gap_1())
+                                            .when(self.busy, |row| {
+                                                row.child(
+                                                    Button::new("stop")
+                                                        .danger()
+                                                        .when(compact, |button| button.small())
+                                                        .label("Stop")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.stop(cx)
+                                                        })),
+                                                )
+                                            })
+                                            .child(self.render_prompts(compact, cx))
+                                            .child(
+                                                Button::new("attach")
+                                                    .ghost()
+                                                    .when(compact, |button| button.small())
+                                                    .icon(IconName::Paperclip)
+                                                    .tooltip("Attach files")
+                                                    .accessibility_label("Attach files")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.choose_files(window, cx)
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("send")
+                                                    .primary()
+                                                    .when(compact, |button| button.small())
+                                                    .icon(IconName::ArrowUp)
+                                                    .tooltip("Send (Enter)")
+                                                    .accessibility_label("Send")
+                                                    .disabled(!ready || self.reading_file.is_some())
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.submit(window, cx)
+                                                        },
+                                                    )),
+                                            ),
                                     ),
                             ),
                     ),

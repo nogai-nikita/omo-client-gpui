@@ -28,6 +28,9 @@ pub fn follow_system(window: &mut Window, cx: &mut App) {
 fn customize(config: &ThemeConfig, colors: &Value, size: u8) -> Rc<ThemeConfig> {
     let mut changed = serde_json::to_value(config).expect("a theme is plain data");
     changed["font.size"] = size.into();
+    changed["radius"] = 4.into();
+    changed["radius.lg"] = 6.into();
+    changed["shadow"] = false.into();
     changed["mono_font.size"] = (f32::from(size) * CODE_SCALE).into();
     for (name, color) in colors.as_object().into_iter().flatten() {
         changed["colors"][name] = color.clone();

@@ -190,22 +190,28 @@ impl ThreadView {
             .map(|row| disclosure(row, open, cx))
             .w_full()
             .gap_2()
-            .px_3()
-            .py_1()
-            .border_l_2()
-            .border_color(if failed > 0 {
-                danger
-            } else if active {
-                link
-            } else {
-                theme.border
+            .px_1()
+            .py_2()
+            .border_t_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .when(failed > 0 || active, |row| {
+                row.relative().pl_2().child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .h_full()
+                        .w(px(2.))
+                        .bg(if failed > 0 { danger } else { link }),
+                )
             })
-            .bg(theme.sidebar)
             .text_xs()
             .text_color(muted)
             .child(
                 div()
                     .flex_none()
+                    .font_family(theme.mono_font_family.clone())
                     .font_medium()
                     .child(format!("{arrow}  {count} {unit}")),
             )
