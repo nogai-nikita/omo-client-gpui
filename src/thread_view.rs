@@ -9,12 +9,14 @@ use std::{
 
 use anyhow::Result;
 use gpui_kit::{
-    Anchor, AnyElement, App, AppContext as _, Context, Entity, EventEmitter, ExternalPaths,
-    Focusable as _, Image, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
-    PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    StyleRefinement, Styled as _, StyledImage as _, Subscription, Task, Window,
+    Anchor, AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, EventEmitter,
+    ExternalPaths, Focusable as _, Image, InteractiveElement as _, IntoElement, ObjectFit,
+    ParentElement as _, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _, Subscription,
+    Task, Window,
+    assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         clipboard::Clipboard,
         diff::{Diff, DiffFile, DiffState},
@@ -44,7 +46,7 @@ use crate::{
     prompts,
     reveal::Reveal,
     subagents::{self, Subagent},
-    threads,
+    threads, tools,
     transcript::{Changed, Item, Patch, Task as Todo, TaskStatus, ToolStatus, Transcript},
     usage::{self, Level, Usage},
 };
@@ -55,6 +57,9 @@ pub use panel::load as load_panel;
 
 /// The width of the messages and the message box, so that lines stay easy to read.
 const READING_WIDTH: Pixels = px(860.);
+
+/// The space above and below each step, small so that steps in a row read as a group.
+const STEP_SPACE: Pixels = px(1.);
 
 /// Often enough to look continuous, because each bit also fades in.
 const REVEAL_INTERVAL: Duration = Duration::from_millis(30);
@@ -1953,6 +1958,7 @@ impl ThreadView {
                     .tooltip("Copy the reply")
                     .value(text.clone());
                 row.group("reply")
+                    .py_2()
                     .relative()
                     // Leaves room for the button, so it never covers text.
                     .pr(px(48.))
@@ -1965,7 +1971,7 @@ impl ThreadView {
                                 hidden(copy.value(code.code()))
                             }),
                     )
-                    .children(done.then(|| div().absolute().top_0().right_4().child(hidden(copy))))
+                    .children(done.then(|| div().absolute().top_1().right_4().child(hidden(copy))))
                     .into_any_element()
             }
             Item::Thinking(text) => {
@@ -1978,15 +1984,10 @@ impl ThreadView {
                     lines.next()
                 };
                 let line = line.unwrap_or_default().to_string();
-                row.text_sm()
+                row.py(STEP_SPACE)
                     .text_color(theme.muted_foreground)
                     .child(
-                        h_flex()
-                            .id(("thinking-text", ix))
-                            .gap_2()
-                            .cursor_pointer()
-                            .child(div().flex_none().child(if expanded { "▾" } else { "▸" }))
-                            .child(div().flex_none().child("Thinking"))
+                        step(("thinking-text", ix), tools::THINKING, "Thinking")
                             .children((!expanded).then(|| div().min_w_0().truncate().child(line)))
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx))),
                     )
@@ -2008,33 +2009,27 @@ impl ThreadView {
                 images,
                 status,
             } => {
-                let mark = match status {
-                    ToolStatus::Running => "…",
-                    ToolStatus::Done => "✓",
-                    ToolStatus::Failed => "✗",
+                let status = match status {
+                    ToolStatus::Running => Some(("running…", theme.link)),
+                    ToolStatus::Done => None,
+                    ToolStatus::Failed => Some(("failed", theme.danger)),
                 };
+                let (icon, name) = tools::look(name);
                 let expanded = self.expanded.contains(&ix);
                 let diff = self.diffs.get(&ix).cloned().flatten();
                 let show_output = expanded && diff.is_none() && !output.is_empty();
-                row.text_sm()
+                row.py(STEP_SPACE)
                     .text_color(theme.muted_foreground)
                     .child(
-                        h_flex()
-                            .id(("tool", ix))
-                            .gap_2()
-                            .cursor_pointer()
-                            .child(mark)
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_color(theme.foreground)
-                                    .child(name.clone()),
-                            )
+                        step(("tool", ix), icon, name)
                             .child(div().min_w_0().truncate().child(summary.clone()))
                             .children(patch.as_ref().map(|patch| {
                                 div()
                                     .flex_none()
                                     .child(format!("+{} −{}", patch.added, patch.removed))
+                            }))
+                            .children(status.map(|(text, color)| {
+                                div().flex_none().text_color(color).child(text)
                             }))
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx))),
                     )
@@ -2241,6 +2236,16 @@ impl Question {
             selected: BTreeSet::new(),
         }
     }
+}
+
+/// The line of something the agent did on the way to its reply. Selecting it shows more.
+fn step(id: impl Into<ElementId>, icon: IconName, name: impl Into<SharedString>) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .gap_2()
+        .cursor_pointer()
+        .child(Icon::new(icon).size(px(14.)).flex_none())
+        .child(div().flex_none().child(name.into()))
 }
 
 /// Fits a short diff. A long one scrolls inside its box.

@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use gpui_kit::{
-    Div, Global, Hsla,
+    Global, Hsla,
     base::StyledExt as _,
     component::{TitleBar, progress::Progress},
 };

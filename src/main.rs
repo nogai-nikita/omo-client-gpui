@@ -15,6 +15,7 @@ mod subagents;
 mod theme;
 mod thread_view;
 mod threads;
+mod tools;
 mod transcript;
 mod usage;
 mod workspace;
@@ -37,7 +38,7 @@ fn main() -> Result<()> {
     let config = parse_args(std::env::args().skip(1))?;
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(tools::Icons)
         .run(move |cx| {
             gpui_kit::init(cx);
             theme::init(cx);

@@ -597,14 +597,21 @@ fn summarize(args: &Value) -> String {
     let known = [
         "summary",
         "description",
+        "reason",
         "command",
         "file_path",
         "path",
         "pattern",
         "query",
         "url",
+        "objective",
+        "task",
     ];
-    let text = known.iter().find_map(|key| args[key].as_str());
+    let text = known
+        .iter()
+        .find_map(|key| args[key].as_str())
+        .or(args["task"][0].as_str())
+        .or(args["questions"][0]["question"].as_str());
     text.unwrap_or_default()
         .lines()
         .next()
@@ -756,6 +763,18 @@ mod tests {
         };
         let expected = [Item::user("list"), Item::Assistant("Sure".into()), tool];
         assert_eq!(thread.items(), expected);
+    }
+
+    #[test]
+    fn says_what_a_call_does() {
+        let calls = [
+            json!({"command": "str_replace", "reason": "Note the port"}),
+            json!({"op": "done", "task": ["Fix", "Test"]}),
+            json!({"questions": [{"question": "Which one?"}]}),
+            json!({"op": "view"}),
+        ];
+        let expected = ["Note the port", "Fix", "Which one?", ""];
+        assert_eq!(calls.each_ref().map(summarize), expected);
     }
 
     #[test]
