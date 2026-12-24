@@ -71,8 +71,44 @@ impl Transcript {
         });
     }
 
+    /// Builds the thread that ends at `leaf`. Stored entries form a tree, because
+    /// an edited message starts a new branch.
+    pub fn from_entries(entries: &[Value], leaf: Option<&str>) -> Self {
+        let id = |entry: &Value, key: &str| entry[key].as_str().map(str::to_string);
+        let by_id: HashMap<_, _> = entries
+            .iter()
+            .filter_map(|entry| Some((id(entry, "id")?, entry)))
+            .collect();
+        let mut next = leaf
+            .map(str::to_string)
+            .or_else(|| id(entries.last()?, "id"));
+        let mut branch = Vec::new();
+        while let Some(entry) = next.and_then(|id| by_id.get(&id)) {
+            branch.push(*entry);
+            next = id(entry, "parentId");
+        }
+        let mut thread = Self::default();
+        if branch
+            .last()
+            .is_some_and(|oldest| oldest["parentId"].is_string())
+        {
+            thread.push_notice("Older messages are not shown.", false);
+        }
+        for entry in branch.into_iter().rev() {
+            match entry["type"].as_str() {
+                Some("message") => thread.load(std::slice::from_ref(&entry["message"])),
+                Some("custom_message") if entry["display"] == true => {
+                    thread.push_notice(text_of(entry), false);
+                }
+                Some("compaction") => thread.push_notice("The agent compacted its context.", false),
+                _ => {}
+            }
+        }
+        thread
+    }
+
     /// Adds the messages of a stored session.
-    pub fn load(&mut self, messages: &[Value]) {
+    fn load(&mut self, messages: &[Value]) {
         for message in messages {
             match message["role"].as_str() {
                 Some("assistant") => {
@@ -83,9 +119,6 @@ impl Transcript {
                 }
                 Some("toolResult") => {
                     self.finish_tool(&message["toolCallId"], message, &message["isError"]);
-                }
-                Some("compactionSummary") => {
-                    self.push_notice("Earlier messages were compacted and are not shown.", false);
                 }
                 _ => self.start_message(message),
             }
@@ -199,6 +232,9 @@ impl Transcript {
 
     fn start_tool(&mut self, id: &Value, name: &Value, args: &Value) {
         let Some(id) = id.as_str() else { return };
+        if self.tools.contains_key(id) {
+            return;
+        }
         self.tools.insert(id.into(), self.items.len());
         self.items.push(Item::Tool {
             name: name.as_str().unwrap_or("tool").into(),
@@ -364,5 +400,25 @@ mod tests {
         );
         let long = tail(&format!("{}end", "é".repeat(MAX_OUTPUT_CHARS)));
         assert!(long.starts_with('…') && long.ends_with("end"));
+    }
+
+    #[test]
+    fn follows_the_current_branch_of_stored_entries() {
+        let message = |id: &str, parent: Value, text: &str| {
+            json!({"type": "message", "id": id, "parentId": parent,
+                "message": {"role": "user", "content": text}})
+        };
+        let entries = [
+            message("a", json!(null), "first"),
+            message("b", json!("a"), "abandoned"),
+            message("c", json!("a"), "edited"),
+        ];
+        let thread = Transcript::from_entries(&entries, Some("c"));
+        assert_eq!(
+            thread.items(),
+            [Item::User("first".into()), Item::User("edited".into())]
+        );
+        let thread = Transcript::from_entries(&entries[..2], None);
+        assert_eq!(thread.items()[1], Item::User("abandoned".into()));
     }
 }

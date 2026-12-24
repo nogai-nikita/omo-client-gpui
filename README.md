@@ -1,6 +1,6 @@
 # omo-client-gpui
 
-A small native client for the [omo](https://github.com/code-yeongyu/oh-my-openagent) coding agent, built with [GPUI](https://github.com/zed-industries/gpui). It shows one thread and talks to the engine over `omo --mode rpc`.
+A small native client for the [omo](https://github.com/code-yeongyu/oh-my-openagent) coding agent, built with [GPUI](https://github.com/zed-industries/gpui). It lists the threads of the OmO app and lets you continue them.
 
 ## Requirements
 
@@ -11,16 +11,22 @@ A small native client for the [omo](https://github.com/code-yeongyu/oh-my-openag
 ## Run
 
 ```sh
-cargo run --release -- ~/projects/my-project
+cargo run --release
 ```
 
-To continue from a copy of an existing session, pass its path or ID. The original session isn't changed.
+Select a thread to continue it. You can keep the OmO app open:
+
+- If OmO has the thread open, the client joins the same engine, and both apps show new messages.
+- Otherwise, the client starts an engine for the thread. It stops that engine when you select another thread and the current turn is finished. Until then, OmO can't open the thread.
+
+To start a new thread, pass a folder. To work on a copy of a session, also pass its path or ID.
 
 ```sh
+cargo run --release -- ~/projects/my-project
 cargo run --release -- --fork <session> ~/projects/my-project
 ```
 
-The engine uses your omo settings, including the approval mode. If that mode is `full-access`, the agent runs commands without asking.
+Existing threads keep the approval mode you chose in OmO. New threads use your omo settings. If the mode is `full-access`, the agent runs commands without asking.
 
 ## Test
 

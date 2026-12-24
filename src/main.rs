@@ -1,16 +1,19 @@
 mod engine;
+mod host;
 mod thread_view;
+mod threads;
 mod transcript;
+mod workspace;
 
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, bail};
-use engine::EngineConfig;
+use engine::{EngineConfig, Source};
 use gpui_kit::{
     AppContext as _, KeyBinding, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions,
     actions, px, size,
 };
-use thread_view::ThreadView;
+use workspace::Workspace;
 
 actions!(omo_client, [Quit]);
 
@@ -18,7 +21,6 @@ const USAGE: &str = "Usage: omo-client-gpui [--fork <session path or id>] [folde
 
 fn main() -> Result<()> {
     let config = parse_args(std::env::args().skip(1))?;
-    let title = format!("omo: {}", config.cwd.display());
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -34,19 +36,15 @@ fn main() -> Result<()> {
             .detach();
 
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(860.), px(900.)), cx)),
+                window_bounds: Some(WindowBounds::centered(None, size(px(1120.), px(900.)), cx)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(title.into()),
+                    title: Some("omo".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| {
-                    let mut thread = ThreadView::new(window, cx);
-                    thread.start(&config, cx);
-                    thread
-                })
+                cx.new(|cx| Workspace::new(config, window, cx))
             })
             .detach_and_log_err(cx);
             cx.activate(true);
@@ -54,7 +52,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<EngineConfig> {
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<EngineConfig>> {
     let mut folder = None;
     let mut fork = None;
     while let Some(arg) = args.next() {
@@ -65,6 +63,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<EngineConfig> {
             _ => folder = Some(PathBuf::from(arg)),
         }
     }
+    if folder.is_none() && fork.is_none() {
+        return Ok(None);
+    }
     let folder = match folder {
         Some(folder) => folder,
         None => std::env::current_dir()?,
@@ -72,9 +73,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<EngineConfig> {
     let cwd = folder
         .canonicalize()
         .with_context(|| format!("cannot open folder {}", folder.display()))?;
-    Ok(EngineConfig {
+    Ok(Some(EngineConfig {
         program: engine::default_program(),
         cwd,
-        fork,
-    })
+        source: fork.map_or(Source::New, Source::Fork),
+        permission: None,
+    }))
 }

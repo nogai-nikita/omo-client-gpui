@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    Anchor, AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, Window,
     component::{
@@ -11,6 +11,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{InputEvent, Textarea, TextareaState},
+        menu::{DropdownMenu as _, PopupMenuItem},
         message_scroller::{MessageScroller, MessageScrollerState},
         text::{TextView, TextViewState},
         v_flex,
@@ -22,27 +23,47 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::{
-    engine::{Engine, EngineConfig, EngineEvent},
+    engine::{Engine, EngineConfig, EngineEvent, Source},
+    threads,
     transcript::{Change, Item, ToolStatus, Transcript},
 };
 
 /// What a pending command asked for, so its response can be handled.
 enum Request {
     State,
-    Messages,
+    History,
+    Models,
+    SetModel,
     Prompt(String),
     Abort,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    /// The engine or its history is not here yet. Typing works, sending does not.
+    Opening,
+    Ready,
+    Stopped,
+}
+
+#[derive(Clone)]
+struct Model {
+    provider: String,
+    id: String,
+    name: SharedString,
 }
 
 struct Dialog {
     id: String,
     title: SharedString,
+    /// The text to start from, when the agent asks for a typed answer.
+    typed: Option<String>,
     /// Each button's label and the answer it sends.
     choices: Vec<(SharedString, Value)>,
 }
 
 pub struct ThreadView {
-    /// None after the engine stops.
+    /// None until the engine opens, and after it stops or is released.
     engine: Option<Engine>,
     requests: HashMap<String, Request>,
     transcript: Transcript,
@@ -52,10 +73,21 @@ pub struct ThreadView {
     expanded_tools: HashSet<usize>,
     dialogs: VecDeque<Dialog>,
     input: Entity<TextareaState>,
+    /// Holds the typed answer to the dialog named in `answering`.
+    answer_input: Entity<TextareaState>,
+    answering: Option<String>,
+    models: Vec<Model>,
     session: SharedString,
+    phase: Phase,
     busy: bool,
+    /// The thread is out of view, so its engine goes away once it is idle.
+    releasing: bool,
+    /// Entries read from the file, which can reach further back than the engine's answer.
+    preview: Vec<Value>,
+    /// Entries that arrive while the history is being read.
+    late_entries: Vec<Value>,
     _events: Task<()>,
-    _input_events: Subscription,
+    _input_events: [Subscription; 2],
     _appearance: Subscription,
 }
 
@@ -70,6 +102,16 @@ impl ThreadView {
                 .placeholder("Message omo (Shift+Enter for a new line)")
         });
         input.update(cx, |input, cx| input.focus(window, cx));
+        let answer_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 10)
+                .submit_on_enter(true)
+        });
+        let answer_events = cx.subscribe_in(&answer_input, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                this.answer_typed(cx);
+            }
+        });
         let input_events = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                 this.submit(window, cx);
@@ -85,45 +127,153 @@ impl ThreadView {
             expanded_tools: HashSet::new(),
             dialogs: VecDeque::new(),
             input,
+            answer_input,
+            answering: None,
+            models: Vec::new(),
             session: "Starting…".into(),
+            phase: Phase::Opening,
             busy: false,
+            releasing: false,
+            preview: Vec::new(),
+            late_entries: Vec::new(),
             _events: Task::ready(()),
-            _input_events: input_events,
+            _input_events: [input_events, answer_events],
             _appearance: cx.observe_window_appearance(window, |_, window, cx| {
                 Theme::sync_system_appearance(Some(window), cx);
             }),
         }
     }
 
-    pub fn start(&mut self, config: &EngineConfig, cx: &mut Context<Self>) {
-        match Engine::spawn(config) {
-            Ok((engine, events)) => {
-                self.engine = Some(engine);
-                self._events = cx.spawn(async move |this, cx| {
-                    while let Ok(event) = events.recv().await {
-                        // Take everything that is waiting, so a burst costs one redraw.
-                        let mut batch = vec![event];
-                        while let Ok(event) = events.try_recv() {
-                            batch.push(event);
-                        }
-                        if this.update(cx, |this, cx| this.receive(batch, cx)).is_err() {
-                            break;
-                        }
-                    }
-                });
-                self.request(json!({"type": "get_state"}), Request::State);
-                if config.fork.is_some() {
-                    self.request(json!({"type": "get_messages"}), Request::Messages);
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Opens the thread's engine. An engine that is still open is kept.
+    pub fn start(&mut self, config: EngineConfig, cx: &mut Context<Self>) {
+        self.releasing = false;
+        if self.engine.is_some() {
+            return;
+        }
+        self.phase = Phase::Opening;
+        self.session = "Opening…".into();
+        if let Source::Session { file, .. } = &config.source {
+            match threads::preview(file) {
+                Ok(entries) => {
+                    self.show(Transcript::from_entries(&entries, None), cx);
+                    self.preview = entries;
                 }
-            }
-            Err(error) => {
-                self.session = "Not running".into();
-                self.change(cx, |this| {
-                    this.transcript.push_notice(format!("{error:#}"), true);
-                    Vec::new()
-                });
+                Err(error) => self.fail(format!("Could not read the thread: {error:#}"), cx),
             }
         }
+        let stored = !matches!(config.source, Source::New);
+        let opening = cx.background_spawn(async move { Engine::open(&config) });
+        self._events = cx.spawn(async move |this, cx| {
+            let events = match opening.await {
+                Ok((engine, events)) => {
+                    let opened = this.update(cx, |this, cx| this.opened(engine, stored, cx));
+                    if opened.is_err() {
+                        return;
+                    }
+                    events
+                }
+                Err(error) => {
+                    // Fails only if the window closed meanwhile.
+                    let _ = this.update(cx, |this, cx| this.fail(format!("{error:#}"), cx));
+                    return;
+                }
+            };
+            while let Ok(event) = events.recv().await {
+                // Take everything that is waiting, so a burst costs one redraw.
+                let mut batch = vec![event];
+                while let Ok(event) = events.try_recv() {
+                    batch.push(event);
+                }
+                if this.update(cx, |this, cx| this.receive(batch, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn opened(&mut self, engine: Engine, stored: bool, cx: &mut Context<Self>) {
+        self.engine = Some(engine);
+        self.request(json!({"type": "get_state"}), Request::State);
+        self.request(json!({"type": "get_available_models"}), Request::Models);
+        if stored {
+            self.request(
+                json!({"type": "get_entries", "tail": 1000}),
+                Request::History,
+            );
+        } else {
+            self.phase = Phase::Ready;
+        }
+        cx.notify();
+    }
+
+    fn fail(&mut self, reason: String, cx: &mut Context<Self>) {
+        self.phase = Phase::Stopped;
+        self.session = "Not running".into();
+        self.change(cx, |this| {
+            this.transcript.push_notice(reason, true);
+            Vec::new()
+        });
+    }
+
+    /// Lets go of the engine, so OmO can open the thread. A running turn finishes first.
+    pub fn release(&mut self, cx: &mut Context<Self>) {
+        self.releasing = true;
+        self.release_if_idle();
+        cx.notify();
+    }
+
+    fn release_if_idle(&mut self) {
+        if self.releasing && !self.busy {
+            self.engine = None;
+            self._events = Task::ready(());
+            self.requests.clear();
+            self.dialogs.clear();
+            self.late_entries.clear();
+            self.preview.clear();
+        }
+    }
+
+    /// Replaces the thread, keeping the scroll position when nothing changed.
+    fn show(&mut self, transcript: Transcript, cx: &mut Context<Self>) {
+        let same = transcript.items() == self.transcript.items();
+        self.transcript = transcript;
+        if !same {
+            self.markdown.clear();
+            self.expanded_tools.clear();
+            let count = self.transcript.items().len();
+            self.scroller.update(cx, |scroller, cx| {
+                scroller.reset(count, cx);
+                scroller.scroll_to_end(cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn show_history(&mut self, data: &Value, cx: &mut Context<Self>) {
+        let newest = data["entries"].as_array().cloned().unwrap_or_default();
+        let mut leaf = data["leafId"].as_str().map(str::to_string);
+        let known: HashSet<_> = newest
+            .iter()
+            .filter_map(|entry| entry["id"].as_str())
+            .collect();
+        let is_new = |entry: &Value| entry["id"].as_str().is_some_and(|id| !known.contains(id));
+
+        let mut entries = std::mem::take(&mut self.preview);
+        entries.retain(is_new);
+        let mut late = std::mem::take(&mut self.late_entries);
+        late.retain(is_new);
+        if let Some(last) = late.last() {
+            leaf = last["id"].as_str().map(str::to_string);
+        }
+        entries.extend(newest);
+        entries.extend(late);
+        self.phase = Phase::Ready;
+        self.show(Transcript::from_entries(&entries, leaf.as_deref()), cx);
     }
 
     fn request(&mut self, command: Value, request: Request) {
@@ -135,7 +285,7 @@ impl ThreadView {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_string();
-        if text.is_empty() || self.engine.is_none() {
+        if text.is_empty() || self.phase != Phase::Ready {
             return;
         }
         self.input
@@ -160,11 +310,31 @@ impl ThreadView {
     }
 
     fn receive(&mut self, batch: Vec<EngineEvent>, cx: &mut Context<Self>) {
+        let mut events = Vec::new();
+        for event in batch {
+            if let EngineEvent::Record(record) = &event
+                && record["success"] == true
+                && let Some(id) = record["id"].as_str()
+                && matches!(self.requests.get(id), Some(Request::History))
+            {
+                self.requests.remove(id);
+                self.receive_events(std::mem::take(&mut events), cx);
+                self.show_history(&record["data"], cx);
+            } else {
+                events.push(event);
+            }
+        }
+        self.receive_events(events, cx);
+        self.release_if_idle();
+    }
+
+    fn receive_events(&mut self, batch: Vec<EngineEvent>, cx: &mut Context<Self>) {
         self.change(cx, |this| {
             let changes = batch.into_iter().filter_map(|event| match event {
                 EngineEvent::Record(record) => this.receive_record(&record),
                 EngineEvent::Exited { status, stderr } => {
                     this.engine = None;
+                    this.phase = Phase::Stopped;
                     this.busy = false;
                     this.dialogs.clear();
                     this.session = "Not running".into();
@@ -181,9 +351,17 @@ impl ThreadView {
         match record["type"].as_str()? {
             "response" => self.receive_response(record),
             "agent_start" => self.busy = true,
-            "agent_settled" => self.busy = false,
+            "agent_settled" => {
+                self.busy = false;
+                // Another app may have answered these.
+                self.dialogs.clear();
+            }
             "model_changed" => self.show_model(&record["model"]),
             "extension_ui_request" => self.receive_ui_request(record),
+            "entry_appended" if self.phase == Phase::Opening => {
+                self.late_entries.push(record["entry"].clone());
+            }
+            _ if self.phase == Phase::Opening => {}
             _ => return self.transcript.apply(record),
         }
         None
@@ -204,7 +382,12 @@ impl ThreadView {
                 }
                 Request::Abort => "Could not stop",
                 Request::State => "Could not read the session state",
-                Request::Messages => "Could not load the history",
+                Request::Models => "Could not list the models",
+                Request::SetModel => "Could not switch the model",
+                Request::History => {
+                    self.phase = Phase::Ready;
+                    "Could not load the history"
+                }
             };
             let reason = record["error"].as_str().unwrap_or("unknown error");
             self.transcript
@@ -217,12 +400,19 @@ impl ThreadView {
                 self.busy = data["isStreaming"] == true;
                 self.show_model(&data["model"]);
             }
-            Request::Messages => {
-                let messages = data["messages"].as_array();
-                self.transcript
-                    .load(messages.map(Vec::as_slice).unwrap_or_default());
+            Request::Models => {
+                let models = data["models"].as_array().into_iter().flatten();
+                let models = models.filter_map(|model| {
+                    let id = model["id"].as_str()?;
+                    Some(Model {
+                        provider: model["provider"].as_str()?.into(),
+                        id: id.into(),
+                        name: model["name"].as_str().unwrap_or(id).to_string().into(),
+                    })
+                });
+                self.models = models.collect();
             }
-            Request::Prompt(_) | Request::Abort => {}
+            Request::History | Request::Prompt(_) | Request::Abort | Request::SetModel => {}
         }
     }
 
@@ -256,16 +446,80 @@ impl ThreadView {
                 ("Yes".into(), json!({"confirmed": true})),
                 ("No".into(), json!({"confirmed": false})),
             ],
-            // Typed answers are not supported yet. Cancelling keeps the turn from hanging.
             Some("input" | "editor") => vec![cancel()],
             _ => return,
         };
         let title = [text("title"), text("message")].join("\n");
+        let typed = matches!(record["method"].as_str(), Some("input" | "editor"));
         self.dialogs.push_back(Dialog {
             id: text("id"),
+            typed: typed.then(|| text("prefill")),
             title: title.trim().to_string().into(),
             choices,
         });
+    }
+
+    /// Moves the cursor to the answer box when the agent asks for text.
+    fn prepare_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let asked = self
+            .dialogs
+            .front()
+            .and_then(|dialog| Some((&dialog.id, dialog.typed.as_ref()?)));
+        let id = asked.map(|(id, _)| id.clone());
+        if id == self.answering {
+            return;
+        }
+        match asked {
+            Some((_, text)) => self.answer_input.update(cx, |input, cx| {
+                input.set_value(text.clone(), window, cx);
+                input.focus(window, cx);
+            }),
+            None => self.focus(window, cx),
+        }
+        self.answering = id;
+    }
+
+    fn answer_typed(&mut self, cx: &mut Context<Self>) {
+        let text = self.answer_input.read(cx).value().to_string();
+        if let Some(dialog) = self.dialogs.pop_front_if(|dialog| dialog.typed.is_some())
+            && let Some(engine) = &self.engine
+        {
+            engine.answer(&dialog.id, json!({"value": text}));
+        }
+        cx.notify();
+    }
+
+    /// Switches this thread only. Without the scope, the engine also changes
+    /// the default model of every new thread on this computer.
+    fn set_model(&mut self, model: &Model, cx: &mut Context<Self>) {
+        let command = json!({
+            "type": "set_model",
+            "provider": model.provider,
+            "modelId": model.id,
+            "scope": "session",
+        });
+        self.request(command, Request::SetModel);
+        cx.notify();
+    }
+
+    fn render_model(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (view, models, current) = (cx.entity(), self.models.clone(), self.session.clone());
+        Button::new("model")
+            .ghost()
+            .label(self.session.clone())
+            .disabled(self.phase != Phase::Ready || self.models.is_empty())
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                let menu = menu.scrollable(true).max_h(px(400.));
+                models.iter().fold(menu, |menu, model| {
+                    let (view, model) = (view.clone(), model.clone());
+                    let item = PopupMenuItem::new(format!("{} ({})", model.name, model.provider))
+                        .checked(model.name == current)
+                        .on_click(move |_, _, cx| {
+                            view.update(cx, |view, cx| view.set_model(&model, cx));
+                        });
+                    menu.item(item)
+                })
+            })
     }
 
     fn answer(&mut self, choice: usize, cx: &mut Context<Self>) {
@@ -425,10 +679,21 @@ impl ThreadView {
                     .text_sm()
                     .child(dialog.title.clone()),
             )
+            .when(dialog.typed.is_some(), |pane| {
+                pane.child(Textarea::new(&self.answer_input))
+            })
             .child(
                 h_flex()
                     .flex_wrap()
                     .gap_2()
+                    .when(dialog.typed.is_some(), |row| {
+                        row.child(
+                            Button::new("answer")
+                                .primary()
+                                .label("Answer")
+                                .on_click(cx.listener(|this, _, _, cx| this.answer_typed(cx))),
+                        )
+                    })
                     .children(
                         dialog
                             .choices
@@ -448,9 +713,10 @@ impl ThreadView {
 }
 
 impl Render for ThreadView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_answer(window, cx);
         let view = cx.entity();
-        let running = self.engine.is_some();
+        let ready = self.phase == Phase::Ready;
         let status = if self.busy { "Working…" } else { "" };
 
         v_flex()
@@ -474,13 +740,13 @@ impl Render for ThreadView {
                             .front()
                             .map(|dialog| self.render_dialog(dialog, cx)),
                     )
-                    .child(Textarea::new(&self.input).disabled(!running))
+                    .child(Textarea::new(&self.input).disabled(self.phase == Phase::Stopped))
                     .child(
                         h_flex()
                             .justify_between()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child(h_flex().gap_3().child(self.session.clone()).child(status))
+                            .child(h_flex().gap_3().child(self.render_model(cx)).child(status))
                             .child(
                                 h_flex()
                                     .gap_2()
@@ -495,7 +761,7 @@ impl Render for ThreadView {
                                         Button::new("send")
                                             .primary()
                                             .label("Send")
-                                            .disabled(!running)
+                                            .disabled(!ready)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.submit(window, cx)
                                             })),
@@ -524,7 +790,9 @@ mod tests {
             Root::new(thread, window, cx)
         });
         let view = view.unwrap();
-        view.update(cx, |view, _| view.engine = Some(engine));
+        view.update(cx, |view, cx| view.opened(engine, false, cx));
+        assert_eq!(next()["type"], "get_state");
+        assert_eq!(next()["type"], "get_available_models");
 
         // Events are delivered when an update ends, so each action is its own update.
         let mut act = |action: &dyn Fn(&mut Window, &mut App)| {
@@ -571,5 +839,26 @@ mod tests {
         let answer = json!({"type": "extension_ui_response", "id": "d", "value": "Deny"});
         assert_eq!(next(), answer);
         act(&|window, _| assert!(window.try_find(("choice", 1_usize)).is_none()));
+
+        act(&|_, cx| {
+            let dialog = json!({"type": "extension_ui_request", "id": "e", "method": "editor",
+                "title": "Why?", "prefill": "Because"});
+            receive(dialog, cx);
+        });
+        act(&|window, cx| window.press("cmd-down", cx));
+        act(&|window, cx| window.input(" not", cx));
+        act(&|window, cx| window.click("answer", cx));
+        let answer = json!({"type": "extension_ui_response", "id": "e", "value": "Because not"});
+        assert_eq!(next(), answer);
+
+        view.update(cx, |view, cx| {
+            let model = Model {
+                provider: "p".into(),
+                id: "m".into(),
+                name: "M".into(),
+            };
+            view.set_model(&model, cx);
+        });
+        assert_eq!(next()["scope"], "session");
     }
 }

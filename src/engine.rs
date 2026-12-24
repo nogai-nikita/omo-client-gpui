@@ -1,4 +1,5 @@
-//! Runs the omo engine as a child process and exchanges JSON lines with it.
+//! Exchanges JSON lines with an omo engine: a child process, or the engine
+//! that already has the thread open.
 
 use std::{
     io::{BufRead, BufReader, Read as _, Write as _},
@@ -11,13 +12,28 @@ use std::{
 use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 
+use crate::host;
+
 const BUNDLED_OMO: &str = "/Applications/OmO.app/Contents/Resources/omo-runtime/darwin-arm64/omo";
 
+#[derive(Clone)]
+pub enum Source {
+    New,
+    /// A session to copy history from. The engine only reads the source.
+    Fork(String),
+    /// An existing thread to continue in place.
+    Session {
+        file: PathBuf,
+        id: String,
+    },
+}
+
+#[derive(Clone)]
 pub struct EngineConfig {
     pub program: PathBuf,
     pub cwd: PathBuf,
-    /// A session to copy history from. The engine only reads the source.
-    pub fork: Option<String>,
+    pub source: Source,
+    pub permission: Option<&'static str>,
 }
 
 pub enum EngineEvent {
@@ -25,11 +41,13 @@ pub enum EngineEvent {
     Exited { status: String, stderr: String },
 }
 
-/// A handle to the running engine. Dropping it closes the engine's stdin,
-/// which the engine treats as a request to shut down.
+/// A handle to an engine. Dropping it shuts down a child engine, and only
+/// disconnects from an engine that another app started.
 pub struct Engine {
     records: mpsc::Sender<String>,
     next_id: u64,
+    /// The engine's handle for the thread, when it can serve several.
+    session: Option<String>,
 }
 
 /// The `OMO_BIN` override, then the engine inside OmO.app, then `omo` on PATH.
@@ -46,11 +64,76 @@ pub fn default_program() -> PathBuf {
 }
 
 impl Engine {
-    pub fn spawn(config: &EngineConfig) -> Result<(Self, async_channel::Receiver<EngineEvent>)> {
+    /// Joins the engine that has the thread open, or starts one. This blocks.
+    ///
+    /// Only one engine may write a thread. If another one takes it between the
+    /// two steps, the engine started here refuses to open the file and exits.
+    pub fn open(config: &EngineConfig) -> Result<(Self, async_channel::Receiver<EngineEvent>)> {
+        if let Source::Session { file, id } = &config.source
+            && let Some(connection) = host::attach(file, id)?
+        {
+            return Ok(Self::join(connection));
+        }
+        Self::spawn(config)
+    }
+
+    fn join(connection: host::Connection) -> (Self, async_channel::Receiver<EngineEvent>) {
+        let host::Connection {
+            reader,
+            mut writer,
+            session,
+        } = connection;
+        let (records, outgoing) = mpsc::channel::<String>();
+        thread::spawn(move || {
+            for record in outgoing {
+                if writer.write_all(record.as_bytes()).is_err() {
+                    break;
+                }
+            }
+            // Fails only if the engine already closed the connection.
+            let _ = writer.shutdown(std::net::Shutdown::Both);
+        });
+        let (events, incoming) = async_channel::unbounded();
+        let own = session.clone();
+        thread::spawn(move || {
+            let read = read_records(reader, |record| {
+                let other = record["sessionId"].as_str().is_some_and(|id| id != own);
+                other || events.send_blocking(EngineEvent::Record(record)).is_ok()
+            });
+            let status = match read {
+                Ok(()) => "disconnected".into(),
+                Err(error) => format!("connection failed: {error:#}"),
+            };
+            // A closed channel means the thread was released and nobody needs this.
+            let _ = events.send_blocking(EngineEvent::Exited {
+                status,
+                stderr: String::new(),
+            });
+        });
+        (
+            Self {
+                records,
+                next_id: 0,
+                session: Some(session),
+            },
+            incoming,
+        )
+    }
+
+    fn spawn(config: &EngineConfig) -> Result<(Self, async_channel::Receiver<EngineEvent>)> {
         let mut command = Command::new(&config.program);
         command.args(["--mode", "rpc"]);
-        if let Some(source) = &config.fork {
-            command.args(["--fork", source]);
+        match &config.source {
+            Source::New => {}
+            Source::Fork(source) => {
+                command.args(["--fork", source]);
+            }
+            Source::Session { file, .. } => {
+                command.arg("--session").arg(file);
+            }
+        }
+        if let Some(permission) = config.permission {
+            command.args(["--permission-preset", permission]);
         }
         let mut child = command
             .current_dir(&config.cwd)
@@ -104,6 +187,7 @@ impl Engine {
             Self {
                 records,
                 next_id: 0,
+                session: None,
             },
             incoming,
         ))
@@ -117,6 +201,7 @@ impl Engine {
             Self {
                 records,
                 next_id: 0,
+                session: None,
             },
             sent,
         )
@@ -127,7 +212,7 @@ impl Engine {
         self.next_id += 1;
         let id = format!("c{}", self.next_id);
         command["id"] = json!(id);
-        self.write(&command);
+        self.write(command);
         id
     }
 
@@ -135,17 +220,20 @@ impl Engine {
     pub fn answer(&self, dialog_id: &str, mut answer: Value) {
         answer["type"] = json!("extension_ui_response");
         answer["id"] = json!(dialog_id);
-        self.write(&answer);
+        self.write(answer);
     }
 
-    fn write(&self, record: &Value) {
+    fn write(&self, mut record: Value) {
+        if let Some(session) = &self.session {
+            record["sessionId"] = json!(session);
+        }
         // Fails only after the engine exits, which arrives as EngineEvent::Exited.
         let _ = self.records.send(format!("{record}\n"));
     }
 }
 
 /// Splits on LF only: U+2028 and U+2029 are valid inside a record.
-fn read_records(mut input: impl BufRead, mut emit: impl FnMut(Value) -> bool) -> Result<()> {
+pub fn read_records(mut input: impl BufRead, mut emit: impl FnMut(Value) -> bool) -> Result<()> {
     let mut line = Vec::new();
     loop {
         line.clear();
