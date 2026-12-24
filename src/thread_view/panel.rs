@@ -3,7 +3,6 @@
 use anyhow::Result;
 use gpui_kit::{
     Global, Hsla,
-    base::StyledExt as _,
     component::{TitleBar, progress::Progress},
 };
 

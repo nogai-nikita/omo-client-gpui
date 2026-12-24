@@ -15,6 +15,7 @@ use gpui_kit::{
     Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _,
     Subscription, Task, Window,
     assets::IconName,
+    base::StyledExt as _,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -58,9 +59,6 @@ pub use panel::{load as load_panel, window_bar};
 /// The most width that the messages and the message box take. They fill all but very
 /// wide windows, where lines would get too long to read.
 const READING_WIDTH: Pixels = px(1600.);
-
-/// The space above and below each step, small so that steps in a row read as a group.
-const STEP_SPACE: Pixels = px(1.);
 
 /// Often enough to look continuous, because each bit also fades in.
 const REVEAL_INTERVAL: Duration = Duration::from_millis(30);
@@ -1914,8 +1912,21 @@ impl ThreadView {
             });
         }
         let theme = cx.theme();
-        let row = div().w_full().px_5().py_1();
-        match &self.transcript.items()[ix] {
+        let item = &self.transcript.items()[ix];
+        // Adjacent steps share a continuous rail, even when rendered individually.
+        let activity = matches!(item, Item::Thinking(_) | Item::Tool { .. });
+        let row = if activity {
+            div()
+                .w_full()
+                .border_l_2()
+                .border_color(theme.border)
+                .bg(theme.sidebar)
+                .px_3()
+                .text_color(theme.muted_foreground)
+        } else {
+            div().w_full().px_5().py_1()
+        };
+        let content = match item {
             Item::Older(_) => row
                 .text_sm()
                 .text_color(theme.muted_foreground)
@@ -1967,7 +1978,7 @@ impl ThreadView {
                     .tooltip("Copy the reply")
                     .value(text.clone());
                 row.group("reply")
-                    .py_2()
+                    .py_3()
                     .relative()
                     // Leaves room for the button, so it never covers text.
                     .pr(rems(3.))
@@ -1993,8 +2004,7 @@ impl ThreadView {
                     lines.next()
                 };
                 let line = line.unwrap_or_default().to_string();
-                row.py(STEP_SPACE)
-                    .text_color(theme.muted_foreground)
+                row.py(px(3.))
                     .child(
                         step(("thinking-text", ix), tools::THINKING, "Thinking")
                             .children((!expanded).then(|| div().min_w_0().truncate().child(line)))
@@ -2027,8 +2037,7 @@ impl ThreadView {
                 let expanded = self.expanded.contains(&ix);
                 let diff = self.diffs.get(&ix).cloned().flatten();
                 let show_output = expanded && diff.is_none() && !output.is_empty();
-                row.py(STEP_SPACE)
-                    .text_color(theme.muted_foreground)
+                row.py(px(3.))
                     .child(
                         step(("tool", ix), icon, name)
                             .child(div().min_w_0().truncate().child(summary.clone()))
@@ -2123,6 +2132,11 @@ impl ThreadView {
                     row.child(div().absolute().top_1().right_5().child(retry))
                 })
                 .into_any_element(),
+        };
+        if activity {
+            div().px_5().child(content).into_any_element()
+        } else {
+            content
         }
     }
 
@@ -2252,9 +2266,10 @@ fn step(id: impl Into<ElementId>, icon: IconName, name: impl Into<SharedString>)
     h_flex()
         .id(id)
         .gap_2()
+        .text_xs()
         .cursor_pointer()
-        .child(Icon::new(icon).size(rems(0.875)).flex_none())
-        .child(div().flex_none().child(name.into()))
+        .child(Icon::new(icon).size(rems(0.75)).flex_none())
+        .child(div().flex_none().font_medium().child(name.into()))
 }
 
 /// Fits a short diff. A long one scrolls inside its box.
