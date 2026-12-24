@@ -35,6 +35,12 @@ pub fn failure(message: &Value) -> Vec<Problem> {
     Vec::new()
 }
 
+/// Whether the engine's list of a provider's accounts has one that is signed in.
+pub fn signed_in(accounts: &Value) -> bool {
+    let mut accounts = accounts.as_array().into_iter().flatten();
+    accounts.any(|account| account["signedOut"] != true && account["signIn"] != "needs_sign_in")
+}
+
 /// The problems in the engine's list of a provider's accounts.
 pub fn problems(provider: &str, accounts: &Value) -> Vec<Problem> {
     let accounts = accounts.as_array().map(Vec::as_slice).unwrap_or_default();
@@ -92,6 +98,15 @@ mod tests {
         assert_eq!(failed(pool), [("a".into(), true)]);
         assert_eq!(failed(json!({"category": "auth"})), [("".into(), false)]);
         assert_eq!(failed(json!({"category": "network"})), []);
+    }
+
+    #[test]
+    fn knows_whether_an_account_is_signed_in() {
+        let out = json!({"name": "a", "signedOut": true});
+        let expired = json!({"name": "b", "signIn": "needs_sign_in"});
+        assert!(!signed_in(&json!([])));
+        assert!(!signed_in(&json!([out, expired])));
+        assert!(signed_in(&json!([out, {"name": "c", "route": "siwc"}])));
     }
 
     #[test]

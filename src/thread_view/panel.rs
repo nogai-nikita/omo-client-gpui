@@ -10,7 +10,7 @@ use gpui_kit::{
 use super::*;
 
 /// A narrower window has no room for the panel beside the thread.
-const ROOMY: Pixels = px(960.);
+const ROOMY: Pixels = px(1080.);
 
 const FILE: &str = "panel.json";
 
@@ -35,6 +35,17 @@ fn save(shown: bool) -> Result<()> {
         &threads::data_folder()?.join(FILE),
         &json!({"shown": shown}),
     )
+}
+
+/// The window buttons on Windows, for when no panel holds them.
+pub fn window_bar(cx: &App) -> Option<impl IntoElement + use<>> {
+    cfg!(windows).then(|| {
+        div()
+            .id("window-bar")
+            .w_full()
+            .flex_none()
+            .child(TitleBar::new().border_0().bg(cx.theme().background))
+    })
 }
 
 fn section(title: &'static str, aside: Option<AnyElement>) -> Div {
@@ -100,7 +111,7 @@ impl ThreadView {
         let (background, border) = (theme.sidebar, theme.border);
         let part = || v_flex().px_4().py_3();
         v_flex()
-            .w(px(300.))
+            .w(rems(18.75))
             .h_full()
             .flex_none()
             .bg(background)
@@ -143,16 +154,21 @@ impl ThreadView {
             1 => format!("{} · 1 changed file", git.branch),
             changed => format!("{} · {changed} changed files", git.branch),
         });
+        // On Windows, the window buttons take the end of this row.
+        let (name_width, end) = if cfg!(windows) {
+            (8.75, 0.)
+        } else {
+            (13., 0.5)
+        };
         TitleBar::new()
-            .window_controls(false)
-            .h(px(52.))
+            .h(rems(3.25))
             .pl_4()
-            .pr_2()
+            .pr(rems(end))
             .border_0()
             .bg(cx.theme().sidebar)
             .child(
                 v_flex()
-                    .w(px(210.))
+                    .w(rems(name_width))
                     .child(
                         div()
                             .font_semibold()
@@ -313,7 +329,7 @@ impl ThreadView {
                 .gap_2()
                 .child(
                     div()
-                        .w(px(14.))
+                        .w(rems(0.875))
                         .flex_none()
                         .text_color(mark_color)
                         .child(mark),
@@ -488,7 +504,7 @@ impl ThreadView {
                     .text_color(muted)
                     .child(
                         div()
-                            .w(px(70.))
+                            .w(rems(4.375))
                             .flex_none()
                             .truncate()
                             .child(format!("{name} {}", limit.label)),
@@ -496,7 +512,7 @@ impl ThreadView {
                     .child(div().flex_1().min_w_0().child(bar))
                     .child(
                         div()
-                            .w(px(32.))
+                            .w(rems(2.))
                             .flex_none()
                             .text_right()
                             .text_color(color)
@@ -509,7 +525,20 @@ impl ThreadView {
                     )
             })
             .collect();
-        section("Limits used", Some(sign_in.into_any_element())).children(rows)
+        // The engine can't read the limits of every kind of account.
+        let unknown = accounts::PROVIDERS.iter().filter(|provider| {
+            self.signed_in.contains(**provider) && self.usage.limits(provider).is_empty()
+        });
+        let unknown = unknown.map(|provider| {
+            let name = usage::provider_name(provider);
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child(format!("{name}: signed in, limits not available"))
+        });
+        section("Limits used", Some(sign_in.into_any_element()))
+            .children(rows)
+            .children(unknown)
     }
 }
 

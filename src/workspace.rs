@@ -21,7 +21,7 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
-    px, uniform_list,
+    px, rems, uniform_list,
 };
 
 use crate::{
@@ -482,7 +482,7 @@ impl Workspace {
         h_flex()
             .id("done")
             .w_full()
-            .h(px(44.))
+            .h(rems(2.75))
             .px_3()
             .cursor_pointer()
             .text_sm()
@@ -528,7 +528,7 @@ impl Workspace {
         let mark = div()
             .absolute()
             .right_2()
-            .top(px(10.))
+            .top(rems(0.625))
             .rounded_md()
             .bg(theme.sidebar)
             .child(mark);
@@ -537,7 +537,7 @@ impl Workspace {
             .group("thread")
             .relative()
             .w_full()
-            .h(px(44.))
+            .h(rems(2.75))
             .px_3()
             .justify_center()
             .cursor_pointer()
@@ -582,7 +582,7 @@ impl Render for Workspace {
             _ => None,
         };
         let (count, rows) = (rows.len(), Rc::new(rows));
-        v_flex()
+        h_flex()
             .size_full()
             .key_context(CONTEXT)
             .on_action(cx.listener(|this, _: &Search, window, cx| {
@@ -603,83 +603,74 @@ impl Render for Workspace {
                     thread.update(cx, |thread, cx| thread.toggle_panel(window, cx));
                 }
             }))
+            .items_start()
             .bg(theme.background)
             .text_color(theme.foreground)
-            // The window buttons need a place that no list or panel covers.
-            .children(cfg!(windows).then(|| TitleBar::new().bg(theme.sidebar).child("omo")))
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .items_start()
+                v_flex()
+                    .w(rems(16.25))
+                    .h_full()
+                    .flex_none()
+                    .bg(theme.sidebar)
+                    .border_r_1()
+                    .border_color(theme.border)
                     .child(
-                        v_flex()
-                            .w(px(260.))
-                            .h_full()
-                            .flex_none()
+                        TitleBar::new()
+                            .window_controls(false)
+                            .h(rems(2.5))
+                            .pr_2()
+                            .border_0()
                             .bg(theme.sidebar)
-                            .border_r_1()
-                            .border_color(theme.border)
-                            .child(
-                                TitleBar::new()
-                                    .window_controls(false)
-                                    .h(px(40.))
-                                    .pr_2()
-                                    .border_0()
-                                    .bg(theme.sidebar)
-                                    .child(div())
-                                    .child(self.render_new_thread(cx)),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .pb_2()
-                                    .child(Input::new(&self.search).cleanable(true)),
-                            )
-                            .children(
-                                self.list_error.clone().map(|error| {
-                                    div().p_3().text_sm().text_color(danger).child(error)
-                                }),
-                            )
-                            .children(self.notice.clone().map(|(text, error)| {
-                                let color = if error { danger } else { muted };
-                                div().px_3().pb_2().text_xs().text_color(color).child(text)
-                            }))
-                            .children(nothing.map(|text| {
-                                div().px_3().pb_2().text_xs().text_color(muted).child(text)
-                            }))
-                            .child(
-                                uniform_list(
-                                    "threads",
-                                    count,
-                                    cx.processor(
-                                        move |this, range: std::ops::Range<usize>, _, cx| {
-                                            let row = |ix: usize| match &rows[ix] {
-                                                Row::Thread(thread, found) => this.render_row(
-                                                    ix,
-                                                    thread.clone(),
-                                                    found.clone(),
-                                                    cx,
-                                                ),
-                                                Row::Done(count) => this.render_done(*count, cx),
-                                            };
-                                            range.map(row).collect::<Vec<_>>()
-                                        },
-                                    ),
-                                )
-                                .flex_1(),
-                            ),
+                            .child(div())
+                            .child(self.render_new_thread(cx)),
                     )
-                    .child(div().flex_1().min_w_0().h_full().map(|pane| {
-                        match &self.current {
-                            Some(thread) => pane.child(thread.clone()),
-                            None => pane
-                                .p_5()
-                                .text_color(muted)
-                                .child("Select a thread to continue it, or start a new one."),
-                        }
-                    })),
+                    .child(
+                        div()
+                            .px_2()
+                            .pb_2()
+                            .child(Input::new(&self.search).cleanable(true)),
+                    )
+                    .children(
+                        self.list_error
+                            .clone()
+                            .map(|error| div().p_3().text_sm().text_color(danger).child(error)),
+                    )
+                    .children(self.notice.clone().map(|(text, error)| {
+                        let color = if error { danger } else { muted };
+                        div().px_3().pb_2().text_xs().text_color(color).child(text)
+                    }))
+                    .children(
+                        nothing.map(|text| {
+                            div().px_3().pb_2().text_xs().text_color(muted).child(text)
+                        }),
+                    )
+                    .child(
+                        uniform_list(
+                            "threads",
+                            count,
+                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                                let row = |ix: usize| match &rows[ix] {
+                                    Row::Thread(thread, found) => {
+                                        this.render_row(ix, thread.clone(), found.clone(), cx)
+                                    }
+                                    Row::Done(count) => this.render_done(*count, cx),
+                                };
+                                range.map(row).collect::<Vec<_>>()
+                            }),
+                        )
+                        .flex_1(),
+                    ),
             )
+            .child(div().flex_1().min_w_0().h_full().map(|pane| {
+                match &self.current {
+                    Some(thread) => pane.child(thread.clone()),
+                    None => pane.children(thread_view::window_bar(cx)).child(
+                        div()
+                            .p_5()
+                            .text_color(muted)
+                            .child("Select a thread to continue it, or start a new one."),
+                    ),
+                }
+            }))
     }
 }

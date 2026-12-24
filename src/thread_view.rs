@@ -11,9 +11,9 @@ use anyhow::Result;
 use gpui_kit::{
     Anchor, AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, EventEmitter,
     ExternalPaths, Focusable as _, Image, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _, Subscription,
-    Task, Window,
+    ParentElement as _, PathPromptOptions, Pixels, Rems, Render, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _,
+    Subscription, Task, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _,
@@ -30,7 +30,7 @@ use gpui_kit::{
     },
     div, img,
     prelude::FluentBuilder as _,
-    px,
+    px, relative, rems,
 };
 use serde_json::{Value, json};
 
@@ -53,10 +53,11 @@ use crate::{
 
 mod panel;
 
-pub use panel::load as load_panel;
+pub use panel::{load as load_panel, window_bar};
 
-/// The width of the messages and the message box, so that lines stay easy to read.
-const READING_WIDTH: Pixels = px(860.);
+/// The most width that the messages and the message box take. They fill all but very
+/// wide windows, where lines would get too long to read.
+const READING_WIDTH: Pixels = px(1600.);
 
 /// The space above and below each step, small so that steps in a row read as a group.
 const STEP_SPACE: Pixels = px(1.);
@@ -203,6 +204,8 @@ pub struct ThreadView {
     show_goal: bool,
     jobs: Vec<Job>,
     problems: Vec<Problem>,
+    /// The providers with an account that is signed in.
+    signed_in: HashSet<String>,
     /// The accounts that made the latest reply fail.
     failure: Vec<Problem>,
     /// The provider that you sign in to, and how far that is.
@@ -317,6 +320,7 @@ impl ThreadView {
             show_goal: false,
             jobs: Vec::new(),
             problems: Vec::new(),
+            signed_in: HashSet::new(),
             failure: Vec::new(),
             signing_in: None,
             page: None,
@@ -1317,6 +1321,11 @@ impl ThreadView {
                 self.problems.retain(|known| known.provider != provider);
                 self.problems
                     .extend(accounts::problems(&provider, &data["accounts"]));
+                if accounts::signed_in(&data["accounts"]) {
+                    self.signed_in.insert(provider);
+                } else {
+                    self.signed_in.remove(&provider);
+                }
             }
             Request::Unblock(problem) => {
                 self.failure.retain(|known| *known != problem);
@@ -1934,7 +1943,7 @@ impl ThreadView {
                 }))
                 .children((!text.is_empty()).then(|| {
                     div()
-                        .max_w(px(620.))
+                        .max_w(relative(0.75))
                         .px_3()
                         .py_2()
                         .rounded_lg()
@@ -1961,7 +1970,7 @@ impl ThreadView {
                     .py_2()
                     .relative()
                     // Leaves room for the button, so it never covers text.
-                    .pr(px(48.))
+                    .pr(rems(3.))
                     .child(
                         TextView::new(state)
                             .selectable(true)
@@ -2102,7 +2111,7 @@ impl ThreadView {
                     theme.muted_foreground
                 })
                 // Always leaves room for the button, so the text never wraps anew.
-                .when(*error, |row| row.relative().pr(px(96.)))
+                .when(*error, |row| row.relative().pr(rems(6.)))
                 .child(text.clone())
                 .when(self.transcript.failed() == Some(ix) && !self.busy, |row| {
                     let retry = Button::new("retry")
@@ -2244,18 +2253,18 @@ fn step(id: impl Into<ElementId>, icon: IconName, name: impl Into<SharedString>)
         .id(id)
         .gap_2()
         .cursor_pointer()
-        .child(Icon::new(icon).size(px(14.)).flex_none())
+        .child(Icon::new(icon).size(rems(0.875)).flex_none())
         .child(div().flex_none().child(name.into()))
 }
 
 /// Fits a short diff. A long one scrolls inside its box.
-fn diff_height(patch: &Patch) -> Pixels {
+fn diff_height(patch: &Patch) -> Rems {
     let rows = patch
         .text
         .lines()
         .skip_while(|line| !line.starts_with("@@"))
         .count();
-    px(rows.min(24) as f32 * 20. + 12.)
+    rems(rows.min(24) as f32 * 1.25 + 0.75)
 }
 
 impl Render for ThreadView {
@@ -2282,6 +2291,7 @@ impl Render for ThreadView {
                 this.attach(files, window, cx);
                 this.focus(window, cx);
             }))
+            .children((!open || self.peeking).then(|| window_bar(cx)).flatten())
             .child(
                 div().flex_1().min_h_0().child(
                     MessageScroller::new("thread", self.scroller.clone(), move |ix, _, cx| {

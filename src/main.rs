@@ -72,7 +72,7 @@ fn main() -> Result<()> {
                 titlebar: Some(TitlebarOptions {
                     title: Some("omo".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(12.), px(13.))),
+                    traffic_light_position: Some(point(px(12.), px(15.))),
                 }),
                 // The top of the thread list and of the panel moves the window.
                 ..TitleBar::window_options()

@@ -86,7 +86,7 @@ To mark a thread as done, hold the pointer over it in the list, and then select 
 
 To search, press Command+F. The search covers titles, projects, and messages, including those of done threads, but not tool output.
 
-On macOS, the window has no title bar. To move it, drag the empty space next to **New thread** or the top of the panel on the right.
+The window has no title bar. To move it, drag the empty space next to **New thread** or the top of the panel on the right. On Windows, you can also drag the top of the thread while the panel is hidden.
 
 To start a new thread, select **New thread**, and then select a project or folder. The thread joins the list when you send its first message.
 
