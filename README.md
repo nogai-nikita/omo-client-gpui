@@ -82,7 +82,11 @@ The panel on the right shows the state of the thread and of omo:
 
 The keys below are the ones for macOS. On Windows, press Ctrl instead of Command.
 
-To hide the panel, press Command+I or select **Hide**. The context size then moves next to the model name. To show the panel again, select the context size or press Command+I. In a window too narrow for the panel, it opens over the thread.
+Drag either sidebar's inner edge to resize it. Double-click the edge to reset its width. Vellkite remembers the widths, text size and sidebar choices. In a narrow window, the thread list collapses to a strip. Select **›** to show it or **‹** beside Search to hide it.
+
+To hide the right panel, press Command+I or select **Hide**. To show it again, select the context size beside the model or press Command+I. If there's too little room, the panel opens over the thread. In the compact toolbar, the thinking level appears without its label and the context button shows the percentage used.
+
+Select **Focus** beside Search to temporarily hide both sidebars. **Exit focus** restores the previous layout. Search and New thread also bring back the thread list.
 
 To change how much the model thinks, select **Thinking** next to the model name. This changes only the current thread.
 
@@ -116,7 +120,12 @@ These keys work in the whole window:
 | --- | --- |
 | Command+N | Opens the **New thread** menu |
 | Command+F | Searches the threads |
+| Command+B | Shows or hides the thread list |
 | Command+I | Shows or hides the panel |
+| Command+Shift+J | Enters or leaves focus mode |
+| Command+= / Command+− | Increases or decreases text size (14–24 px) |
+| Command+0 | Resets text size to 18 px |
+| Shift+Enter | Inserts a new line in the message box |
 | Escape | Closes an open list or menu. If none is open, stops the agent |
 
 In an empty message box, press the Up arrow key to get your last message back.

@@ -1,49 +1,32 @@
 //! The panel beside the thread: where it works, what it does, and what omo has left.
 
-use anyhow::Result;
 use gpui_kit::{
-    Global, Hsla,
+    Hsla,
     component::{TitleBar, progress::Progress},
 };
 
 use super::*;
+use crate::layout::{self, Layout, Side};
 
-/// A narrower window has no room for the panel beside the thread.
-const ROOMY: Pixels = px(1080.);
-
-const FILE: &str = "panel.json";
-
-/// Whether roomy windows show the panel. You choose it for all threads.
-struct Shown(bool);
-
-impl Global for Shown {}
-
-/// Reads whether you hid the panel.
-pub fn load(cx: &mut App) -> Result<()> {
-    cx.set_global(Shown(true));
-    let path = threads::data_folder()?.join(FILE);
-    if path.exists() {
-        let stored: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        cx.set_global(Shown(stored["shown"] != false));
-    }
-    Ok(())
-}
-
-fn save(shown: bool) -> Result<()> {
-    threads::write_json(
-        &threads::data_folder()?.join(FILE),
-        &json!({"shown": shown}),
-    )
-}
-
-/// The window buttons on Windows, for when no panel holds them.
-pub fn window_bar(cx: &App) -> Option<impl IntoElement + use<>> {
-    cfg!(windows).then(|| {
-        div()
-            .id("window-bar")
-            .w_full()
-            .flex_none()
-            .child(TitleBar::new().border_0().bg(cx.theme().background))
+/// Reserve space for window controls when no sidebar holds them.
+pub fn window_bar(window: &Window, cx: &App) -> Option<impl IntoElement + use<>> {
+    let layout = Layout::get(cx);
+    let focus = layout.focus;
+    (cfg!(windows) || !layout.list_open(layout.width(window))).then(|| {
+        div().id("window-bar").w_full().flex_none().child(
+            TitleBar::new()
+                .border_0()
+                .bg(cx.theme().background)
+                .children(focus.then(|| {
+                    Button::new("exit-focus")
+                        .ghost()
+                        .small()
+                        .label("Exit focus")
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(crate::workspace::FocusMode), cx)
+                        })
+                })),
+        )
     })
 }
 
@@ -69,20 +52,22 @@ fn colors(level: Level, cx: &App) -> (Hsla, Hsla) {
 
 impl ThreadView {
     pub(super) fn panel_open(&mut self, window: &Window, cx: &App) -> bool {
-        if window.viewport_size().width < ROOMY {
+        let layout = Layout::get(cx);
+        if !layout.fits(layout.width(window)) {
             return self.peeking;
         }
         self.peeking = false;
-        cx.try_global::<Shown>().is_none_or(|shown| shown.0)
+        layout.shown
     }
 
     pub fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let open = self.panel_open(window, cx);
-        if window.viewport_size().width < ROOMY {
+        let mut layout = Layout::get(cx);
+        if !layout.fits(layout.width(window)) {
             self.peeking = !open;
         } else {
-            cx.set_global(Shown(!open));
-            if let Err(error) = save(!open) {
+            layout.shown = !open;
+            if let Err(error) = layout.apply(cx) {
                 self.notice(format!("Could not save the panel: {error:#}"), true, cx);
             }
         }
@@ -110,12 +95,12 @@ impl ThreadView {
         let (background, border) = (theme.sidebar, theme.border);
         let part = || v_flex().px_4().py_3();
         v_flex()
-            .w(rems(18.75))
+            .w(rems(Layout::get(cx).panel))
+            .max_w_full()
+            .relative()
             .h_full()
             .flex_none()
             .bg(background)
-            .border_l_1()
-            .border_color(border)
             .when(self.peeking, |panel| {
                 panel.absolute().top_0().right_0().occlude().shadow_lg()
             })
@@ -141,6 +126,7 @@ impl ThreadView {
                     .border_color(border)
                     .child(self.render_limits(cx)),
             )
+            .child(layout::divider(Side::Panel))
     }
 
     fn render_folder(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -155,9 +141,12 @@ impl ThreadView {
         });
         // On Windows, the window buttons take the end of this row.
         let (name_width, end) = if cfg!(windows) {
-            (8.75, 0.)
+            (
+                Layout::get(cx).panel - 3. - 130. / f32::from(Layout::get(cx).size),
+                0.,
+            )
         } else {
-            (13., 0.5)
+            (Layout::get(cx).panel - 6., 0.5)
         };
         TitleBar::new()
             .h(rems(3.25))
@@ -192,19 +181,33 @@ impl ThreadView {
     }
 
     /// Stands for the panel while it's hidden, and opens it.
-    pub(super) fn render_context(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn render_context(
+        &self,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let (_, color) = colors(self.usage.level(), cx);
-        let todos = self.todo_count().map(|(done, total)| {
+        let context = if compact {
+            self.usage
+                .percent()
+                .map_or_else(|| "Context".into(), |n| format!("{n:.0}%"))
+        } else {
+            self.usage.context()
+        };
+        let todos = self.todo_count().filter(|_| !compact).map(|(done, total)| {
             div()
                 .text_color(cx.theme().muted_foreground)
                 .child(format!("To-do {done}/{total}"))
         });
         Button::new("context")
             .ghost()
+            .when(compact, |button| {
+                button.small().tooltip("Show context and activity")
+            })
             .child(
                 h_flex()
                     .gap_3()
-                    .child(div().text_color(color).child(self.usage.context()))
+                    .child(div().text_color(color).child(context))
                     .children(todos),
             )
             .on_click(cx.listener(|this, _, window, cx| this.toggle_panel(window, cx)))

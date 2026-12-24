@@ -55,7 +55,7 @@ use crate::{
 mod activity;
 mod panel;
 
-pub use panel::{load as load_panel, window_bar};
+pub use panel::window_bar;
 
 /// The most width that the messages and the message box take. They fill all but very
 /// wide windows, where lines would get too long to read.
@@ -239,15 +239,20 @@ pub struct ThreadView {
 }
 
 impl ThreadView {
+    pub fn layout_changed(&mut self, cx: &mut Context<Self>) {
+        self.peeking = false;
+        self.scroller
+            .update(cx, |scroller, cx| scroller.remeasure(cx));
+        cx.notify();
+    }
+
     /// Creates an empty thread. Call [`Self::start`] to run its engine.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 10)
                 .submit_on_enter(true)
-                .placeholder(
-                    "Message omo (Shift+Enter for a new line, $ for skills, / for commands)",
-                )
+                .placeholder("Message · $ skills · / commands")
         });
         input.update(cx, |input, cx| input.focus(window, cx));
         let answer_input = cx.new(|cx| {
@@ -966,10 +971,11 @@ impl ThreadView {
         }
     }
 
-    fn render_prompts(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_prompts(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = cx.entity();
         Button::new("prompts")
             .ghost()
+            .when(compact, |button| button.small())
             .label("Prompts")
             .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, window, cx| {
                 let empty = view.read(cx).input.read(cx).value().trim().is_empty();
@@ -1617,10 +1623,15 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn render_thinking(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_thinking(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let button = Button::new("thinking")
             .ghost()
-            .label(format!("Thinking: {}", self.thinking))
+            .label(if compact {
+                self.thinking.clone()
+            } else {
+                format!("Thinking: {}", self.thinking)
+            })
+            .when(compact, |button| button.small().tooltip("Thinking level"))
             .disabled(self.phase != Phase::Ready);
         let toggle = cx.listener(|this, open: &bool, window, cx| {
             if *open {
@@ -1757,9 +1768,10 @@ impl ThreadView {
         )
     }
 
-    fn render_model(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_model(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let button = Button::new("model")
             .ghost()
+            .when(compact, |button| button.small())
             .label(self.session.clone())
             .disabled(self.phase != Phase::Ready || self.models.is_empty());
         let toggle = cx.listener(|this, open: &bool, window, cx| {
@@ -2311,6 +2323,10 @@ impl Render for ThreadView {
 
         let paste = view.clone();
         let open = self.panel_open(window, cx);
+        let layout = crate::layout::Layout::get(cx);
+        let width = layout.width(window);
+        let compact = width - layout.left(width) < 32.;
+        let mac_inset = cfg!(target_os = "macos") && !layout.list_open(width);
 
         let thread = v_flex()
             .flex_1()
@@ -2322,7 +2338,11 @@ impl Render for ThreadView {
                 this.attach(files, window, cx);
                 this.focus(window, cx);
             }))
-            .children((!open || self.peeking).then(|| window_bar(cx)).flatten())
+            .children(
+                (!open || self.peeking || mac_inset)
+                    .then(|| window_bar(window, cx))
+                    .flatten(),
+            )
             .child(
                 div().flex_1().min_h_0().child(
                     MessageScroller::new("thread", self.scroller.clone(), move |ix, _, cx| {
@@ -2422,37 +2442,52 @@ impl Render for ThreadView {
                             .text_color(cx.theme().muted_foreground)
                             .child(
                                 h_flex()
-                                    .gap_3()
-                                    .child(self.render_model(cx))
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .gap_x_2()
+                                    .gap_y_1()
+                                    .when(compact, |row| row.gap_x_1())
+                                    .child(self.render_model(compact, cx))
                                     // A model that can't think only has "off".
                                     .children(
                                         (self.thinking_levels.len() > 1)
-                                            .then(|| self.render_thinking(cx)),
+                                            .then(|| self.render_thinking(compact, cx)),
                                     )
                                     // The open panel shows it.
-                                    .children((!open).then(|| self.render_context(cx)))
-                                    .child(status),
+                                    .children((!open).then(|| self.render_context(compact, cx)))
+                                    .when(!compact || self.compacting, |row| row.child(status)),
                             )
                             .child(
                                 h_flex()
                                     .ml_auto()
+                                    .flex_wrap()
                                     .gap_2()
+                                    .when(compact, |row| row.gap_1())
                                     .when(self.busy, |row| {
                                         row.child(
-                                            Button::new("stop").danger().label("Stop").on_click(
-                                                cx.listener(|this, _, _, cx| this.stop(cx)),
-                                            ),
+                                            Button::new("stop")
+                                                .danger()
+                                                .when(compact, |button| button.small())
+                                                .label("Stop")
+                                                .on_click(
+                                                    cx.listener(|this, _, _, cx| this.stop(cx)),
+                                                ),
                                         )
                                     })
-                                    .child(self.render_prompts(cx))
-                                    .child(Button::new("attach").ghost().label("Attach").on_click(
-                                        cx.listener(|this, _, window, cx| {
-                                            this.choose_files(window, cx)
-                                        }),
-                                    ))
+                                    .child(self.render_prompts(compact, cx))
+                                    .child(
+                                        Button::new("attach")
+                                            .ghost()
+                                            .when(compact, |button| button.small())
+                                            .label("Attach")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.choose_files(window, cx)
+                                            })),
+                                    )
                                     .child(
                                         Button::new("send")
                                             .primary()
+                                            .when(compact, |button| button.small())
                                             .label("Send")
                                             .disabled(!ready)
                                             .on_click(cx.listener(|this, _, window, cx| {

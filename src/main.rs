@@ -9,6 +9,7 @@ mod engine;
 mod folder;
 mod goal;
 mod host;
+mod layout;
 mod menu;
 mod notify;
 mod picker;
@@ -55,7 +56,6 @@ fn main() -> Result<()> {
             // Windows shows notifications only for programs with a name.
             cx.set_app_identity("vellkite", "Vellkite");
             gpui_kit::init(cx);
-            theme::init(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([KeyBinding::new(bundle::shortcut!("q"), Quit, None)]);
             workspace::bind_keys(cx);

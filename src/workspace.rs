@@ -14,7 +14,7 @@ use gpui_kit::{
     Styled as _, Subscription, SystemNotification, Task, Window, actions,
     component::{
         ActiveTheme as _, Sizable as _, TitleBar,
-        button::Button,
+        button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, InputEvent, InputState},
         menu::PopupMenuItem,
@@ -29,13 +29,27 @@ use crate::{
     bundle,
     engine::{self, EngineConfig, Source},
     host,
+    layout::{self, Layout, Side},
     menu::Menu,
     notify, theme,
     thread_view::{self, ThreadEvent, ThreadView},
     threads::{self, ThreadInfo},
 };
 
-actions!(workspace, [Search, NewThread, StopTurn, TogglePanel]);
+actions!(
+    workspace,
+    [
+        Search,
+        NewThread,
+        StopTurn,
+        TogglePanel,
+        ToggleList,
+        FocusMode,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset
+    ]
+);
 
 static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
     let png = include_bytes!("../assets/logo.png").to_vec();
@@ -51,6 +65,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(bundle::shortcut!("f"), Search, None),
         KeyBinding::new(bundle::shortcut!("n"), NewThread, None),
         KeyBinding::new(bundle::shortcut!("i"), TogglePanel, None),
+        KeyBinding::new(bundle::shortcut!("b"), ToggleList, None),
+        KeyBinding::new(bundle::shortcut!("shift-j"), FocusMode, None),
+        KeyBinding::new(bundle::shortcut!("="), ZoomIn, None),
+        KeyBinding::new(bundle::shortcut!("+"), ZoomIn, None),
+        KeyBinding::new(bundle::shortcut!("shift-="), ZoomIn, None),
+        KeyBinding::new(bundle::shortcut!("-"), ZoomOut, None),
+        KeyBinding::new(bundle::shortcut!("0"), ZoomReset, None),
         KeyBinding::new("escape", StopTurn, Some(CONTEXT)),
     ]);
 }
@@ -95,8 +116,11 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(start: Option<EngineConfig>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let panel = Layout::load(cx);
+        let layout = panel.as_ref().copied().unwrap_or_default();
+        cx.set_global(layout);
+        theme::set_size(layout.size, cx);
         theme::follow_system(window, cx);
-        let panel = thread_view::load_panel(cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         if start.is_none() {
             search.update(cx, |search, cx| search.focus(window, cx));
@@ -154,6 +178,50 @@ impl Workspace {
             this.start(config, window, cx);
         }
         this
+    }
+
+    fn apply_layout(&mut self, layout: Layout, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = Layout::get(cx);
+        if layout == previous {
+            return;
+        }
+        if layout.size != previous.size {
+            theme::set_size(layout.size, cx);
+            theme::follow_system(window, cx);
+        }
+        if let Err(error) = layout.apply(cx) {
+            self.notice = Some((format!("Could not save the layout: {error:#}").into(), true));
+        }
+        if let Some(thread) = &self.current {
+            thread.update(cx, |thread, cx| {
+                thread.layout_changed(cx);
+                if !layout.list_open(layout.width(window)) {
+                    thread.focus(window, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    fn set_list(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mut layout = Layout::get(cx);
+        layout.focus = false;
+        if Layout::narrow(layout.width(window)) {
+            layout.narrow_open = show;
+        } else {
+            layout.collapsed = !show;
+        }
+        self.apply_layout(layout, window, cx);
+    }
+
+    fn zoom(&mut self, change: i8, window: &mut Window, cx: &mut Context<Self>) {
+        let mut layout = Layout::get(cx);
+        layout.size = if change == 0 {
+            18
+        } else {
+            layout.size.saturating_add_signed(change).clamp(14, 24)
+        };
+        self.apply_layout(layout, window, cx);
     }
 
     /// Updates omo if the client runs on the one of the terminal.
@@ -455,6 +523,7 @@ impl Workspace {
     }
 
     fn open_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_list(true, window, cx);
         let (view, projects) = (cx.entity(), self.projects.clone());
         let back = window.focused(cx);
         Menu::open(
@@ -577,7 +646,15 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let layout = Layout::get(cx);
+        let width = layout.width(window);
+        let list_open = self.current.is_none() || layout.list_open(width);
+        let list_width = if self.current.is_none() {
+            layout.list
+        } else {
+            layout.left(width)
+        };
         let theme = cx.theme().clone();
         let (muted, danger) = (theme.muted_foreground, theme.danger);
         let rows = self.rows(cx);
@@ -592,12 +669,28 @@ impl Render for Workspace {
             .size_full()
             .key_context(CONTEXT)
             .on_action(cx.listener(|this, _: &Search, window, cx| {
+                this.set_list(true, window, cx);
                 this.search
                     .update(cx, |search, cx| search.focus(window, cx));
             }))
             .on_action(cx.listener(|this, _: &NewThread, window, cx| {
                 this.open_new_thread(window, cx);
             }))
+            .on_action(cx.listener(move |this, _: &ToggleList, window, cx| {
+                if this.current.is_some() {
+                    this.set_list(!list_open, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusMode, window, cx| {
+                if this.current.is_some() {
+                    let mut layout = Layout::get(cx);
+                    layout.focus = !layout.focus;
+                    this.apply_layout(layout, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| this.zoom(1, window, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, window, cx| this.zoom(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &ZoomReset, window, cx| this.zoom(0, window, cx)))
             .on_action(cx.listener(|this, _: &StopTurn, window, cx| {
                 let searching = this.search.read(cx).focus_handle(cx).is_focused(window);
                 if let Some(thread) = this.current.as_ref().filter(|_| !searching) {
@@ -612,14 +705,31 @@ impl Render for Workspace {
             .items_start()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(
+            .children((!list_open && !layout.focus).then(|| {
                 v_flex()
-                    .w(rems(16.25))
+                    .w(rems(list_width))
                     .h_full()
                     .flex_none()
                     .bg(theme.sidebar)
-                    .border_r_1()
-                    .border_color(theme.border)
+                    .items_center()
+                    .pt(rems(if cfg!(target_os = "macos") { 2.75 } else { 0.5 }))
+                    .child(
+                        Button::new("show-list")
+                            .ghost()
+                            .label("›")
+                            .tooltip("Show threads")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.set_list(true, window, cx)),
+                            ),
+                    )
+            }))
+            .children(list_open.then(|| {
+                v_flex()
+                    .relative()
+                    .w(rems(list_width))
+                    .h_full()
+                    .flex_none()
+                    .bg(theme.sidebar)
                     .child(
                         TitleBar::new()
                             .window_controls(false)
@@ -636,10 +746,36 @@ impl Render for Workspace {
                             .child(self.render_new_thread(cx)),
                     )
                     .child(
-                        div()
+                        h_flex()
                             .px_2()
                             .pb_2()
-                            .child(Input::new(&self.search).cleanable(true)),
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.search).cleanable(true)),
+                            )
+                            .children(self.current.is_some().then(|| {
+                                Button::new("focus-mode")
+                                    .ghost()
+                                    .small()
+                                    .label("Focus")
+                                    .tooltip("Hide both sidebars")
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(FocusMode), cx)
+                                    })
+                            }))
+                            .children(self.current.is_some().then(|| {
+                                Button::new("hide-list")
+                                    .ghost()
+                                    .small()
+                                    .label("‹")
+                                    .tooltip("Hide threads")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_list(false, window, cx)
+                                    }))
+                            })),
                     )
                     .children(
                         self.list_error
@@ -670,12 +806,13 @@ impl Render for Workspace {
                             }),
                         )
                         .flex_1(),
-                    ),
-            )
+                    )
+                    .child(layout::divider(Side::List))
+            }))
             .child(div().flex_1().min_w_0().h_full().map(|pane| {
                 match &self.current {
                     Some(thread) => pane.child(thread.clone()),
-                    None => pane.children(thread_view::window_bar(cx)).child(
+                    None => pane.children(thread_view::window_bar(window, cx)).child(
                         div()
                             .p_5()
                             .text_color(muted)
@@ -683,5 +820,55 @@ impl Render for Workspace {
                     ),
                 }
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{TestAppContext, base::Root, test::TestWindowExt as _};
+
+    #[gpui_kit::test]
+    fn workspace_shortcuts_preserve_sidebar_choices(cx: &mut TestAppContext) {
+        let path =
+            std::env::temp_dir().join(format!("vellkite-layout-{}.json", std::process::id()));
+        assert!(!path.exists());
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_keys(cx);
+            cx.set_global(layout::SettingsFile(path.clone()));
+        });
+        let window = cx.add_window(|window, cx| {
+            let workspace = cx.new(|cx| {
+                let mut workspace = Workspace::new(None, window, cx);
+                workspace.current = Some(workspace.new_view(window, cx));
+                workspace
+            });
+            Root::new(workspace, window, cx)
+        });
+        let mut press = |key: &str| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.press(key, cx);
+                window.render_frame(cx);
+                let layout = Layout::get(cx);
+                assert_eq!(cx.theme().font_size, px(f32::from(layout.size)));
+                layout
+            })
+            .unwrap()
+        };
+        assert!(press(bundle::shortcut!("b")).collapsed);
+        assert!(press(bundle::shortcut!("shift-j")).focus);
+        let restored = press(bundle::shortcut!("shift-j"));
+        assert!(!restored.focus && restored.collapsed);
+        assert_eq!(press(bundle::shortcut!("=")).size, 19);
+        assert_eq!(press(bundle::shortcut!("-")).size, 18);
+        assert_eq!(press(bundle::shortcut!("-")).size, 17);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["textSize"], 17);
+        assert_eq!(press(bundle::shortcut!("0")).size, 18);
+        assert!(!press(bundle::shortcut!("f")).collapsed);
+        std::fs::remove_file(path).unwrap();
     }
 }

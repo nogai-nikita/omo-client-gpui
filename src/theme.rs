@@ -11,15 +11,13 @@ use serde_json::Value;
 /// Colors by appearance and by their name in the library's theme files.
 const COLORS: &str = include_str!("theme.json");
 
-/// The size of one rem in pixels. Messages and lists use a bit less than that.
-const TEXT_SIZE: f32 = 18.;
-const CODE_SIZE: f32 = 15.;
+const CODE_SCALE: f32 = 15. / 18.;
 
-pub fn init(cx: &mut App) {
+pub fn set_size(size: u8, cx: &mut App) {
     let colors: Value = serde_json::from_str(COLORS).expect("theme.json is part of the client");
     let theme = Theme::global_mut(cx);
-    theme.light_theme = customize(&theme.light_theme, &colors["light"]);
-    theme.dark_theme = customize(&theme.dark_theme, &colors["dark"]);
+    theme.light_theme = customize(&theme.light_theme, &colors["light"], size);
+    theme.dark_theme = customize(&theme.dark_theme, &colors["dark"], size);
 }
 
 /// Follows the light or dark appearance of the system.
@@ -27,10 +25,10 @@ pub fn follow_system(window: &mut Window, cx: &mut App) {
     Theme::sync_system_appearance(Some(window), cx);
 }
 
-fn customize(config: &ThemeConfig, colors: &Value) -> Rc<ThemeConfig> {
+fn customize(config: &ThemeConfig, colors: &Value, size: u8) -> Rc<ThemeConfig> {
     let mut changed = serde_json::to_value(config).expect("a theme is plain data");
-    changed["font.size"] = TEXT_SIZE.into();
-    changed["mono_font.size"] = CODE_SIZE.into();
+    changed["font.size"] = size.into();
+    changed["mono_font.size"] = (f32::from(size) * CODE_SCALE).into();
     for (name, color) in colors.as_object().into_iter().flatten() {
         changed["colors"][name] = color.clone();
     }
