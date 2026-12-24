@@ -98,7 +98,7 @@ The window has no title bar. To move it, drag the empty space next to **New thre
 
 To start a new thread, select **New thread**, and then select a project or folder. The thread joins the list when you send its first message.
 
-To read what the model thought, select **Thinking** in the thread. To enlarge an image from a tool, select the tool.
+Select a step count to see the activity between messages. The summary shows the current operation while it runs. Failed steps and image previews stay visible even when the group is closed. Select a step to read its details or enlarge its images.
 
 To use a skill, type `$`. To use a command, type `/` at the start of a message. Then select one from the list, or press Tab or Enter. These commands do the same as the buttons in the window:
 

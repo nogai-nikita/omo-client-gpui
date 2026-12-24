@@ -15,7 +15,7 @@ use gpui_kit::{
     Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _,
     Subscription, Task, Window,
     assets::IconName,
-    base::StyledExt as _,
+    base::{StyledExt as _, TestSupportExt as _},
     component::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -52,6 +52,7 @@ use crate::{
     usage::{self, Level, Usage},
 };
 
+mod activity;
 mod panel;
 
 pub use panel::{load as load_panel, window_bar};
@@ -156,6 +157,8 @@ pub struct ThreadView {
     config: Option<EngineConfig>,
     requests: HashMap<String, Request>,
     transcript: Transcript,
+    rows: Vec<activity::Row>,
+    open_groups: HashSet<usize>,
     scroller: Entity<MessageScrollerState>,
     /// Parsed Markdown, created when a reply first scrolls into view.
     markdown: HashMap<usize, Entity<TextViewState>>,
@@ -279,6 +282,8 @@ impl ThreadView {
             config: None,
             requests: HashMap::new(),
             transcript: Transcript::default(),
+            rows: Vec::new(),
+            open_groups: HashSet::new(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             markdown: HashMap::new(),
             reveals: HashMap::new(),
@@ -741,7 +746,9 @@ impl ThreadView {
             self.reveals.clear();
             self.expanded.clear();
             self.diffs.clear();
-            let count = self.transcript.items().len();
+            self.open_groups.clear();
+            self.rows = activity::rows(self.transcript.items(), &self.open_groups);
+            let count = self.rows.len();
             self.scroller.update(cx, |scroller, cx| {
                 scroller.reset(count, cx);
                 scroller.scroll_to_end(cx);
@@ -812,11 +819,8 @@ impl ThreadView {
             .map(|(ix, reveal)| (moved(ix), reveal))
             .collect();
         self.expanded = self.expanded.drain().map(moved).collect();
-        self.scroller.update(cx, |scroller, cx| {
-            // In two steps, so the message being read stays where it is.
-            scroller.prepend(count, cx);
-            scroller.splice(count..count + 1, 0, cx);
-        });
+        self.open_groups = self.open_groups.drain().map(moved).collect();
+        self.sync_rows(Some(count), cx);
         cx.notify();
     }
 
@@ -1826,12 +1830,18 @@ impl ThreadView {
                 }
             }
         }
+        if added > 0
+            || changed
+                .iter()
+                .any(|&ix| activity::pinned(&self.transcript.items()[ix]))
+        {
+            self.sync_rows(None, cx);
+        }
         self.scroller.update(cx, |scroller, cx| {
             for ix in changed.into_iter().filter(|ix| *ix < known) {
-                scroller.remeasure_items(ix..ix + 1, cx);
-            }
-            if added > 0 {
-                scroller.append(added, cx);
+                if let Some(row) = activity::position(&self.rows, ix) {
+                    scroller.remeasure_items(row..row + 1, cx);
+                }
             }
         });
         if !self.reveals.is_empty() && !self.revealing {
@@ -1870,9 +1880,11 @@ impl ThreadView {
                 if let Some(state) = markdown.get(ix) {
                     state.update(cx, |state, cx| state.push_str(next, cx));
                 }
-                scroller.update(cx, |scroller, cx| {
-                    scroller.remeasure_items(*ix..*ix + 1, cx);
-                });
+                if let Some(row) = activity::position(&self.rows, *ix) {
+                    scroller.update(cx, |scroller, cx| {
+                        scroller.remeasure_items(row..row + 1, cx);
+                    });
+                }
             }
             // A reply that may still grow keeps its place.
             reveal.shown().len() < text.len() || streaming.contains(ix)
@@ -1889,9 +1901,11 @@ impl ThreadView {
         if !self.expanded.remove(&ix) {
             self.expanded.insert(ix);
         }
-        self.scroller.update(cx, |scroller, cx| {
-            scroller.remeasure_items(ix..ix + 1, cx);
-        });
+        if let Some(row) = activity::position(&self.rows, ix) {
+            self.scroller.update(cx, |scroller, cx| {
+                scroller.remeasure_items(row..row + 1, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -2008,7 +2022,8 @@ impl ThreadView {
                     .child(
                         step(("thinking-text", ix), tools::THINKING, "Thinking")
                             .children((!expanded).then(|| div().min_w_0().truncate().child(line)))
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
+                            .test_support(),
                     )
                     .children(expanded.then(|| {
                         div()
@@ -2049,7 +2064,8 @@ impl ThreadView {
                             .children(status.map(|(text, color)| {
                                 div().flex_none().text_color(color).child(text)
                             }))
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
+                            .test_support(),
                     )
                     .children((!images.is_empty()).then(|| {
                         // A fixed size, so nothing jumps when an image finishes decoding.
@@ -2310,7 +2326,10 @@ impl Render for ThreadView {
             .child(
                 div().flex_1().min_h_0().child(
                     MessageScroller::new("thread", self.scroller.clone(), move |ix, _, cx| {
-                        let item = view.update(cx, |this, cx| this.render_item(ix, cx));
+                        let item = view.update(cx, |this, cx| match this.rows[ix] {
+                            activity::Row::Group(start) => this.render_group(start, cx),
+                            activity::Row::Item(item) => this.render_item(item, cx),
+                        });
                         div().w_full().max_w(READING_WIDTH).mx_auto().child(item)
                     })
                     // Each item has the space that suits it.
