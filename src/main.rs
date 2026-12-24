@@ -5,6 +5,7 @@ mod reveal;
 mod thread_view;
 mod threads;
 mod transcript;
+mod usage;
 mod workspace;
 
 use std::path::PathBuf;
@@ -46,7 +47,11 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| Workspace::new(config, window, cx))
+                cx.new(|cx| {
+                    let mut workspace = Workspace::new(config, window, cx);
+                    workspace.update_omo(cx);
+                    workspace
+                })
             })
             .detach_and_log_err(cx);
             cx.activate(true);

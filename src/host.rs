@@ -1,17 +1,30 @@
-//! Finds the engine that already has a thread open and connects to it.
+//! Connects to the engine that runs a thread.
+//!
+//! An engine host is a process of its own that outlives this app. One host runs all
+//! threads opened here. A thread that OmO has open runs in OmO's host instead.
 
 use std::{
     fs,
     io::{BufRead as _, BufReader, Write as _},
     os::unix::{fs::MetadataExt as _, net::UnixStream},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Mutex,
     time::Duration,
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
+
+use crate::{
+    engine::{EngineConfig, Source},
+    threads,
+};
+
+/// Held while omo's files are replaced or an engine starts from them.
+static INSTALL: Mutex<()> = Mutex::new(());
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -19,10 +32,54 @@ pub struct Connection {
     pub reader: BufReader<UnixStream>,
     pub writer: UnixStream,
     pub session: String,
+    pub own: bool,
 }
 
-/// Returns None when no running engine has the thread open.
-pub fn attach(file: &Path, id: &str) -> Result<Option<Connection>> {
+/// A command that the engine refused.
+#[derive(Debug)]
+struct Refused {
+    code: String,
+    message: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+pub fn open(config: &EngineConfig) -> Result<Connection> {
+    let own = own_socket()?;
+    let mut open = json!({"cwd": config.cwd, "kind": "interactive"});
+    match &config.source {
+        Source::New => {}
+        Source::Fork(source) => open["forkFrom"] = json!(source),
+        Source::Session { file, id } => {
+            if let Some(connection) = attach(file, id, &own)? {
+                return Ok(connection);
+            }
+            open["sessionPath"] = json!(file);
+        }
+    }
+    if let Some(permission) = config.permission {
+        open["permissionPreset"] = json!(permission);
+    }
+    let mut connection = match working_host(&own)? {
+        Some(connection) => connection,
+        None => {
+            start_host(&config.program, &own)?;
+            let stream = UnixStream::connect(&own).context("could not reach the engine")?;
+            greet(stream)?.0
+        }
+    };
+    connection.own = true;
+    open_session(connection, open)
+}
+
+/// Joins the engine that has the thread open. None if no running engine has.
+fn attach(file: &Path, id: &str, own: &Path) -> Result<Option<Connection>> {
     let holders = file.with_file_name("session-holders").join(id);
     let Ok(holders) = fs::read_dir(holders) else {
         return Ok(None);
@@ -41,12 +98,124 @@ pub fn attach(file: &Path, id: &str) -> Result<Option<Connection>> {
         let Ok(stream) = UnixStream::connect(socket) else {
             continue;
         };
-        return join(stream, file).map(Some);
+        let (mut connection, instance) = greet(stream)?;
+        connection.own = Path::new(socket) == own;
+        // With the instance named, this only joins: it never opens a second copy.
+        let open = json!({"sessionPath": file, "expectedHostInstance": instance});
+        match open_session(connection, open) {
+            Ok(connection) => return Ok(Some(connection)),
+            Err(error) => match error.downcast_ref::<Refused>() {
+                // The engine let go of the thread since it wrote the record.
+                Some(refused)
+                    if ["session_not_held", "owner_changed"].contains(&&*refused.code) => {}
+                _ => return Err(error),
+            },
+        }
     }
     Ok(None)
 }
 
-fn join(stream: UnixStream, file: &Path) -> Result<Connection> {
+/// Updates omo. Returns what changed, or None if omo is up to date. Engines that
+/// are running keep working. This blocks.
+pub fn update(program: &Path) -> Result<Option<String>> {
+    let _installing = INSTALL.lock().unwrap();
+    let output = Command::new(program)
+        .arg("update")
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("could not start {}. Is omo installed?", program.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "{}",
+            stderr.trim().lines().last().unwrap_or("unknown error")
+        );
+    }
+    Ok(updated(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// The change that `omo update` reports as `omo 1.0 -> 1.1 (engine: …)`.
+fn updated(output: &str) -> Option<String> {
+    let change = output
+        .lines()
+        .find_map(|line| line.strip_prefix("omo ")?.split_once(" -> "));
+    let (before, after) = change?;
+    let after = after.split(' ').next()?;
+    Some(format!("Updated omo from {before} to {after}"))
+}
+
+/// Connects to this app's host if it has to keep running as it is. A host of a new
+/// version takes over the threads, but that ends their background commands and
+/// questions, so it has to wait for them.
+fn working_host(socket: &Path) -> Result<Option<Connection>> {
+    let Ok(stream) = UnixStream::connect(socket) else {
+        return Ok(None);
+    };
+    let (mut connection, _) = greet(stream)?;
+    if INSTALL.try_lock().is_err() {
+        return Ok(Some(connection));
+    }
+    let mut ask = |command| call(&mut connection.reader, &mut connection.writer, command);
+    let listed = ask(json!({"type": "list_sessions"}))?;
+    for session in listed["sessions"].as_array().into_iter().flatten() {
+        if session["dormant"] == true {
+            continue;
+        }
+        match ask(json!({"type": "get_state", "sessionId": session["sessionId"]})) {
+            Ok(state) if is_working(&state) => return Ok(Some(connection)),
+            Ok(_) => {}
+            // The thread closed since it was listed.
+            Err(error) if error.is::<Refused>() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+fn is_working(state: &Value) -> bool {
+    let asks = |list: &str| state[list].as_array().is_some_and(|list| !list.is_empty());
+    state["activity"]["busy"] == true
+        || state["isStreaming"] == true
+        || state["isCompacting"] == true
+        || asks("pendingQuestions")
+        || asks("pendingDialogs")
+}
+
+/// Each data folder of this app has a host of its own.
+fn own_socket() -> Result<PathBuf> {
+    let owner = format!("i:omo-client-gpui:{}", threads::data_folder()?.display());
+    let key = hex::encode(Sha256::digest(owner));
+    Ok(agent_dir()?
+        .join("rpc/shards")
+        .join(format!("i-{}.sock", &key[..16])))
+}
+
+/// Starts the host unless it is running. After an update of omo, this also moves
+/// idle threads to a host of the new version.
+fn start_host(program: &Path, socket: &Path) -> Result<()> {
+    let _installed = INSTALL.lock().unwrap();
+    let output = Command::new(program)
+        .args(["host", "ensure", "--socket"])
+        .arg(socket)
+        .current_dir(agent_dir()?)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("could not start {}. Is omo installed?", program.display()))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+    let reason = answer["detail"].as_str().or(answer["reason"].as_str());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    bail!(
+        "the engine did not start: {}",
+        reason.unwrap_or(stderr.trim())
+    )
+}
+
+/// Proves both sides and returns the connection, still without a session, and the
+/// id of the host's instance.
+fn greet(stream: UnixStream) -> Result<(Connection, Value)> {
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
@@ -55,7 +224,7 @@ fn join(stream: UnixStream, file: &Path) -> Result<Connection> {
     getrandom::fill(&mut nonce).context("no random numbers available")?;
     let nonce = hex::encode(nonce);
     let info = json!({"type": "get_protocol_info", "auth": {"client_nonce": nonce}});
-    let info = call(&mut reader, &mut writer, info)?;
+    let mut info = call(&mut reader, &mut writer, info)?;
     let capabilities = info["capabilities"].as_array();
     let fenced = capabilities.is_some_and(|all| all.iter().any(|c| c == "expected_host_instance"));
     ensure!(fenced, "the running engine is too old to share a thread");
@@ -66,25 +235,28 @@ fn join(stream: UnixStream, file: &Path) -> Result<Connection> {
         &mut writer,
         json!({"type": "authenticate", "client_proof": proof}),
     )?;
-
-    // With the instance named, this only joins: it never opens a second copy.
-    let open = json!({
-        "type": "open_session",
-        "sessionPath": file,
-        "expectedHostInstance": info["instanceId"],
-        "retain_on_disconnect": true,
-    });
-    let opened = call(&mut reader, &mut writer, open)?;
-    let session = opened["sessionId"]
-        .as_str()
-        .context("the engine named no session")?
-        .into();
-    writer.set_read_timeout(None)?;
-    Ok(Connection {
+    let client = json!({"type": "set_client_info", "capabilities": ["question"]});
+    call(&mut reader, &mut writer, client)?;
+    let connection = Connection {
         reader,
         writer,
-        session,
-    })
+        session: String::new(),
+        own: false,
+    };
+    Ok((connection, info["instanceId"].take()))
+}
+
+fn open_session(mut connection: Connection, mut open: Value) -> Result<Connection> {
+    open["type"] = json!("open_session");
+    // Without this, the thread would end when this app disconnects.
+    open["retain_on_disconnect"] = json!(true);
+    let opened = call(&mut connection.reader, &mut connection.writer, open)?;
+    let session = opened["sessionId"]
+        .as_str()
+        .context("the engine named no session")?;
+    connection.session = session.into();
+    connection.writer.set_read_timeout(None)?;
+    Ok(connection)
 }
 
 /// Checks that the engine knows the launch key, then proves that we do.
@@ -125,7 +297,7 @@ fn launch_key(launch: &str) -> Result<Vec<u8>> {
     )?)
 }
 
-fn agent_dir() -> Result<PathBuf> {
+pub fn agent_dir() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("OMO_CODING_AGENT_DIR") {
         return Ok(dir.into());
     }
@@ -151,14 +323,38 @@ fn call(
         let mut record: Value = serde_json::from_slice(&line)?;
         if record["type"] == "response" && record["id"] == id.as_str() {
             if record["success"] != true {
-                bail!(
-                    "{}",
-                    record["error"]
-                        .as_str()
-                        .unwrap_or("the running engine refused")
-                );
+                let text = |key: &str| record[key].as_str().map(str::to_string);
+                return Err(Refused {
+                    code: text("errorCode").unwrap_or_default(),
+                    message: text("error").unwrap_or("the engine refused".into()),
+                }
+                .into());
             }
             return Ok(record["data"].take());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_what_an_update_changed() {
+        let output = "omo is updated via bun: bun add\nomo 5.1.1 -> 5.1.2 (engine: senpi 7)\n";
+        let change = updated(output);
+        assert_eq!(change.as_deref(), Some("Updated omo from 5.1.1 to 5.1.2"));
+        assert_eq!(
+            updated("omo 5.1.2 is up to date (omo-ai@latest is 5.1.2)"),
+            None
+        );
+    }
+
+    #[test]
+    fn keeps_a_host_with_background_work_or_questions() {
+        let idle = json!({"activity": {"busy": false}, "pendingQuestions": []});
+        assert!(!is_working(&idle));
+        assert!(is_working(&json!({"activity": {"busy": true}})));
+        assert!(is_working(&json!({"pendingQuestions": [{"id": "q"}]})));
     }
 }

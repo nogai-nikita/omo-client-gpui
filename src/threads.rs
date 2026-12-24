@@ -1,17 +1,20 @@
-//! Lists threads and reads their stored history. OmO's own files are only read;
-//! threads started in this app are remembered in a file of its own.
+//! Lists threads and reads their stored history. The files of omo and of the OmO app
+//! are only read; what this app knows about threads is in a file of its own.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    sync::Mutex,
 };
 
 use anyhow::{Context as _, Result};
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
+
+use crate::{host, transcript};
 
 /// Enough for the last screens of a thread, and quick to parse.
 const PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
@@ -29,6 +32,8 @@ pub struct ThreadInfo {
     pub active: i64,
 }
 
+/// The threads in omo's session files. If the OmO app was used here, its titles and
+/// approval modes count, and threads it archived or deleted are left out.
 pub fn list() -> Result<Vec<ThreadInfo>> {
     let mut threads = Vec::new();
     let mut known = HashSet::new();
@@ -65,18 +70,35 @@ pub fn list() -> Result<Vec<ThreadInfo>> {
             }
         }
     }
-    // OmO lists these too once it finds them, and then its title and state count.
-    let own = own_threads(&own_file()?)?;
-    threads.extend(
-        own.into_iter()
-            .filter(|thread| !known.contains(&thread.session_id)),
-    );
+    threads.extend(sessions(&host::agent_dir()?.join("sessions"), &known)?);
+    // OmO only notes use while it runs, so messages sent here count too.
+    let notes = read_notes(&notes_file()?)?;
+    for thread in &mut threads {
+        let used = notes[&thread.session_id]["used"]
+            .as_i64()
+            .unwrap_or_default();
+        thread.active = thread.active.max(used);
+    }
     threads.sort_by_key(|thread| std::cmp::Reverse(thread.active));
     Ok(threads)
 }
 
-/// The folders of OmO's projects, most recently used first.
-pub fn projects() -> Result<Vec<(String, PathBuf)>> {
+/// The folders to start a thread in, most recently used first: OmO's projects, and
+/// then the folders of other threads.
+pub fn projects(threads: &[ThreadInfo]) -> Result<Vec<(String, PathBuf)>> {
+    let mut projects = app_projects()?;
+    for thread in threads {
+        let listed =
+            |(title, folder): &(String, PathBuf)| *title == thread.project || *folder == thread.cwd;
+        if !projects.iter().any(listed) {
+            projects.push((thread.project.clone(), thread.cwd.clone()));
+        }
+    }
+    projects.retain(|(_, folder)| folder.is_dir());
+    Ok(projects)
+}
+
+fn app_projects() -> Result<Vec<(String, PathBuf)>> {
     let Some(db) = open()? else {
         return Ok(Vec::new());
     };
@@ -87,11 +109,7 @@ pub fn projects() -> Result<Vec<(String, PathBuf)>> {
          ORDER BY max(coalesce(t.latest_user_message_at, t.updated_at, p.updated_at)) DESC",
     )?;
     let rows = query.query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?.into())))?;
-    let projects = rows.collect::<Result<Vec<(String, PathBuf)>, _>>()?;
-    Ok(projects
-        .into_iter()
-        .filter(|(_, folder)| folder.is_dir())
-        .collect())
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// None when the OmO app has never run here.
@@ -129,61 +147,181 @@ fn open_at(path: &Path) -> Result<Connection> {
     )?)
 }
 
-fn own_file() -> Result<PathBuf> {
-    let folder = match std::env::var_os("OMO_CLIENT_HOME") {
-        Some(folder) => folder.into(),
-        None => std::env::home_dir()
-            .context("no home folder")?
-            .join("Library/Application Support/omo-client-gpui"),
-    };
-    Ok(folder.join("threads.json"))
+/// Where this app keeps its own files.
+pub fn data_folder() -> Result<PathBuf> {
+    if let Some(folder) = std::env::var_os("OMO_CLIENT_HOME") {
+        return Ok(folder.into());
+    }
+    let home = std::env::home_dir().context("no home folder")?;
+    Ok(home.join("Library/Application Support/omo-client-gpui"))
 }
 
-/// Keeps a thread started here in the list, also when OmO is not running.
-pub fn remember(thread: &ThreadInfo) -> Result<()> {
-    remember_in(&own_file()?, thread)
+/// Notes on any thread by session id: when it was last used here, and whether it
+/// compacts automatically.
+fn notes_file() -> Result<PathBuf> {
+    Ok(data_folder()?.join("notes.json"))
 }
 
-fn remember_in(path: &Path, thread: &ThreadInfo) -> Result<()> {
-    let mut records = own_records(path)?;
-    records.push(json!({
-        "title": thread.title,
-        "cwd": thread.cwd,
-        "file": thread.file,
-        "sessionId": thread.session_id,
-        "started": thread.active,
-    }));
-    fs::create_dir_all(path.parent().context("no folder for the thread list")?)?;
-    let new = path.with_extension("json.new");
-    fs::write(&new, serde_json::to_vec_pretty(&records)?)?;
-    Ok(fs::rename(new, path)?)
-}
-
-fn own_records(path: &Path) -> Result<Vec<Value>> {
+fn read_notes(path: &Path) -> Result<Value> {
     if !path.exists() {
-        return Ok(Vec::new());
+        return Ok(json!({}));
     }
     serde_json::from_slice(&fs::read(path)?)
         .with_context(|| format!("cannot read {}", path.display()))
 }
 
-fn own_threads(path: &Path) -> Result<Vec<ThreadInfo>> {
-    let threads = own_records(path)?.into_iter().filter_map(|record| {
-        let file = PathBuf::from(record["file"].as_str()?);
-        let cwd = PathBuf::from(record["cwd"].as_str()?);
-        let used = fs::metadata(&file).and_then(|meta| meta.modified()).ok();
-        let used = used.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
-        Some(ThreadInfo {
-            title: record["title"].as_str()?.into(),
-            project: cwd.file_name().unwrap_or_default().to_string_lossy().into(),
-            session_id: record["sessionId"].as_str()?.into(),
-            permission: None,
-            active: used.map_or(record["started"].as_i64()?, |used| used.as_secs() as i64),
-            cwd,
-            file,
-        })
-    });
-    Ok(threads.collect())
+fn note(path: &Path, session_id: &str, key: &str, value: Value) -> Result<()> {
+    let mut notes = read_notes(path)?;
+    notes[session_id][key] = value;
+    write_json(path, &notes)
+}
+
+pub fn mark_used(session_id: &str) -> Result<()> {
+    let now = Utc::now().timestamp();
+    note(&notes_file()?, session_id, "used", json!(now))
+}
+
+pub fn set_auto_compaction(session_id: &str, on: bool) -> Result<()> {
+    note(&notes_file()?, session_id, "autoCompaction", json!(on))
+}
+
+/// None if nobody chose for this thread.
+pub fn auto_compaction(session_id: &str) -> Result<Option<bool>> {
+    Ok(read_notes(&notes_file()?)?[session_id]["autoCompaction"].as_bool())
+}
+
+/// Replaces the file in one step, so a crash can't leave half of it.
+fn write_json(path: &Path, value: &Value) -> Result<()> {
+    fs::create_dir_all(path.parent().context("the file has no folder")?)?;
+    let new = path.with_extension("json.new");
+    fs::write(&new, serde_json::to_vec_pretty(value)?)?;
+    Ok(fs::rename(new, path)?)
+}
+
+/// What the list needs from a session file. Files only grow, so what was read stays.
+#[derive(Default)]
+struct Session {
+    read: u64,
+    id: String,
+    cwd: PathBuf,
+    /// A subagent's session, which belongs to another thread.
+    child: bool,
+    name: Option<String>,
+    first_message: Option<String>,
+    used: i64,
+}
+
+impl Session {
+    fn read_on(&mut self, path: &Path) -> Result<()> {
+        let mut file = File::open(path)?;
+        if file.metadata()?.len() < self.read {
+            *self = Self::default();
+        }
+        file.seek(SeekFrom::Start(self.read))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        // The last line may still be being written.
+        let end = bytes.iter().rposition(|byte| *byte == b'\n');
+        let bytes = &bytes[..end.map_or(0, |end| end + 1)];
+        self.read += bytes.len() as u64;
+        for line in bytes.split(|byte| *byte == b'\n') {
+            self.add(line);
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, line: &[u8]) {
+        // Files get long, so only lines that matter are parsed.
+        let start = String::from_utf8_lossy(&line[..line.len().min(300)]);
+        let wanted = start.starts_with(r#"{"type":"session"#)
+            || start.starts_with(r#"{"type":"message"#) && start.contains(r#""role":"user""#);
+        if !wanted {
+            return;
+        }
+        let Ok(entry) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        let text = |key: &str| entry[key].as_str().unwrap_or_default().to_string();
+        match entry["type"].as_str() {
+            Some("session") => {
+                self.id = text("id");
+                self.cwd = text("cwd").into();
+                self.child = entry["spawnedBy"].is_object();
+            }
+            Some("session_info") => self.name = Some(text("name")).filter(|name| !name.is_empty()),
+            Some("message") => {
+                let message = transcript::text_of(&entry["message"]);
+                self.first_message.get_or_insert_with(|| title(&message));
+                let time = DateTime::parse_from_rfc3339(&text("timestamp"));
+                self.used = time.map_or(self.used, |time| time.timestamp());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn title(message: &str) -> String {
+    let line = message.lines().find(|line| !line.trim().is_empty());
+    line.unwrap_or("Image").trim().chars().take(80).collect()
+}
+
+/// The threads in a folder of session files that have a message and aren't known yet.
+fn sessions(folder: &Path, known: &HashSet<String>) -> Result<Vec<ThreadInfo>> {
+    static READ: Mutex<Option<HashMap<PathBuf, Session>>> = Mutex::new(None);
+    let mut read = READ.lock().unwrap();
+    let read = read.get_or_insert_default();
+    let mut threads = Vec::new();
+    if !folder.exists() {
+        return Ok(threads);
+    }
+    for project in fs::read_dir(folder)? {
+        let project = project?.path();
+        if !project.is_dir() {
+            continue;
+        }
+        for file in fs::read_dir(project)? {
+            let file = file?.path();
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            let Some(name) = name.strip_suffix(".jsonl") else {
+                continue;
+            };
+            // Names end in the session id, so known files needn't be read.
+            if name.rsplit('_').next().is_some_and(|id| known.contains(id)) {
+                continue;
+            }
+            let session = read.entry(file.clone()).or_default();
+            session
+                .read_on(&file)
+                .with_context(|| format!("cannot read {}", file.display()))?;
+            let Some(first) = session.first_message.as_ref().filter(|_| !session.child) else {
+                continue;
+            };
+            let folder = session.cwd.file_name().unwrap_or_default();
+            threads.push(ThreadInfo {
+                title: session.name.as_ref().unwrap_or(first).clone(),
+                project: folder.to_string_lossy().into(),
+                cwd: session.cwd.clone(),
+                file,
+                session_id: session.id.clone(),
+                permission: None,
+                active: session.used,
+            });
+        }
+    }
+    Ok(threads)
+}
+
+/// The model that the thread last used.
+pub fn last_model(entries: &[Value]) -> Option<String> {
+    let model = entries
+        .iter()
+        .rev()
+        .find_map(|entry| match entry["type"].as_str()? {
+            "model_change" => entry["modelId"].as_str(),
+            "message" => entry["message"]["model"].as_str(),
+            _ => None,
+        });
+    model.map(str::to_string)
 }
 
 /// OmO's name for an approval mode, as the engine spells it. An unknown mode asks.
@@ -226,7 +364,7 @@ fn parse_tail(bytes: &[u8]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use std::io::Write as _;
 
     #[test]
     fn skips_lines_that_are_cut_off() {
@@ -235,28 +373,52 @@ mod tests {
     }
 
     #[test]
-    fn remembers_threads_started_here() {
-        let folder = std::env::temp_dir().join(format!("omo-client-test-{}", std::process::id()));
-        let path = folder.join("threads.json");
-        for (title, active) in [("one", 1), ("two", 2)] {
-            let thread = ThreadInfo {
-                title: title.into(),
-                project: String::new(),
-                cwd: "/work/project".into(),
-                file: folder.join(title),
-                session_id: title.into(),
-                permission: None,
-                active,
-            };
-            remember_in(&path, &thread).unwrap();
+    fn lists_threads_from_session_files() {
+        let root = std::env::temp_dir().join(format!("omo-client-list-{}", std::process::id()));
+        let folder = root.join("--work-project--");
+        fs::create_dir_all(&folder).unwrap();
+        let header =
+            |id: &str| format!(r#"{{"type":"session","id":"{id}","cwd":"/work/project"}}"#);
+        let message = r#"{"type":"message","timestamp":"1970-01-01T00:00:07.000Z","message":{"role":"user","content":"\nFix it\nplease"}}"#;
+        let child = r#"{"type":"session","id":"d","cwd":"/work","spawnedBy":{"taskId":"t"}}"#;
+        for (id, content) in [
+            ("a", format!("{}\n{message}\n", header("a"))),
+            ("b", format!("{}\n", header("b"))),
+            ("c", format!("{}\n{message}\n", header("c"))),
+            ("d", format!("{child}\n{message}\n")),
+        ] {
+            fs::write(folder.join(format!("2026_{id}.jsonl")), content).unwrap();
         }
-        let threads = own_threads(&path).unwrap();
-        fs::remove_dir_all(&folder).unwrap();
-        let listed: Vec<_> = threads
-            .iter()
-            .map(|t| (&*t.title, &*t.project, t.active))
-            .collect();
-        assert_eq!(listed, [("one", "project", 1), ("two", "project", 2)]);
+        let list = || {
+            let threads = sessions(&root, &HashSet::from(["c".to_string()])).unwrap();
+            let listed = threads.into_iter();
+            let listed = listed.map(|t| (t.session_id, t.title, t.project, t.active));
+            listed.collect::<Vec<_>>()
+        };
+        let unnamed = list();
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(folder.join("2026_a.jsonl"))
+            .unwrap();
+        file.write_all(b"{\"type\":\"session_info\",\"name\":\"Repair\"}\n{\"type\":\"mess")
+            .unwrap();
+        let named = list();
+        fs::remove_dir_all(&root).unwrap();
+        let thread = |title: &str| ("a".into(), title.into(), "project".into(), 7);
+        assert_eq!(
+            (unnamed, named),
+            (vec![thread("Fix it")], vec![thread("Repair")])
+        );
+    }
+
+    #[test]
+    fn knows_the_model_a_thread_used() {
+        let entries = [
+            json!({"type": "model_change", "modelId": "old"}),
+            json!({"type": "message", "message": {"role": "assistant", "model": "new"}}),
+            json!({"type": "message", "message": {"role": "user"}}),
+        ];
+        assert_eq!(last_model(&entries).as_deref(), Some("new"));
     }
 
     #[test]
@@ -283,5 +445,20 @@ mod tests {
         let closed: Result<i64> = read();
         fs::remove_dir_all(&folder).unwrap();
         assert_eq!((open.unwrap(), closed.unwrap()), (7, 7));
+    }
+
+    #[test]
+    fn keeps_notes_on_each_thread() {
+        let folder = std::env::temp_dir().join(format!("omo-client-notes-{}", std::process::id()));
+        let path = folder.join("notes.json");
+        note(&path, "a", "used", json!(5)).unwrap();
+        note(&path, "a", "autoCompaction", json!(false)).unwrap();
+        note(&path, "b", "used", json!(6)).unwrap();
+        let notes = read_notes(&path).unwrap();
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(
+            notes,
+            json!({"a": {"used": 5, "autoCompaction": false}, "b": {"used": 6}})
+        );
     }
 }

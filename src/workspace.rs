@@ -8,7 +8,7 @@ use std::{
 use gpui_kit::{
     Anchor, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window,
+    Styled as _, Subscription, Task, Window,
     component::{
         ActiveTheme as _,
         button::Button,
@@ -23,7 +23,8 @@ use gpui_kit::{
 
 use crate::{
     engine::{self, EngineConfig, Source},
-    thread_view::{Started, ThreadView},
+    host,
+    thread_view::{ThreadEvent, ThreadView},
     threads::{self, ThreadInfo},
 };
 
@@ -31,6 +32,9 @@ pub struct Workspace {
     threads: Vec<ThreadInfo>,
     projects: Vec<(String, PathBuf)>,
     list_error: Option<SharedString>,
+    /// News about omo or a problem with saving, and whether it is an error.
+    notice: Option<(SharedString, bool)>,
+    _refresh: Task<()>,
     /// Every thread opened in this window by session id, so returning to one shows it at once.
     views: HashMap<String, Entity<ThreadView>>,
     /// The selected thread's session id. None until a new thread has its first message.
@@ -45,6 +49,8 @@ impl Workspace {
             threads: Vec::new(),
             projects: Vec::new(),
             list_error: None,
+            notice: None,
+            _refresh: Task::ready(()),
             views: HashMap::new(),
             selected: None,
             current: None,
@@ -61,32 +67,72 @@ impl Workspace {
         this
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        let read = || anyhow::Ok((threads::list()?, threads::projects()?));
-        match read() {
-            Ok((threads, projects)) => {
-                (self.threads, self.projects, self.list_error) = (threads, projects, None);
-            }
-            Err(error) => self.list_error = Some(format!("{error:#}").into()),
+    /// Updates omo if the client runs on the one of the terminal.
+    pub fn update_omo(&mut self, cx: &mut Context<Self>) {
+        let program = engine::default_program();
+        if !engine::updates_here(&program) {
+            return;
         }
+        self.notice = Some(("Checking for omo updates…".into(), false));
+        let updating = cx.background_spawn(async move { host::update(&program) });
+        cx.spawn(async move |this, cx| {
+            let updated = updating.await;
+            // Fails only if the window closed meanwhile.
+            let _ = this.update(cx, |this, cx| {
+                this.notice = match updated {
+                    Ok(change) => change.map(|change| (change.into(), false)),
+                    Err(error) => Some((format!("Could not update omo: {error:#}").into(), true)),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let reading = cx.background_spawn(async {
+            let threads = threads::list()?;
+            let projects = threads::projects(&threads)?;
+            anyhow::Ok((threads, projects))
+        });
+        self._refresh = cx.spawn(async move |this, cx| {
+            let read = reading.await;
+            // Fails only if the window closed meanwhile.
+            let _ = this.update(cx, |this, cx| {
+                match read {
+                    Ok((threads, projects)) => {
+                        (this.threads, this.projects, this.list_error) = (threads, projects, None);
+                    }
+                    Err(error) => this.list_error = Some(format!("{error:#}").into()),
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn new_view(&self, window: &mut Window, cx: &mut Context<Self>) -> Entity<ThreadView> {
+        let view = cx.new(|cx| ThreadView::new(window, cx));
+        cx.subscribe(&view, |this, view, event, cx| {
+            if let ThreadEvent::Used(session_id) = event {
+                if this.current.as_ref() == Some(&view) {
+                    this.selected = Some(session_id.clone());
+                }
+                this.views.insert(session_id.clone(), view);
+                if let Err(error) = threads::mark_used(session_id) {
+                    let text = format!("Could not save when the thread was used: {error:#}");
+                    this.notice = Some((text.into(), true));
+                }
+            }
+            this.refresh(cx);
+        })
+        .detach();
+        view
     }
 
     /// Shows a new thread. It joins the list with its first message.
     fn start(&mut self, config: EngineConfig, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| ThreadView::new(window, cx));
-        cx.subscribe(&view, |this, view, Started(thread), cx| {
-            let saved = threads::remember(thread);
-            if this.current.as_ref() == Some(&view) {
-                this.selected = Some(thread.session_id.clone());
-            }
-            this.views.insert(thread.session_id.clone(), view);
-            this.refresh(cx);
-            if let Err(error) = saved {
-                this.list_error = Some(format!("Could not save the thread list: {error:#}").into());
-            }
-        })
-        .detach();
+        let view = self.new_view(window, cx);
         self.selected = None;
         self.show(view, config, window, cx);
     }
@@ -150,10 +196,14 @@ impl Workspace {
         if self.selected.as_ref() == Some(&thread.session_id) {
             return;
         }
-        let view = self.views.entry(thread.session_id.clone());
-        let view = view
-            .or_insert_with(|| cx.new(|cx| ThreadView::new(window, cx)))
-            .clone();
+        let view = match self.views.get(&thread.session_id) {
+            Some(view) => view.clone(),
+            None => {
+                let view = self.new_view(window, cx);
+                self.views.insert(thread.session_id.clone(), view.clone());
+                view
+            }
+        };
         self.selected = Some(thread.session_id.clone());
         let config = EngineConfig {
             program: engine::default_program(),
@@ -239,6 +289,10 @@ impl Render for Workspace {
                             .clone()
                             .map(|error| div().p_3().text_sm().text_color(danger).child(error)),
                     )
+                    .children(self.notice.clone().map(|(text, error)| {
+                        let color = if error { danger } else { muted };
+                        div().px_3().pb_2().text_xs().text_color(color).child(text)
+                    }))
                     .child(
                         uniform_list(
                             "threads",

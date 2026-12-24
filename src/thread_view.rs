@@ -1,10 +1,10 @@
 //! The window content: one thread, its input box, and its approval prompts.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -21,12 +21,13 @@ use gpui_kit::{
         input::{InputEvent, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenuItem},
         message_scroller::{MessageScroller, MessageScrollerState},
+        switch::Switch,
         text::{TextView, TextViewState},
         v_flex,
     },
     div, img,
     prelude::FluentBuilder as _,
-    px,
+    px, relative,
 };
 use serde_json::{Value, json};
 
@@ -34,8 +35,9 @@ use crate::{
     attachments,
     engine::{Engine, EngineConfig, EngineEvent, Source},
     reveal::Reveal,
-    threads::{self, ThreadInfo},
+    threads,
     transcript::{Changed, Item, Patch, ToolStatus, Transcript},
+    usage::{self, Level, Usage},
 };
 
 /// Often enough to look continuous, because each bit also fades in.
@@ -49,6 +51,11 @@ enum Request {
     SetModel,
     Prompt(String),
     Abort,
+    Stats,
+    Limits,
+    Compact,
+    AutoCompaction(bool),
+    Unload,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -66,8 +73,21 @@ struct Model {
     name: SharedString,
 }
 
+struct Question {
+    id: String,
+    text: SharedString,
+    /// Each option's label and description.
+    options: Vec<(SharedString, SharedString)>,
+    multiple: bool,
+    selected: BTreeSet<usize>,
+}
+
 struct Dialog {
     id: String,
+    /// The question tool's own id for its request.
+    request: String,
+    /// Questions from the agent. They stay until someone answers, also after the turn.
+    questions: Vec<Question>,
     title: SharedString,
     /// The text to start from, when the agent asks for a typed answer.
     typed: Option<String>,
@@ -75,16 +95,23 @@ struct Dialog {
     choices: Vec<(SharedString, Value)>,
 }
 
-/// A new thread has its first message.
-pub struct Started(pub ThreadInfo);
+pub enum ThreadEvent {
+    /// The stored thread changed, for example its title.
+    Changed,
+    /// The thread with this session id got a message.
+    Used(String),
+}
 
-impl EventEmitter<Started> for ThreadView {}
+impl EventEmitter<ThreadEvent> for ThreadView {}
 
 pub struct ThreadView {
-    /// None until the engine opens, and after it stops or is released.
+    /// None until the engine opens, and after it stops or lets go of the thread.
     engine: Option<Engine>,
-    /// The previous engine, while it is still shutting down.
-    closing: Option<async_channel::Receiver<()>>,
+    /// The model that the stored thread last used, until the engine opened it.
+    last_model: Option<String>,
+    model_id: Option<String>,
+    /// How to open the thread again.
+    config: Option<EngineConfig>,
     requests: HashMap<String, Request>,
     transcript: Transcript,
     scroller: Entity<MessageScrollerState>,
@@ -98,16 +125,21 @@ pub struct ThreadView {
     /// Parsed patches of expanded edits. None if a patch could not be parsed.
     diffs: HashMap<usize, Option<Entity<DiffState>>>,
     attachments: Vec<Arc<Image>>,
-    cwd: PathBuf,
     /// Where the engine stores the thread, once known.
     file: Option<PathBuf>,
     session_id: Option<String>,
     /// The thread is new, so its first message must be announced.
     unlisted: bool,
-    started: Option<Started>,
+    events: Vec<ThreadEvent>,
     loading_older: bool,
     dialogs: VecDeque<Dialog>,
     input: Entity<TextareaState>,
+    usage: Usage,
+    show_usage: bool,
+    /// What a summary should keep.
+    compact_input: Entity<TextareaState>,
+    compacting: bool,
+    auto_compaction: bool,
     /// Holds the typed answer to the dialog named in `answering`.
     answer_input: Entity<TextareaState>,
     answering: Option<String>,
@@ -115,7 +147,9 @@ pub struct ThreadView {
     session: SharedString,
     phase: Phase,
     busy: bool,
-    /// The thread is out of view, so its engine goes away once it is idle.
+    /// The engine closed the thread, but it can be opened again.
+    closed: bool,
+    /// The thread is out of view, and its engine was asked to let go of it.
     releasing: bool,
     /// Entries read from the file, which can reach further back than the engine's answer.
     preview: Vec<Value>,
@@ -141,6 +175,7 @@ impl ThreadView {
             TextareaState::new(window, cx)
                 .auto_grow(1, 10)
                 .submit_on_enter(true)
+                .placeholder("Type an answer")
         });
         let answer_events = cx.subscribe_in(&answer_input, window, |this, _, event, _, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
@@ -155,7 +190,9 @@ impl ThreadView {
 
         Self {
             engine: None,
-            closing: None,
+            last_model: None,
+            model_id: None,
+            config: None,
             requests: HashMap::new(),
             transcript: Transcript::default(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
@@ -166,20 +203,29 @@ impl ThreadView {
             expanded_tools: HashSet::new(),
             diffs: HashMap::new(),
             attachments: Vec::new(),
-            cwd: PathBuf::new(),
             file: None,
             session_id: None,
             unlisted: false,
-            started: None,
+            events: Vec::new(),
             loading_older: false,
             dialogs: VecDeque::new(),
             input,
+            usage: Usage::default(),
+            show_usage: false,
+            compact_input: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(1, 4)
+                    .placeholder("What should the summary keep? (optional)")
+            }),
+            compacting: false,
+            auto_compaction: true,
             answer_input,
             answering: None,
             models: Vec::new(),
             session: "Starting…".into(),
             phase: Phase::Opening,
             busy: false,
+            closed: false,
             releasing: false,
             preview: Vec::new(),
             late_entries: Vec::new(),
@@ -203,27 +249,21 @@ impl ThreadView {
         }
         self.phase = Phase::Opening;
         self.session = "Opening…".into();
-        self.cwd = config.cwd.clone();
+        self.config = Some(config.clone());
         self.unlisted = !matches!(config.source, Source::Session { .. });
         if let Source::Session { file, .. } = &config.source {
             self.file = Some(file.clone());
             match threads::preview(file) {
                 Ok(entries) => {
                     self.show(Transcript::from_entries(&entries, None), cx);
+                    self.last_model = threads::last_model(&entries);
                     self.preview = entries;
                 }
                 Err(error) => self.fail(format!("Could not read the thread: {error:#}"), cx),
             }
         }
         let stored = !matches!(config.source, Source::New);
-        let closing = self.closing.take();
-        let opening = cx.background_spawn(async move {
-            if let Some(closing) = closing {
-                // Nothing is ever sent: this ends when the old engine has exited.
-                let _ = closing.recv().await;
-            }
-            Engine::open(&config)
-        });
+        let opening = cx.background_spawn(async move { Engine::open(&config) });
         self._events = cx.spawn(async move |this, cx| {
             let events = match opening.await {
                 Ok((engine, events)) => {
@@ -255,6 +295,8 @@ impl ThreadView {
 
     fn opened(&mut self, engine: Engine, stored: bool, cx: &mut Context<Self>) {
         self.engine = Some(engine);
+        self.requests.clear();
+        self.dialogs.clear();
         self.request(json!({"type": "get_state"}), Request::State);
         self.request(json!({"type": "get_available_models"}), Request::Models);
         if stored {
@@ -265,7 +307,13 @@ impl ThreadView {
         } else {
             self.phase = Phase::Ready;
         }
+        self.request_stats();
+        self.request(json!({"type": "get_subscription_limits"}), Request::Limits);
         cx.notify();
+    }
+
+    fn request_stats(&mut self) {
+        self.request(json!({"type": "get_session_stats"}), Request::Stats);
     }
 
     fn fail(&mut self, reason: String, cx: &mut Context<Self>) {
@@ -277,24 +325,42 @@ impl ThreadView {
         });
     }
 
-    /// Lets go of the engine, so OmO can open the thread. A running turn finishes first.
+    /// Leaves the thread. A running turn, background work, and questions stay with
+    /// the engine. If there is none of that, the engine closes the thread, so OmO
+    /// can open it.
     pub fn release(&mut self, cx: &mut Context<Self>) {
         self.releasing = true;
-        self.release_if_idle();
+        if self.phase == Phase::Ready && self.engine.as_ref().is_some_and(Engine::is_own) {
+            self.request(json!({"type": "unload_session"}), Request::Unload);
+        } else {
+            self.disconnect();
+        }
         cx.notify();
     }
 
-    fn release_if_idle(&mut self) {
-        if self.releasing && !self.busy {
-            if let Some(engine) = self.engine.take() {
-                self.closing = engine.close();
-            }
-            self._events = Task::ready(());
-            self.requests.clear();
-            self.dialogs.clear();
-            self.late_entries.clear();
-            self.preview.clear();
+    fn disconnect(&mut self) {
+        self.engine = None;
+        self._events = Task::ready(());
+        self.busy = false;
+        self.compacting = false;
+        self.requests.clear();
+        self.dialogs.clear();
+        self.late_entries.clear();
+        self.preview.clear();
+    }
+
+    /// The engine closed the thread: it was idle for long, or omo was updated.
+    fn reopen(&mut self, cx: &mut Context<Self>) {
+        self.disconnect();
+        let Some(mut config) = self.config.clone().filter(|_| !self.releasing) else {
+            return;
+        };
+        if let (Some(file), Some(id)) = (self.file.clone(), self.session_id.clone())
+            && !self.unlisted
+        {
+            config.source = Source::Session { file, id };
         }
+        self.start(config, cx);
     }
 
     /// Replaces the thread. If everything is shown already, nothing moves.
@@ -402,6 +468,28 @@ impl ThreadView {
         entries.extend(late);
         self.phase = Phase::Ready;
         self.show(Transcript::from_entries(&entries, leaf.as_deref()), cx);
+        self.report_other_model(cx);
+    }
+
+    /// An engine that doesn't know a thread's model silently picks another one.
+    fn report_other_model(&mut self, cx: &mut Context<Self>) {
+        let (Some(before), Some(now)) = (self.last_model.take(), &self.model_id) else {
+            return;
+        };
+        if before == *now {
+            return;
+        }
+        let text = format!(
+            "This thread last used {before}, but the engine opened it with {now}. To change the model, select its name below."
+        );
+        let shown =
+            |item: &Item| matches!(item, Item::Notice { text: notice, .. } if *notice == text);
+        if !self.transcript.items().iter().any(shown) {
+            self.change(cx, |this| {
+                this.transcript.push_notice(text, true);
+                Vec::new()
+            });
+        }
     }
 
     fn request(&mut self, command: Value, request: Request) {
@@ -499,24 +587,25 @@ impl ThreadView {
             }
         }
         self.receive_events(events, cx);
-        if let Some(started) = self.started.take() {
-            cx.emit(started);
+        for event in self.events.drain(..) {
+            cx.emit(event);
         }
-        self.release_if_idle();
+        if self.closed {
+            self.closed = false;
+            self.reopen(cx);
+        }
     }
 
     fn receive_events(&mut self, batch: Vec<EngineEvent>, cx: &mut Context<Self>) {
         self.change(cx, |this| {
             let changes = batch.into_iter().filter_map(|event| match event {
                 EngineEvent::Record(record) => this.receive_record(&record),
-                EngineEvent::Exited { status, stderr } => {
-                    this.engine = None;
+                EngineEvent::Disconnected(reason) => {
+                    this.disconnect();
                     this.phase = Phase::Stopped;
-                    this.busy = false;
-                    this.dialogs.clear();
                     this.session = "Not running".into();
-                    let text = format!("The engine stopped ({status}).\n{}", stderr.trim());
-                    this.transcript.push_notice(text.trim(), true);
+                    let text = format!("Lost the engine ({reason}). Select another thread and come back to reconnect.");
+                    this.transcript.push_notice(text, true);
                     None
                 }
             });
@@ -528,12 +617,39 @@ impl ThreadView {
         match record["type"].as_str()? {
             "response" => self.receive_response(record),
             "agent_start" => self.busy = true,
+            "session_info_changed" => self.events.push(ThreadEvent::Changed),
             "agent_settled" => {
+                self.events.push(ThreadEvent::Changed);
                 self.busy = false;
                 // Another app may have answered these.
-                self.dialogs.clear();
+                self.dialogs.retain(|dialog| !dialog.questions.is_empty());
             }
-            "model_changed" => self.show_model(&record["model"]),
+            "turn_end" => self.request_stats(),
+            "question_resolved" => {
+                let request = &record["requestId"];
+                self.dialogs.retain(|dialog| *request != *dialog.request);
+            }
+            "subscription_limits" => self.usage.update_account(record),
+            "compaction_start" => self.compacting = true,
+            "compaction_end" => self.finish_compaction(record),
+            "session_parked" => self.closed = true,
+            "session_closed" => match record["reason"].as_str() {
+                Some("handoff_parked" | "idle_evicted" | "host_shutdown") => self.closed = true,
+                reason => {
+                    self.disconnect();
+                    self.phase = Phase::Stopped;
+                    self.session = "Not running".into();
+                    let text = format!(
+                        "The engine closed the thread ({}).",
+                        reason.unwrap_or("no reason given")
+                    );
+                    self.transcript.push_notice(text, true);
+                }
+            },
+            "model_changed" => {
+                self.show_model(&record["model"]);
+                self.request_stats();
+            }
             "extension_ui_request" => self.receive_ui_request(record),
             "entry_appended" if self.phase == Phase::Opening => {
                 self.late_entries.push(record["entry"].clone());
@@ -561,6 +677,11 @@ impl ThreadView {
                 Request::State => "Could not read the session state",
                 Request::Models => "Could not list the models",
                 Request::SetModel => "Could not switch the model",
+                Request::Stats => "Could not read the statistics",
+                Request::Limits => "Could not read the subscription limits",
+                Request::Compact => "Could not compact",
+                Request::AutoCompaction(_) => "Could not change automatic compaction",
+                Request::Unload => return self.disconnect(),
                 Request::History => {
                     self.phase = Phase::Ready;
                     "Could not load the history"
@@ -575,14 +696,32 @@ impl ThreadView {
         match request {
             Request::State => {
                 self.busy = data["isStreaming"] == true;
+                self.compacting = data["isCompacting"] == true;
+                self.auto_compaction = data["autoCompactionEnabled"] != false;
                 self.show_model(&data["model"]);
                 self.file = data["sessionFile"]
                     .as_str()
                     .map(PathBuf::from)
                     .or(self.file.take());
                 self.session_id = data["sessionId"].as_str().map(str::to_string);
+                for list in ["pendingDialogs", "pendingQuestions"] {
+                    for record in data[list].as_array().into_iter().flatten() {
+                        self.receive_ui_request(record);
+                    }
+                }
+                self.apply_auto_compaction();
             }
-            Request::Prompt(text) => self.announce(&text),
+            Request::Prompt(_) => {
+                self.unlisted = false;
+                self.events
+                    .extend(self.session_id.clone().map(ThreadEvent::Used));
+            }
+            Request::Stats => self.usage.set_stats(data),
+            Request::Limits => self.usage.set_accounts(&data["accounts"]),
+            Request::AutoCompaction(on) => self.auto_compaction = on,
+            // Otherwise the engine still works on something, and keeps the thread.
+            Request::Unload if data["outcome"] == "unloaded" => self.closed = true,
+            Request::Unload if self.releasing => self.disconnect(),
             Request::Models => {
                 let models = data["models"].as_array().into_iter().flatten();
                 let models = models.filter_map(|model| {
@@ -596,47 +735,13 @@ impl ThreadView {
                 self.models = models.collect();
             }
             Request::History | Request::Abort | Request::SetModel => {}
+            Request::Compact | Request::Unload => {}
         }
     }
 
     /// Puts a new thread in the thread list, named after its first message.
-    fn announce(&mut self, text: &str) {
-        let (true, Some(file), Some(session_id)) = (self.unlisted, &self.file, &self.session_id)
-        else {
-            return;
-        };
-        let title: String = text
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .take(80)
-            .collect();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        self.started = Some(Started(ThreadInfo {
-            title: if title.is_empty() {
-                "Image".into()
-            } else {
-                title
-            },
-            project: self
-                .cwd
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into(),
-            cwd: self.cwd.clone(),
-            file: file.clone(),
-            session_id: session_id.clone(),
-            permission: None,
-            active: now.as_secs() as i64,
-        }));
-        self.unlisted = false;
-    }
-
     fn show_model(&mut self, model: &Value) {
+        self.model_id = model["id"].as_str().map(str::to_string);
         self.session = model["name"]
             .as_str()
             .unwrap_or("No model selected")
@@ -644,7 +749,74 @@ impl ThreadView {
             .into();
     }
 
+    /// The thread's own setting wins over the engine's, which forgets it on closing.
+    fn apply_auto_compaction(&mut self) {
+        let Some(id) = &self.session_id else { return };
+        match threads::auto_compaction(id) {
+            Ok(Some(on)) if on != self.auto_compaction => self.request_auto_compaction(on),
+            Ok(_) => {}
+            Err(error) => self.transcript.push_notice(format!("{error:#}"), true),
+        }
+    }
+
+    fn request_auto_compaction(&mut self, on: bool) {
+        let command = json!({"type": "set_auto_compaction", "enabled": on});
+        self.request(command, Request::AutoCompaction(on));
+    }
+
+    fn set_auto_compaction(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.request_auto_compaction(on);
+        let saved = self
+            .session_id
+            .as_ref()
+            .map(|id| threads::set_auto_compaction(id, on));
+        if let Some(Err(error)) = saved {
+            self.change(cx, |this| {
+                this.transcript
+                    .push_notice(format!("Could not save the setting: {error:#}"), true);
+                Vec::new()
+            });
+        }
+        cx.notify();
+    }
+
+    fn compact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let keep = self.compact_input.read(cx).value().trim().to_string();
+        let mut command = json!({"type": "compact"});
+        if !keep.is_empty() {
+            command["customInstructions"] = json!(keep);
+        }
+        self.request(command, Request::Compact);
+        self.compacting = true;
+        self.show_usage = false;
+        self.compact_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn finish_compaction(&mut self, record: &Value) {
+        self.compacting = false;
+        self.request_stats();
+        if self.phase != Phase::Ready {
+            return;
+        }
+        // The answer to a compaction started here reports its error.
+        let asked = self
+            .requests
+            .values()
+            .any(|request| matches!(request, Request::Compact));
+        if record["result"].is_object() {
+            self.transcript.push_compaction(&record["result"]);
+        } else if let Some(error) = record["errorMessage"].as_str().filter(|_| !asked) {
+            self.transcript.push_notice(error, true);
+        }
+    }
+
     fn receive_ui_request(&mut self, record: &Value) {
+        // An open request comes again with the state after connecting.
+        if self.dialogs.iter().any(|dialog| record["id"] == *dialog.id) {
+            return;
+        }
         let text = |key: &str| record[key].as_str().unwrap_or_default().to_string();
         let cancel = || ("Cancel".into(), json!({"cancelled": true}));
         let choices = match record["method"].as_str() {
@@ -667,12 +839,16 @@ impl ThreadView {
                 ("No".into(), json!({"confirmed": false})),
             ],
             Some("input" | "editor") => vec![cancel()],
+            Some("question") => vec![("Dismiss".into(), json!({"cancelled": true}))],
             _ => return,
         };
         let title = [text("title"), text("message")].join("\n");
         let typed = matches!(record["method"].as_str(), Some("input" | "editor"));
+        let questions = record["questions"].as_array().into_iter().flatten();
         self.dialogs.push_back(Dialog {
             id: text("id"),
+            request: text("requestId"),
+            questions: questions.map(Question::new).collect(),
             typed: typed.then(|| text("prefill")),
             title: title.trim().to_string().into(),
             choices,
@@ -681,25 +857,84 @@ impl ThreadView {
 
     /// Moves the cursor to the answer box when the agent asks for text.
     fn prepare_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let asked = self
-            .dialogs
-            .front()
-            .and_then(|dialog| Some((&dialog.id, dialog.typed.as_ref()?)));
-        let id = asked.map(|(id, _)| id.clone());
+        let asks = |dialog: &&Dialog| dialog.typed.is_some() || !dialog.questions.is_empty();
+        let asked = self.dialogs.front().filter(asks);
+        let id = asked.map(|dialog| dialog.id.clone());
         if id == self.answering {
             return;
         }
         match asked {
-            Some((_, text)) => self.answer_input.update(cx, |input, cx| {
-                input.set_value(text.clone(), window, cx);
-                input.focus(window, cx);
+            Some(dialog) => self.answer_input.update(cx, |input, cx| {
+                input.set_value(dialog.typed.clone().unwrap_or_default(), window, cx);
+                // A question can come at any time, so it must not catch what you type.
+                if dialog.typed.is_some() {
+                    input.focus(window, cx);
+                }
             }),
             None => self.focus(window, cx),
         }
         self.answering = id;
     }
 
+    fn choose(&mut self, question: usize, option: usize, cx: &mut Context<Self>) {
+        let nothing_typed = self.answer_input.read(cx).value().trim().is_empty();
+        let Some(dialog) = self.dialogs.front_mut() else {
+            return;
+        };
+        let single = dialog.questions.len() == 1;
+        let Some(question) = dialog.questions.get_mut(question) else {
+            return;
+        };
+        if question.multiple {
+            if !question.selected.remove(&option) {
+                question.selected.insert(option);
+            }
+        } else {
+            question.selected = BTreeSet::from([option]);
+            if single && nothing_typed {
+                self.answer_questions(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn answer_questions(&mut self, cx: &mut Context<Self>) {
+        let text = self.answer_input.read(cx).value().trim().to_string();
+        let Some(dialog) = self.dialogs.front() else {
+            return;
+        };
+        let one = dialog.questions.len() == 1;
+        let mut answers = serde_json::Map::new();
+        for question in &dialog.questions {
+            let labels = question.selected.iter().map(|ix| &*question.options[*ix].0);
+            let mut answer = json!({"selected": labels.collect::<Vec<_>>()});
+            if one && !text.is_empty() {
+                answer["text"] = json!(text);
+            } else if question.selected.is_empty() {
+                continue;
+            }
+            answers.insert(question.id.clone(), answer);
+        }
+        let mut answer = json!({"answers": answers});
+        if !one && !text.is_empty() {
+            answer["comment"] = json!(text);
+        } else if answers.is_empty() {
+            return;
+        }
+        if let (Some(engine), Some(dialog)) = (&self.engine, self.dialogs.pop_front()) {
+            engine.answer(&dialog.id, answer);
+        }
+        cx.notify();
+    }
+
     fn answer_typed(&mut self, cx: &mut Context<Self>) {
+        if self
+            .dialogs
+            .front()
+            .is_some_and(|dialog| !dialog.questions.is_empty())
+        {
+            return self.answer_questions(cx);
+        }
         let text = self.answer_input.read(cx).value().to_string();
         if let Some(dialog) = self.dialogs.pop_front_if(|dialog| dialog.typed.is_some())
             && let Some(engine) = &self.engine
@@ -968,6 +1203,20 @@ impl ThreadView {
                     })
                     .into_any_element()
             }
+            Item::Compaction(compaction) => row
+                .text_sm()
+                .text_color(if compaction.lost {
+                    theme.danger
+                } else {
+                    theme.muted_foreground
+                })
+                .child(usage::compaction_line(compaction))
+                .into_any_element(),
+            Item::Stats(stats) => row
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(usage::turn_line(stats))
+                .into_any_element(),
             Item::Notice { text, error } => row
                 .text_sm()
                 .text_color(if *error {
@@ -980,7 +1229,136 @@ impl ThreadView {
         }
     }
 
+    fn render_question(
+        &self,
+        ix: usize,
+        question: &Question,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .gap_2()
+            .pb_2()
+            .child(question.text.clone())
+            .when(question.multiple, |pane| {
+                pane.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Select all that apply"),
+                )
+            })
+            .children(
+                question
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(option, (label, description))| {
+                        let button =
+                            Button::new(("option", ix * 100 + option)).label(label.clone());
+                        let button = if question.selected.contains(&option) {
+                            button.primary()
+                        } else {
+                            button.outline()
+                        };
+                        h_flex()
+                            .gap_3()
+                            .child(button.on_click(
+                                cx.listener(move |this, _, _, cx| this.choose(ix, option, cx)),
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_color(muted)
+                                    .child(description.clone()),
+                            )
+                    }),
+            )
+    }
+
+    fn render_context(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let color = match self.usage.level() {
+            Level::Normal => theme.muted_foreground,
+            Level::High => theme.warning,
+            Level::Critical => theme.danger,
+        };
+        Button::new("context")
+            .ghost()
+            .child(div().text_color(color).child(self.usage.context()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_usage = !this.show_usage;
+                cx.notify();
+            }))
+    }
+
+    fn render_usage(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let color = match self.usage.level() {
+            Level::Normal => theme.primary,
+            Level::High => theme.warning,
+            Level::Critical => theme.danger,
+        };
+        let filled = (self.usage.percent().unwrap_or_default() / 100.).clamp(0., 1.);
+        let ready = self.phase == Phase::Ready;
+        v_flex()
+            .gap_3()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .text_sm()
+            .child(format!("Context: {}", self.usage.context()))
+            .child(
+                div()
+                    .h(px(6.))
+                    .w_full()
+                    .rounded_full()
+                    .bg(theme.muted)
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .bg(color)
+                            .w(relative(filled as f32)),
+                    ),
+            )
+            .child(Textarea::new(&self.compact_input))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(
+                        Button::new("compact")
+                            .primary()
+                            .label("Compact now")
+                            .disabled(!ready || self.busy || self.compacting)
+                            .on_click(cx.listener(|this, _, window, cx| this.compact(window, cx))),
+                    )
+                    .child(
+                        Switch::new("auto-compaction")
+                            .checked(self.auto_compaction)
+                            .label("Compact automatically in this thread")
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.set_auto_compaction(*on, cx)
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .text_color(theme.muted_foreground)
+                    .children(
+                        self.usage
+                            .totals()
+                            .map(|totals| format!("This thread: {totals}")),
+                    )
+                    .children(self.usage.limits()),
+            )
+    }
+
     fn render_dialog(&self, dialog: &Dialog, cx: &mut Context<Self>) -> impl IntoElement {
+        let typed = dialog.typed.is_some() || !dialog.questions.is_empty();
         v_flex()
             .gap_2()
             .p_3()
@@ -993,16 +1371,23 @@ impl ThreadView {
                     .max_h(px(240.))
                     .overflow_y_scroll()
                     .text_sm()
-                    .child(dialog.title.clone()),
+                    .when(!dialog.title.is_empty(), |pane| {
+                        pane.child(dialog.title.clone())
+                    })
+                    .children(
+                        dialog
+                            .questions
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, question)| self.render_question(ix, question, cx)),
+                    ),
             )
-            .when(dialog.typed.is_some(), |pane| {
-                pane.child(Textarea::new(&self.answer_input))
-            })
+            .when(typed, |pane| pane.child(Textarea::new(&self.answer_input)))
             .child(
                 h_flex()
                     .flex_wrap()
                     .gap_2()
-                    .when(dialog.typed.is_some(), |row| {
+                    .when(typed, |row| {
                         row.child(
                             Button::new("answer")
                                 .primary()
@@ -1028,6 +1413,23 @@ impl ThreadView {
     }
 }
 
+impl Question {
+    fn new(record: &Value) -> Self {
+        let text =
+            |value: &Value| SharedString::from(value.as_str().unwrap_or_default().to_string());
+        let options = record["options"].as_array().into_iter().flatten();
+        Self {
+            id: record["id"].as_str().unwrap_or_default().into(),
+            text: text(&record["question"]),
+            options: options
+                .map(|option| (text(&option["label"]), text(&option["description"])))
+                .collect(),
+            multiple: record["multiSelect"] == true,
+            selected: BTreeSet::new(),
+        }
+    }
+}
+
 /// Fits a short diff. A long one scrolls inside its box.
 fn diff_height(patch: &Patch) -> Pixels {
     let rows = patch
@@ -1043,7 +1445,11 @@ impl Render for ThreadView {
         self.prepare_answer(window, cx);
         let view = cx.entity();
         let ready = self.phase == Phase::Ready;
-        let status = if self.busy { "Working…" } else { "" };
+        let status = match (self.compacting, self.busy) {
+            (true, _) => "Compacting…",
+            (_, true) => "Working…",
+            _ => "",
+        };
 
         let paste = view.clone();
 
@@ -1071,6 +1477,7 @@ impl Render for ThreadView {
                 v_flex()
                     .p_4()
                     .gap_2()
+                    .children(self.show_usage.then(|| self.render_usage(cx)))
                     .children(
                         self.dialogs
                             .front()
@@ -1114,7 +1521,13 @@ impl Render for ThreadView {
                             .justify_between()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child(h_flex().gap_3().child(self.render_model(cx)).child(status))
+                            .child(
+                                h_flex()
+                                    .gap_3()
+                                    .child(self.render_model(cx))
+                                    .child(self.render_context(cx))
+                                    .child(status),
+                            )
                             .child(
                                 h_flex()
                                     .gap_2()
@@ -1163,7 +1576,13 @@ mod tests {
         let view = view.unwrap();
         view.update(cx, |view, cx| view.opened(engine, false, cx));
         assert_eq!(next()["type"], "get_state");
-        assert_eq!(next()["type"], "get_available_models");
+        for kind in [
+            "get_available_models",
+            "get_session_stats",
+            "get_subscription_limits",
+        ] {
+            assert_eq!(next()["type"], kind);
+        }
 
         // Events are delivered when an update ends, so each action is its own update.
         let mut act = |action: &dyn Fn(&mut Window, &mut App)| {
@@ -1246,5 +1665,44 @@ mod tests {
         let image = json!({"type": "image", "data": "iVBORw==", "mimeType": "image/png"});
         assert_eq!(prompt["images"], json!([image]));
         act(&|_, cx| assert!(view.read(cx).attachments.is_empty()));
+
+        act(&|_, cx| {
+            let question = json!({"type": "extension_ui_request", "id": "q", "requestId": "r",
+                "method": "question", "questions": [
+                    {"id": "q1", "question": "Which?", "multiSelect": true,
+                        "options": [{"label": "A", "description": "First"}, {"label": "B"}]},
+                    {"id": "q2", "question": "When?", "options": [{"label": "Now"}]}]});
+            receive(question.clone(), cx);
+            receive(question, cx);
+            receive(json!({"type": "agent_settled"}), cx);
+        });
+        act(&|_, cx| assert_eq!(view.read(cx).dialogs.len(), 1));
+        act(&|window, cx| window.click(("option", 0_usize), cx));
+        act(&|window, cx| window.click(("option", 1_usize), cx));
+        act(&|window, cx| window.click(("option", 100_usize), cx));
+        act(&|window, cx| window.click("answer", cx));
+        let answers = json!({"q1": {"selected": ["A", "B"]}, "q2": {"selected": ["Now"]}});
+        let answer = json!({"type": "extension_ui_response", "id": "q", "answers": answers});
+        assert_eq!(next(), answer);
+
+        act(&|_, cx| {
+            let question = json!({"type": "extension_ui_request", "id": "q", "requestId": "r",
+                "method": "question", "questions": [{"id": "q1", "question": "Which?"}]});
+            receive(question, cx);
+            receive(json!({"type": "question_resolved", "requestId": "r"}), cx);
+            assert!(view.read(cx).dialogs.is_empty());
+        });
+
+        act(&|window, cx| window.click("context", cx));
+        act(&|window, cx| {
+            let input = view.read(cx).compact_input.clone();
+            input.update(cx, |input, cx| input.focus(window, cx));
+        });
+        act(&|window, cx| window.input("the plan", cx));
+        act(&|window, cx| window.click("compact", cx));
+        assert_eq!(next()["customInstructions"], "the plan");
+        act(&|_, cx| view.update(cx, |view, cx| view.release(cx)));
+        assert_eq!(next()["type"], "unload_session");
+        act(&|_, cx| assert!(view.read(cx).engine.is_some()));
     }
 }

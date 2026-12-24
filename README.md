@@ -1,12 +1,14 @@
 # omo-client-gpui
 
-A small native client for the [omo](https://github.com/code-yeongyu/oh-my-openagent) coding agent, built with [GPUI](https://github.com/zed-industries/gpui). It lists the threads of the OmO app and lets you continue them.
+A small native client for the [omo](https://github.com/code-yeongyu/oh-my-openagent) coding agent, built with [GPUI](https://github.com/zed-industries/gpui). It lists your omo threads, including the ones from the terminal and the OmO app, and lets you continue them.
 
 ## Requirements
 
 - macOS on Apple silicon.
 - Rust, installed with `rustup`. If you installed `rustup` with Homebrew, add `/opt/homebrew/opt/rustup/bin` to your `PATH`.
-- The OmO app in `/Applications`, or `omo` on your `PATH`. To use a different engine, set `OMO_BIN`.
+- The OmO app in `/Applications`, or `omo` on your `PATH`. To install `omo`, run `bun add -g --trust omo-ai`.
+
+If you've used the OmO app, the client takes thread titles, approval modes, and archived threads from its data in `~/.omo/desktop`.
 
 ## Run
 
@@ -14,10 +16,26 @@ A small native client for the [omo](https://github.com/code-yeongyu/oh-my-openag
 cargo run --release
 ```
 
+The client uses the engine inside the OmO app if the app is installed, because that engine can offer newer models. Otherwise, it uses the `omo` on your `PATH`. To use that one while the app is installed, set `OMO_BIN` to `omo`:
+
+```sh
+OMO_BIN=omo cargo run --release
+```
+
+If the client uses the `omo` on your `PATH`, it updates `omo` when it starts. This also updates the `omo` you use in the terminal. If the client's engine still has a running turn, a background command, or an open question, that engine stays in use. The client switches to the new version when you open a thread after that work has ended.
+
+To use another engine, set `OMO_BIN` to its path. The client doesn't update that engine or the one inside the OmO app.
+
+If the engine doesn't offer the model that a thread last used, it opens the thread with another model, and the client tells you.
+
 Select a thread to continue it. You can keep the OmO app open:
 
-- If OmO has the thread open, the client joins the same engine, and both apps show new messages.
-- Otherwise, the client starts an engine for the thread. It stops that engine when you select another thread and the current turn is finished. Until then, OmO can't open the thread.
+- If OmO has the thread open, the client joins OmO's engine, and both apps show new messages.
+- Otherwise, the client runs the thread in an engine of its own. While that engine has the thread, OmO can't open it.
+
+When you select another thread or quit the client, running turns, background commands, and open questions continue in the engine. If a thread has none of these, the engine closes it when you select another thread. A thread that's idle for 30 minutes closes by itself.
+
+To see how full the context is, look next to the model name. Select it to compact the thread, to turn automatic compaction on or off for that thread, and to see statistics and subscription limits. After a compaction, the client warns you if the summary failed.
 
 To start a new thread, select **New thread**, and then select a project or folder. The thread joins the list when you send its first message.
 
@@ -32,7 +50,7 @@ cargo run --release -- ~/projects/my-project
 cargo run --release -- --fork <session> ~/projects/my-project
 ```
 
-Existing threads keep the approval mode you chose in OmO. New threads use your omo settings. If the mode is `full-access`, the agent runs commands without asking.
+Threads from the OmO app keep the approval mode you chose there. Other threads use your omo settings. If the mode is `full-access`, the agent runs commands without asking.
 
 ## Test
 

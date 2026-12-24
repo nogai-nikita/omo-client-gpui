@@ -9,6 +9,7 @@ publish = false
 anyhow = "1"
 async-channel = "2"
 base64 = "0.22"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 getrandom = "0.4.4"
 gpui-kit = "1.1.0"
 # Compiles shaders at startup, so building does not need Xcode's Metal Toolchain.

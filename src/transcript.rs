@@ -5,6 +5,7 @@ use std::{
     sync::Arc,
 };
 
+use chrono::{DateTime, Utc};
 use gpui_kit::Image;
 use serde_json::Value;
 
@@ -48,6 +49,60 @@ pub enum Item {
         text: String,
         error: bool,
     },
+    Compaction(Compaction),
+    /// Ends a turn.
+    Stats(Stats),
+}
+
+/// Older messages were replaced with a summary.
+#[derive(Clone, Debug)]
+pub struct Compaction {
+    pub before: u64,
+    pub after: Option<u64>,
+    /// The engine's first number leaves out its instructions and tools.
+    pub estimated: bool,
+    /// No summary was written, so what the older messages said is gone.
+    pub lost: bool,
+}
+
+/// The size afterward is an estimate at first, and doesn't make it another compaction.
+impl PartialEq for Compaction {
+    fn eq(&self, other: &Self) -> bool {
+        (self.before, self.lost) == (other.before, other.lost)
+    }
+}
+
+impl Compaction {
+    fn new(result: &Value) -> Self {
+        let schema = result["details"]["schema"].as_str().unwrap_or_default();
+        Self {
+            before: result["tokensBefore"].as_u64().unwrap_or_default(),
+            after: result["estimatedTokensAfter"].as_u64(),
+            estimated: true,
+            lost: ["deterministic-fallback", "resume-slice"]
+                .iter()
+                .any(|kind| schema.contains(kind)),
+        }
+    }
+}
+
+/// What a turn used, over all of its model requests.
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+    /// From the message to the end of the reply.
+    pub duration_ms: i64,
+    /// The part of it that the model was replying.
+    pub replying_ms: i64,
+}
+
+/// Times differ a little between the live turn and the stored one.
+impl PartialEq for Stats {
+    fn eq(&self, other: &Self) -> bool {
+        (self.input, self.cached, self.output) == (other.input, other.cached, other.output)
+    }
 }
 
 impl Patch {
@@ -85,6 +140,11 @@ pub struct Transcript {
     tools: HashMap<String, usize>,
     /// Sent messages that are shown already but not yet echoed by the engine.
     unconfirmed: VecDeque<String>,
+    /// The turn so far, and when it started.
+    turn: Stats,
+    turn_started: Option<i64>,
+    /// The latest compaction still needs its real size.
+    unsized_compaction: bool,
 }
 
 impl Transcript {
@@ -151,11 +211,11 @@ impl Transcript {
         }
         for entry in branch.into_iter().rev() {
             match entry["type"].as_str() {
-                Some("message") => thread.load(std::slice::from_ref(&entry["message"])),
+                Some("message") => thread.load(&entry["message"], stored_at(entry)),
                 Some("custom_message") if entry["display"] == true => {
                     thread.push_notice(text_of(entry), false);
                 }
-                Some("compaction") => thread.push_notice("The agent compacted its context.", false),
+                Some("compaction") => thread.push_compaction(entry),
                 _ => {}
             }
         }
@@ -184,20 +244,58 @@ impl Transcript {
         self.items.splice(..1, older);
     }
 
-    /// Adds the messages of a stored session.
-    fn load(&mut self, messages: &[Value]) {
-        for message in messages {
-            match message["role"].as_str() {
-                Some("assistant") => {
-                    self.finish_assistant(message);
-                    for block in blocks(message, "toolCall") {
-                        self.start_tool(&block["id"], &block["name"], &block["arguments"]);
-                    }
+    /// Adds a stored message.
+    fn load(&mut self, message: &Value, stored_at: i64) {
+        match message["role"].as_str() {
+            Some("assistant") => {
+                self.finish_assistant(message, stored_at);
+                for block in blocks(message, "toolCall") {
+                    self.start_tool(&block["id"], &block["name"], &block["arguments"]);
                 }
-                Some("toolResult") => {
-                    self.finish_tool(&message["toolCallId"], message, &message["isError"]);
-                }
-                _ => self.start_message(message),
+            }
+            Some("toolResult") => {
+                self.finish_tool(&message["toolCallId"], message, &message["isError"]);
+            }
+            _ => self.start_message(message),
+        }
+    }
+
+    pub fn push_compaction(&mut self, result: &Value) {
+        let compaction = Compaction::new(result);
+        self.unsized_compaction = true;
+        self.items.push(Item::Compaction(compaction));
+    }
+
+    /// Counts a finished reply, and ends the turn if the agent is done.
+    fn count(&mut self, message: &Value, finished_at: i64) {
+        let usage = &message["usage"];
+        let tokens = |key: &str| usage[key].as_u64().unwrap_or_default();
+        let context = usage["contextUsage"]["input"]
+            .as_u64()
+            .filter(|size| *size > 0);
+        if self.unsized_compaction && context.is_some() {
+            self.unsized_compaction = false;
+            let latest = self.items.iter_mut().rev().find_map(|item| match item {
+                Item::Compaction(compaction) => Some(compaction),
+                _ => None,
+            });
+            if let Some(compaction) = latest {
+                compaction.after = context;
+                compaction.estimated = false;
+            }
+        }
+        let asked_at = message["timestamp"].as_i64().unwrap_or(finished_at);
+        let started = *self.turn_started.get_or_insert(asked_at);
+        self.turn.input += tokens("input") + tokens("cacheRead") + tokens("cacheWrite");
+        self.turn.cached += tokens("cacheRead");
+        self.turn.output += tokens("output");
+        self.turn.replying_ms += (finished_at - asked_at).max(0);
+        if message["stopReason"] != "toolUse" {
+            let mut stats = std::mem::take(&mut self.turn);
+            self.turn_started = None;
+            stats.duration_ms = (finished_at - started).max(0);
+            if stats.input > 0 {
+                self.items.push(Item::Stats(stats));
             }
         }
     }
@@ -210,7 +308,7 @@ impl Transcript {
             }
             "message_update" => self.stream(&record["assistantMessageEvent"]),
             "message_end" if record["message"]["role"] == "assistant" => {
-                self.finish_assistant(&record["message"])
+                self.finish_assistant(&record["message"], Utc::now().timestamp_millis())
             }
             "tool_execution_start" => {
                 self.start_tool(&record["toolCallId"], &record["toolName"], &record["args"]);
@@ -235,6 +333,10 @@ impl Transcript {
         match message["role"].as_str() {
             Some("assistant") => self.streaming.clear(),
             Some("user") => {
+                // A message that steers a running turn doesn't start a new one.
+                if self.turn.input == 0 {
+                    self.turn_started = message["timestamp"].as_i64();
+                }
                 let text = text_of(message);
                 let images: Vec<_> = blocks(message, "image")
                     .filter_map(attachments::decode)
@@ -273,7 +375,7 @@ impl Transcript {
     }
 
     /// Reconciles streamed text with the finished message, which is authoritative.
-    fn finish_assistant(&mut self, message: &Value) -> Option<Changed> {
+    fn finish_assistant(&mut self, message: &Value, finished_at: i64) -> Option<Changed> {
         let streamed = std::mem::take(&mut self.streaming);
         let mut change = None;
         for (index, block) in message["content"]
@@ -305,6 +407,7 @@ impl Transcript {
             Some("aborted") => self.push_notice("Stopped", false),
             _ => {}
         }
+        self.count(message, finished_at);
         change
     }
 
@@ -350,13 +453,21 @@ impl Transcript {
     }
 }
 
+/// When an entry was stored, in milliseconds since 1970.
+fn stored_at(entry: &Value) -> i64 {
+    let time = entry["timestamp"]
+        .as_str()
+        .and_then(|time| time.parse::<DateTime<Utc>>().ok());
+    time.map_or(0, |time| time.timestamp_millis())
+}
+
 fn blocks<'a>(message: &'a Value, kind: &'a str) -> impl Iterator<Item = &'a Value> {
     let content = message["content"].as_array().into_iter().flatten();
     content.filter(move |block| block["type"] == kind)
 }
 
 /// Content is either a plain string or a list of blocks.
-fn text_of(message: &Value) -> String {
+pub fn text_of(message: &Value) -> String {
     if let Some(text) = message["content"].as_str() {
         return text.into();
     }
@@ -454,13 +565,15 @@ mod tests {
     #[test]
     fn loads_stored_messages_with_tool_results() {
         let mut thread = Transcript::default();
-        thread.load(&[
+        for message in [
             json!({"role": "user", "content": "list"}),
             json!({"role": "assistant", "content": [{"type": "text", "text": "Sure"},
                 {"type": "toolCall", "id": "t", "name": "bash", "arguments": {"command": "ls\n-a"}}]}),
             json!({"role": "toolResult", "toolCallId": "t", "isError": true,
                 "content": [{"type": "text", "text": "denied"}]}),
-        ]);
+        ] {
+            thread.load(&message, 0);
+        }
         let tool = Item::Tool {
             name: "bash".into(),
             summary: "ls".into(),
@@ -546,5 +659,56 @@ mod tests {
             panic!("no finished edit: {:?}", thread.items());
         };
         assert_eq!((patch.added, patch.removed), (2, 1));
+    }
+
+    #[test]
+    fn sums_up_a_turn_and_sizes_a_compaction() {
+        let usage = |input: u64, cached: u64| {
+            json!({"input": input, "cacheRead": cached, "cacheWrite": 0,
+            "output": 10, "contextUsage": {"input": input + cached}})
+        };
+        let entry = |id: &str, parent: Value, at: &str, message: Value| {
+            json!({"type": "message",
+            "id": id, "parentId": parent, "timestamp": format!("1970-01-01T00:00:{at}.000Z"), "message": message})
+        };
+        let entries = [
+            json!({"type": "compaction", "id": "a", "parentId": null, "tokensBefore": 900,
+                "details": {"schema": "senpi.compaction.deterministic-fallback.v1"}}),
+            entry(
+                "b",
+                json!("a"),
+                "01",
+                json!({"role": "user", "content": "go", "timestamp": 1000}),
+            ),
+            entry(
+                "c",
+                json!("b"),
+                "03",
+                json!({"role": "assistant", "content": [], "timestamp": 1000,
+                "stopReason": "toolUse", "usage": usage(5, 45)}),
+            ),
+            entry(
+                "d",
+                json!("c"),
+                "09",
+                json!({"role": "assistant", "content": [], "timestamp": 6000,
+                "stopReason": "stop", "usage": usage(10, 90)}),
+            ),
+        ];
+        let thread = Transcript::from_entries(&entries, None);
+        let [
+            Item::Compaction(compaction),
+            Item::User { .. },
+            Item::Stats(stats),
+        ] = thread.items()
+        else {
+            panic!("{:?}", thread.items());
+        };
+        assert_eq!(
+            (compaction.before, compaction.after, compaction.lost),
+            (900, Some(50), true)
+        );
+        assert_eq!((stats.input, stats.cached, stats.output), (150, 135, 20));
+        assert_eq!((stats.duration_ms, stats.replying_ms), (8000, 5000));
     }
 }
