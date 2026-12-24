@@ -1,8 +1,12 @@
-//! Images attached to messages.
+//! Images and files attached to messages.
 
-use std::{fs, path::Path, sync::Arc};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result};
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use gpui_kit::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
 use serde_json::{Value, json};
@@ -10,30 +14,51 @@ use serde_json::{Value, json};
 /// The engine takes 16 MiB of JSON per message, and base64 adds a third.
 pub const MAX_BYTES: usize = 11 * 1024 * 1024;
 
-pub fn read(path: &Path) -> Result<Arc<Image>> {
-    let name = path.file_name().unwrap_or_default().display();
-    let size = fs::metadata(path)
-        .with_context(|| format!("Could not read {name}"))?
-        .len();
-    ensure!(size <= MAX_BYTES as u64, "{name} is larger than 11 MB");
-    let bytes = fs::read(path).with_context(|| format!("Could not read {name}"))?;
-    let format = format_of(&bytes)
-        .with_context(|| format!("{name} is not a PNG, JPEG, GIF, or WebP image"))?;
-    Ok(Arc::new(Image::from_bytes(format, bytes)))
+pub enum Attachment {
+    Image(Arc<Image>),
+    /// Any other file. The message names its path, and the agent reads it from there.
+    File(PathBuf),
 }
 
-/// Images in a paste. None means that the paste is text.
-pub fn from_clipboard(item: &ClipboardItem) -> Option<Vec<Result<Arc<Image>>>> {
+pub fn read(path: &Path) -> Attachment {
+    match read_image(path) {
+        Some(image) => Attachment::Image(image),
+        None => Attachment::File(path.into()),
+    }
+}
+
+/// None also if the image is too large to send, or can't be read here.
+fn read_image(path: &Path) -> Option<Arc<Image>> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    Some(Arc::new(Image::from_bytes(format_of(&bytes)?, bytes)))
+}
+
+/// A path as it stands in a message.
+pub fn mention(path: &Path) -> String {
+    let path = path.display().to_string();
+    if path.contains(char::is_whitespace) {
+        format!("\"{path}\"")
+    } else {
+        path
+    }
+}
+
+/// Images and files in a paste. None means that the paste is text.
+pub fn from_clipboard(item: &ClipboardItem) -> Option<Vec<Result<Attachment>>> {
     let mut images = Vec::new();
     let mut has_text = false;
     for entry in item.entries() {
         match entry {
             ClipboardEntry::ExternalPaths(paths) => {
-                return Some(paths.paths().iter().map(|path| read(path)).collect());
+                return Some(paths.paths().iter().map(|path| Ok(read(path))).collect());
             }
             ClipboardEntry::Image(image) => images.push(
                 format_of(&image.bytes)
-                    .map(|_| Arc::new(image.clone()))
+                    .map(|_| Attachment::Image(Arc::new(image.clone())))
                     .context("The pasted image is not a PNG, JPEG, GIF, or WebP image"),
             ),
             ClipboardEntry::String(_) => has_text = true,
@@ -88,6 +113,14 @@ mod tests {
     fn keeps_an_image_through_a_message() {
         let image = Image::from_bytes(ImageFormat::Png, b"\x89PNG data".to_vec());
         assert_eq!(decode(&encode(&image)).as_deref(), Some(&image));
+    }
+
+    #[test]
+    fn names_the_path_of_a_file_that_is_no_image() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert!(matches!(read(&path), Attachment::File(file) if file == path));
+        assert_eq!(mention(Path::new("/a/my plan.docx")), "\"/a/my plan.docx\"");
+        assert_eq!(mention(Path::new("/a/plan.md")), "/a/plan.md");
     }
 
     #[test]

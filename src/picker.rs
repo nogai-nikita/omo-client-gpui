@@ -1,0 +1,102 @@
+//! Skills and commands to pick from while typing a message.
+
+use serde_json::Value;
+
+/// These only change the terminal version of omo.
+const TERMINAL_ONLY: [&str; 4] = ["tui", "redraw", "keybindings", "history"];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    /// What the message says, such as `$git` or `/goal`.
+    pub text: String,
+    pub description: String,
+}
+
+/// Reads the engine's list, in alphabetical order.
+pub fn entries(commands: &Value) -> Vec<Entry> {
+    let commands = commands.as_array().into_iter().flatten();
+    let entry = |command: &Value| {
+        let name = command["name"].as_str()?;
+        let text = match name.strip_prefix("skill:") {
+            Some(skill) => format!("${skill}"),
+            None if TERMINAL_ONLY.contains(&name) => return None,
+            None => format!("/{name}"),
+        };
+        let description = command["description"].as_str().unwrap_or_default();
+        Some(Entry {
+            text,
+            description: description.lines().next().unwrap_or_default().into(),
+        })
+    };
+    let mut entries: Vec<_> = commands.filter_map(entry).collect();
+    entries.sort_by(|a, b| a.text.cmp(&b.text));
+    entries
+}
+
+/// The word being typed, if it can become a skill or command. A skill can stand
+/// anywhere in a message. A command must be its start.
+fn word(typed: &str) -> Option<&str> {
+    let start = typed.rfind(char::is_whitespace).map_or(0, |at| {
+        at + typed[at..].chars().next().map_or(0, char::len_utf8)
+    });
+    let word = &typed[start..];
+    (word.starts_with('$') || start == 0 && word.starts_with('/')).then_some(word)
+}
+
+/// What the typed text can become. Names that start with it come first.
+pub fn matches(entries: &[Entry], typed: &str) -> Vec<Entry> {
+    let Some(word) = word(typed) else {
+        return Vec::new();
+    };
+    // Nothing is left to pick, so Enter sends the message.
+    if entries.iter().any(|entry| entry.text == word) {
+        return Vec::new();
+    }
+    // `$` finds skills, and `/` finds commands.
+    let (mark, query) = word.split_at(1);
+    let query = query.to_lowercase();
+    let fits = |entry: &&Entry| entry.text.starts_with(mark) && entry.text[1..].contains(&query);
+    let mut found: Vec<_> = entries.iter().filter(fits).cloned().collect();
+    found.sort_by_key(|entry| !entry.text[1..].starts_with(&query));
+    found
+}
+
+/// The typed text with the picked entry in place of its last word.
+pub fn complete(typed: &str, entry: &Entry) -> String {
+    let kept = typed.len() - word(typed).map_or(0, str::len);
+    format!("{}{} ", &typed[..kept], entry.text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn finds_and_completes_skills_and_commands() {
+        let entries = entries(&json!([
+            {"name": "goal", "description": "Set a goal"}, {"name": "tui"}, {"name": "diff"},
+            {"name": "skill:ulw-plan"}, {"name": "skill:git"}, {"name": "skill:github"},
+        ]));
+        let find = |typed: &str| -> Vec<String> {
+            let found = matches(&entries, typed).into_iter();
+            found.map(|entry| entry.text).collect()
+        };
+        assert_eq!(find("/"), ["/diff", "/goal"]);
+        assert_eq!(find("$"), ["$git", "$github", "$ulw-plan"]);
+        assert_eq!(find("use $plan"), ["$ulw-plan"]);
+        assert_eq!(find("/G"), ["/goal"]);
+        assert_eq!(find("/ulw"), Vec::<String>::new());
+        for typed in [
+            "$git",
+            "and /goal",
+            "/Users/work",
+            "costs $5",
+            "$git now",
+            "",
+        ] {
+            assert_eq!(find(typed), Vec::<String>::new(), "{typed}");
+        }
+        assert_eq!(complete("use\n$gi", &entries[0]), "use\n$git ");
+    }
+}

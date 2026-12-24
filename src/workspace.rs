@@ -12,7 +12,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification,
     Task, Window, actions,
     component::{
-        ActiveTheme as _, Sizable as _,
+        ActiveTheme as _, Sizable as _, Theme,
         button::Button,
         h_flex,
         input::{Input, InputEvent, InputState},
@@ -68,10 +68,12 @@ pub struct Workspace {
     selected: Option<String>,
     current: Option<Entity<ThreadView>>,
     _activation: Subscription,
+    _appearance: Subscription,
 }
 
 impl Workspace {
     pub fn new(start: Option<EngineConfig>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Theme::sync_system_appearance(Some(window), cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         if start.is_none() {
             search.update(cx, |search, cx| search.focus(window, cx));
@@ -106,6 +108,9 @@ impl Workspace {
                     }
                     this.refresh(cx);
                 }
+            }),
+            _appearance: cx.observe_window_appearance(window, |_, window, cx| {
+                Theme::sync_system_appearance(Some(window), cx);
             }),
         };
         let (view, handle) = (cx.weak_entity(), this.window);

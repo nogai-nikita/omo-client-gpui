@@ -1,9 +1,12 @@
+mod accounts;
 mod attachments;
+mod background;
 mod bundle;
 mod engine;
 mod goal;
 mod host;
 mod notify;
+mod picker;
 mod reveal;
 mod subagents;
 mod thread_view;

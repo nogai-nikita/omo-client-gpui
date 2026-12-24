@@ -9,16 +9,16 @@ use std::{
 
 use anyhow::Result;
 use gpui_kit::{
-    Anchor, AnyElement, AppContext as _, Context, Entity, EventEmitter, ExternalPaths, Image,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, EventEmitter, ExternalPaths, Image,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions, Pixels,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Subscription, Task, Window,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, Task, Window,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _, Theme,
+        ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         diff::{Diff, DiffFile, DiffState},
         h_flex,
-        input::{InputEvent, Textarea, TextareaState},
+        input::{Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenuItem},
         message_scroller::{MessageScroller, MessageScrollerState},
         switch::Switch,
@@ -32,9 +32,12 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::{
-    attachments,
+    accounts::{self, Problem},
+    attachments::{self, Attachment},
+    background::{self, Job, Kind},
     engine::{Engine, EngineConfig, EngineEvent, Source},
     goal::{self, Goal},
+    picker::{self, Entry},
     reveal::Reveal,
     subagents::{self, Subagent},
     threads,
@@ -64,6 +67,13 @@ enum Request {
     /// A command of the engine, like `/goal pause`.
     Command,
     AutoCompaction(bool),
+    /// The accounts of this provider.
+    Accounts(String),
+    Unblock(Problem),
+    SignIn,
+    CancelSignIn,
+    StopJob,
+    Commands,
     Unload,
 }
 
@@ -95,6 +105,8 @@ struct Dialog {
     id: String,
     /// The question tool's own id for its request.
     request: String,
+    /// Belongs to a sign-in, and ends with it.
+    sign_in: bool,
     /// Questions from the agent. They stay until someone answers, also after the turn.
     questions: Vec<Question>,
     title: SharedString,
@@ -123,6 +135,7 @@ pub struct ThreadView {
     /// The model that the stored thread last used, until the engine opened it.
     last_model: Option<String>,
     model_id: Option<String>,
+    provider: String,
     /// How to open the thread again.
     config: Option<EngineConfig>,
     requests: HashMap<String, Request>,
@@ -167,6 +180,20 @@ pub struct ThreadView {
     stopping: Option<String>,
     goal: Option<Goal>,
     show_goal: bool,
+    jobs: Vec<Job>,
+    show_jobs: bool,
+    problems: Vec<Problem>,
+    /// The accounts that made the latest reply fail.
+    failure: Vec<Problem>,
+    /// The provider that you sign in to, and how far that is.
+    signing_in: Option<(String, String)>,
+    /// A sign-in page to open.
+    page: Option<String>,
+    commands: Vec<Entry>,
+    picked: usize,
+    /// The text for which you closed the list of commands.
+    unpicked: Option<String>,
+    picker_scroll: ScrollHandle,
     session: SharedString,
     phase: Phase,
     busy: bool,
@@ -183,18 +210,18 @@ pub struct ThreadView {
     late_entries: Vec<Value>,
     _events: Task<()>,
     _input_events: [Subscription; 2],
-    _appearance: Subscription,
 }
 
 impl ThreadView {
     /// Creates an empty thread. Call [`Self::start`] to run its engine.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Theme::sync_system_appearance(Some(window), cx);
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 10)
                 .submit_on_enter(true)
-                .placeholder("Message omo (Shift+Enter for a new line)")
+                .placeholder(
+                    "Message omo (Shift+Enter for a new line, $ for skills, / for commands)",
+                )
         });
         input.update(cx, |input, cx| input.focus(window, cx));
         let answer_input = cx.new(|cx| {
@@ -208,16 +235,24 @@ impl ThreadView {
                 this.answer_typed(cx);
             }
         });
-        let input_events = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                this.submit(window, cx);
-            }
-        });
+        let input_events =
+            cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } if !this.pick(window, cx) => {
+                    this.submit(window, cx);
+                }
+                InputEvent::Change => {
+                    this.picked = 0;
+                    this.picker_scroll.scroll_to_item(0);
+                    cx.notify();
+                }
+                _ => {}
+            });
 
         Self {
             engine: None,
             last_model: None,
             model_id: None,
+            provider: String::new(),
             config: None,
             requests: HashMap::new(),
             transcript: Transcript::default(),
@@ -256,6 +291,16 @@ impl ThreadView {
             stopping: None,
             goal: None,
             show_goal: false,
+            jobs: Vec::new(),
+            show_jobs: false,
+            problems: Vec::new(),
+            failure: Vec::new(),
+            signing_in: None,
+            page: None,
+            commands: Vec::new(),
+            picked: 0,
+            unpicked: None,
+            picker_scroll: ScrollHandle::new(),
             session: "Starting…".into(),
             phase: Phase::Opening,
             busy: false,
@@ -267,9 +312,6 @@ impl ThreadView {
             late_entries: Vec::new(),
             _events: Task::ready(()),
             _input_events: [input_events, answer_events],
-            _appearance: cx.observe_window_appearance(window, |_, window, cx| {
-                Theme::sync_system_appearance(Some(window), cx);
-            }),
         }
     }
 
@@ -346,7 +388,150 @@ impl ThreadView {
         }
         self.request_stats();
         self.request(json!({"type": "get_subscription_limits"}), Request::Limits);
+        self.request(json!({"type": "get_commands"}), Request::Commands);
+        self.request_accounts();
         self.load_subagents(cx);
+        cx.notify();
+    }
+
+    fn request_accounts(&mut self) {
+        for provider in accounts::PROVIDERS {
+            self.request(
+                json!({"type": "get_provider_accounts", "provider": provider}),
+                Request::Accounts(provider.into()),
+            );
+        }
+    }
+
+    fn unblock(&mut self, problem: &Problem, cx: &mut Context<Self>) {
+        self.request(
+            json!({"type": "account_reset", "provider": problem.provider, "name": problem.account}),
+            Request::Unblock(problem.clone()),
+        );
+        cx.notify();
+    }
+
+    /// Adds an account, or renews the one you sign in to again.
+    fn sign_in(&mut self, provider: &str, cx: &mut Context<Self>) {
+        self.signing_in = Some((provider.into(), String::new()));
+        self.request(
+            json!({"type": "login_start", "provider": provider}),
+            Request::SignIn,
+        );
+        cx.notify();
+    }
+
+    fn cancel_sign_in(&mut self, cx: &mut Context<Self>) {
+        if let Some((provider, _)) = &self.signing_in {
+            let command = json!({"type": "login_cancel", "provider": provider});
+            self.request(command, Request::CancelSignIn);
+        }
+        cx.notify();
+    }
+
+    /// Follows a sign-in that started here. Other apps can start one too.
+    fn follow_sign_in(&mut self, record: &Value) {
+        let Some((provider, progress)) = &mut self.signing_in else {
+            return;
+        };
+        if record["provider"] != **provider {
+            return;
+        }
+        let text = |key: &str| record[key].as_str().unwrap_or_default().to_string();
+        match record["type"].as_str() {
+            Some("auth_login_url") => {
+                self.page = Some(text("url")).filter(|url| url.starts_with("https://"));
+            }
+            Some("device_code") => *progress = format!("Enter the code {}", text("userCode")),
+            Some("auth_login_progress") => *progress = text("text"),
+            _ => {
+                let name = usage::provider_name(provider).to_string();
+                self.signing_in = None;
+                self.dialogs.retain(|dialog| !dialog.sign_in);
+                if record["success"] == true {
+                    self.failure.clear();
+                }
+                let (text, error) = if record["error"] == "Login cancelled" {
+                    (format!("Canceled signing in to {name}."), false)
+                } else if record["success"] != true {
+                    (format!("Not signed in to {name}: {}", text("error")), true)
+                } else if record["check"]["outcome"] == "failed" {
+                    let reason = record["check"]["reason"]
+                        .as_str()
+                        .unwrap_or("unknown reason");
+                    (
+                        format!("Signed in to {name}, but a test message failed: {reason}"),
+                        true,
+                    )
+                } else {
+                    (format!("Signed in to {name}."), false)
+                };
+                self.transcript.push_notice(text, error);
+                self.request_accounts();
+                self.request(json!({"type": "get_available_models"}), Request::Models);
+                self.request(json!({"type": "get_subscription_limits"}), Request::Limits);
+            }
+        }
+    }
+
+    /// Whether the engine can stop this job and nothing else. It stops single cells,
+    /// but commands only all together, and then also a running turn.
+    fn stops_alone(&self, job: &Job) -> bool {
+        let others = self.jobs.iter().filter(|other| other.kind != Kind::Watch);
+        match job.kind {
+            Kind::Cell => true,
+            Kind::Command => !self.busy && others.count() == 1,
+            Kind::Watch => false,
+        }
+    }
+
+    fn stop_job(&mut self, job: &Job, cx: &mut Context<Self>) {
+        if !self.stops_alone(job) {
+            return self.send(job.stop_message(), Vec::new(), cx);
+        }
+        let command = match job.kind {
+            Kind::Cell => json!({"type": "eval_cells.stop", "cellId": job.id}),
+            _ => json!({"type": "interrupt", "background": "stop"}),
+        };
+        self.request(command, Request::StopJob);
+        cx.notify();
+    }
+
+    /// The skills and commands that fit what you type.
+    fn suggestions(&self, cx: &App) -> Vec<Entry> {
+        let input = self.input.read(cx);
+        let typed = input.value();
+        if input.cursor() != typed.len() || self.unpicked.as_deref() == Some(&*typed) {
+            return Vec::new();
+        }
+        picker::matches(&self.commands, &typed)
+    }
+
+    /// Puts the selected suggestion in the message. False if there is none.
+    fn pick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let suggestions = self.suggestions(cx);
+        let Some(entry) = suggestions.get(self.picked) else {
+            return false;
+        };
+        self.input.update(cx, |input, cx| {
+            let text = picker::complete(&input.value(), entry);
+            input.set_value("", window, cx);
+            // Unlike a new value, this moves the cursor to the end.
+            input.insert(text, window, cx);
+        });
+        self.focus(window, cx);
+        true
+    }
+
+    fn move_pick(&mut self, down: bool, cx: &mut Context<Self>) {
+        let count = self.suggestions(cx).len();
+        if count == 0 {
+            return;
+        }
+        // The list must take the key before the message box moves its cursor.
+        cx.stop_propagation();
+        self.picked = (self.picked + if down { 1 } else { count - 1 }) % count;
+        self.picker_scroll.scroll_to_item(self.picked);
         cx.notify();
     }
 
@@ -484,6 +669,10 @@ impl ThreadView {
             Some("Needs an answer")
         } else if self.busy {
             Some("Working")
+        } else if self.signing_in.is_some() {
+            Some("Signing in")
+        } else if !self.jobs.is_empty() {
+            Some("Waiting")
         } else {
             None
         }
@@ -496,6 +685,8 @@ impl ThreadView {
         self.compacting = false;
         self.requests.clear();
         self.dialogs.clear();
+        self.jobs.clear();
+        self.signing_in = None;
         self.late_entries.clear();
         self.preview.clear();
     }
@@ -660,12 +851,15 @@ impl ThreadView {
         }
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        let images = std::mem::take(&mut self.attachments);
+        self.send(text, images, cx);
+    }
 
+    fn send(&mut self, text: String, images: Vec<Arc<Image>>, cx: &mut Context<Self>) {
         let mut command = json!({"type": "prompt", "message": text});
         if self.busy {
             command["streamingBehavior"] = json!("steer");
         }
-        let images = std::mem::take(&mut self.attachments);
         if !images.is_empty() {
             command["images"] = images
                 .iter()
@@ -681,7 +875,27 @@ impl ThreadView {
             .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
     }
 
-    fn attach(&mut self, images: Vec<Result<Arc<Image>>>, cx: &mut Context<Self>) {
+    fn attach(
+        &mut self,
+        attachments: Vec<Result<Attachment>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut images = Vec::new();
+        for attachment in attachments {
+            match attachment {
+                Ok(Attachment::Image(image)) => images.push(Ok(image)),
+                Ok(Attachment::File(path)) => self.input.update(cx, |input, cx| {
+                    let typed = input.value();
+                    let before = typed[..input.cursor()].chars().next_back();
+                    let space = before.is_some_and(|last| !last.is_whitespace());
+                    let space = if space { " " } else { "" };
+                    let text = format!("{space}{} ", attachments::mention(&path));
+                    input.insert(text, window, cx);
+                }),
+                Err(error) => images.push(Err(error)),
+            }
+        }
         self.change(cx, |this| {
             for image in images {
                 let size: usize = this.attachments.iter().map(|image| image.bytes.len()).sum();
@@ -700,21 +914,24 @@ impl ThreadView {
         });
     }
 
-    fn choose_images(&mut self, cx: &mut Context<Self>) {
+    fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
-            directories: false,
+            directories: true,
             multiple: true,
             prompt: Some("Attach".into()),
         });
-        cx.spawn(async move |this, cx| {
-            let images = match chosen.await {
-                Ok(Ok(Some(paths))) => paths.iter().map(|path| attachments::read(path)).collect(),
+        cx.spawn_in(window, async move |this, cx| {
+            let files = match chosen.await {
+                Ok(Ok(Some(paths))) => paths
+                    .iter()
+                    .map(|path| Ok(attachments::read(path)))
+                    .collect(),
                 Ok(Err(error)) => vec![Err(error)],
                 Ok(Ok(None)) | Err(_) => return,
             };
             // Fails only if the thread closed meanwhile.
-            let _ = this.update(cx, |this, cx| this.attach(images, cx));
+            let _ = this.update_in(cx, |this, window, cx| this.attach(files, window, cx));
         })
         .detach();
     }
@@ -743,6 +960,9 @@ impl ThreadView {
         for event in self.events.drain(..) {
             cx.emit(event);
         }
+        if let Some(page) = self.page.take() {
+            cx.open_url(&page);
+        }
         if self.closed {
             self.closed = false;
             self.reopen(cx);
@@ -770,6 +990,9 @@ impl ThreadView {
     }
 
     fn receive_record(&mut self, record: &Value) -> Option<Changed> {
+        if record["type"] == "message_end" && record["message"]["role"] == "assistant" {
+            self.failure = accounts::failure(&record["message"]);
+        }
         match record["type"].as_str()? {
             "response" => self.receive_response(record),
             "agent_start" => {
@@ -781,16 +1004,31 @@ impl ThreadView {
                 self.events.push(ThreadEvent::Changed);
                 if self.busy {
                     let reply = self.transcript.last_reply().unwrap_or_default();
-                    self.events.push(ThreadEvent::Finished(reply.into()));
+                    let text = match self.jobs.first() {
+                        Some(job) => format!("Waiting for “{}”. {reply}", job.title),
+                        None => reply.into(),
+                    };
+                    self.events.push(ThreadEvent::Finished(text));
+                    self.request_accounts();
                 }
                 self.busy = false;
                 // Another app may have answered these.
-                self.dialogs.retain(|dialog| !dialog.questions.is_empty());
+                self.dialogs
+                    .retain(|dialog| !dialog.questions.is_empty() || dialog.sign_in);
             }
             "turn_end" => self.request_stats(),
             "question_resolved" => {
                 let request = &record["requestId"];
                 self.dialogs.retain(|dialog| *request != *dialog.request);
+            }
+            "session_lifecycle" => {
+                self.jobs = background::jobs(&record["lifecycle"]);
+                self.events.push(ThreadEvent::Changed);
+            }
+            "commands_changed" => self.commands = picker::entries(&record["commands"]),
+            "auth_accounts_changed" => self.request_accounts(),
+            "auth_login_url" | "device_code" | "auth_login_progress" | "auth_login_end" => {
+                self.follow_sign_in(record);
             }
             "subscription_limits" => self.usage.update_account(record),
             "extension_event" if record["name"] == "omo.task.updated" => {
@@ -866,6 +1104,15 @@ impl ThreadView {
                     self.stopping = None;
                     "The engine refused the command"
                 }
+                Request::Accounts(_) => "Could not list the accounts",
+                Request::Unblock(_) => "Could not unblock the account",
+                Request::SignIn => {
+                    self.signing_in = None;
+                    "Could not sign in"
+                }
+                Request::CancelSignIn => "Could not cancel the sign-in",
+                Request::StopJob => "Could not stop the background job",
+                Request::Commands => "Could not list the skills and commands",
                 Request::AutoCompaction(_) => "Could not change automatic compaction",
                 Request::Unload => {
                     self.kept = true;
@@ -899,6 +1146,7 @@ impl ThreadView {
                         self.receive_ui_request(record);
                     }
                 }
+                self.jobs = background::jobs(&data["lifecycle"]);
                 self.apply_auto_compaction();
                 self.read_goal();
             }
@@ -908,6 +1156,28 @@ impl ThreadView {
                     .extend(self.session_id.clone().map(ThreadEvent::Used));
             }
             Request::Command => self.stopping = None,
+            Request::Accounts(provider) => {
+                self.problems.retain(|known| known.provider != provider);
+                self.problems
+                    .extend(accounts::problems(&provider, &data["accounts"]));
+            }
+            Request::Unblock(problem) => {
+                self.failure.retain(|known| *known != problem);
+                let name = usage::provider_name(&problem.provider);
+                let text = format!("Unblocked {name}. Send a message to try again.");
+                self.transcript.push_notice(text, false);
+                self.request_accounts();
+            }
+            Request::StopJob => {
+                let failed = data["background"]["failed"].as_array();
+                for job in failed.into_iter().flatten() {
+                    let reason = job["reason"].as_str().unwrap_or("unknown reason");
+                    let text = format!("Could not stop the background job: {reason}");
+                    self.transcript.push_notice(text, true);
+                }
+            }
+            Request::Commands => self.commands = picker::entries(&data["commands"]),
+            Request::SignIn | Request::CancelSignIn => {}
             Request::Stats => self.usage.set_stats(data),
             Request::Limits => self.usage.set_accounts(&data["accounts"]),
             Request::AutoCompaction(on) => self.auto_compaction = on,
@@ -943,6 +1213,7 @@ impl ThreadView {
     }
 
     fn show_model(&mut self, model: &Value) {
+        self.provider = model["provider"].as_str().unwrap_or_default().into();
         self.model_id = model["id"].as_str().map(str::to_string);
         self.session = model["name"]
             .as_str()
@@ -1063,6 +1334,8 @@ impl ThreadView {
         self.dialogs.push_back(Dialog {
             id: text("id"),
             request: text("requestId"),
+            // Only prompts of a sign-in name the connection that asked for it.
+            sign_in: self.signing_in.is_some() && record["raisedBy"].is_string(),
             questions: questions.map(Question::new).collect(),
             typed: typed.then(|| text("prefill")),
             title: title.trim().to_string().into(),
@@ -1321,6 +1594,155 @@ impl ThreadView {
                 .children(rows)
         });
         Some(v_flex().gap_2().px_1().text_sm().child(line).children(list))
+    }
+
+    fn render_jobs(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let first = self.jobs.first()?;
+        let muted = cx.theme().muted_foreground;
+        let line = h_flex()
+            .id("jobs")
+            .gap_2()
+            .cursor_pointer()
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(muted)
+                    .child(format!("In the background: {}", self.jobs.len())),
+            )
+            .child(div().min_w_0().truncate().child(first.title.clone()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_jobs = !this.show_jobs;
+                cx.notify();
+            }));
+        let ready = self.phase == Phase::Ready;
+        let list = self.show_jobs.then(|| {
+            let rows = self.jobs.iter().enumerate().map(|(ix, job)| {
+                let alone = self.stops_alone(job);
+                let stopped = job.clone();
+                h_flex()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .child(div().truncate().child(job.title.clone()))
+                            .child(div().text_xs().text_color(muted).child(job.details())),
+                    )
+                    .child(
+                        Button::new(("stop-job", ix))
+                            .small()
+                            .outline()
+                            .label(if alone { "Stop" } else { "Ask to stop" })
+                            .disabled(!ready)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.stop_job(&stopped, cx);
+                            })),
+                    )
+            });
+            v_flex()
+                .id("job-list")
+                .max_h(px(240.))
+                .overflow_y_scroll()
+                .gap_2()
+                .children(rows)
+        });
+        Some(v_flex().gap_2().px_1().text_sm().child(line).children(list))
+    }
+
+    /// The sign-in that runs, or the accounts that keep this thread's model from answering.
+    fn render_accounts(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let ready = self.phase == Phase::Ready;
+        let row = |text: String| {
+            h_flex()
+                .gap_2()
+                .px_1()
+                .text_sm()
+                .child(div().min_w_0().flex_1().child(text))
+        };
+        let button = |id: (&'static str, usize), label: &'static str| {
+            Button::new(id)
+                .small()
+                .outline()
+                .label(label)
+                .disabled(!ready)
+        };
+        if let Some((provider, progress)) = &self.signing_in {
+            let name = usage::provider_name(provider);
+            let cancel = button(("cancel-sign-in", 0), "Cancel")
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_sign_in(cx)));
+            let text = format!("Signing in to {name}… {progress}");
+            return Some(v_flex().child(row(text).child(cancel)));
+        }
+        let problems = if self.failure.is_empty() {
+            &self.problems
+        } else {
+            &self.failure
+        };
+        let problems = problems.iter().enumerate();
+        let mut problems = problems
+            .filter(|(_, problem)| problem.provider == self.provider)
+            .peekable();
+        problems.peek()?;
+        let warning = cx.theme().warning;
+        let rows = problems.map(|(ix, problem)| {
+            let (blocked, provider) = (problem.clone(), problem.provider.clone());
+            row(problem.text.clone())
+                .text_color(warning)
+                .children(problem.blocked.then(|| {
+                    button(("unblock", ix), "Unblock")
+                        .on_click(cx.listener(move |this, _, _, cx| this.unblock(&blocked, cx)))
+                }))
+                .child(
+                    button(("sign-in-again", ix), "Sign in")
+                        .on_click(cx.listener(move |this, _, _, cx| this.sign_in(&provider, cx))),
+                )
+        });
+        Some(v_flex().gap_2().children(rows))
+    }
+
+    fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let suggestions = self.suggestions(cx);
+        if suggestions.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let (muted, accent) = (theme.muted_foreground, theme.accent);
+        let rows = suggestions.into_iter().enumerate().map(|(ix, entry)| {
+            h_flex()
+                .id(("suggestion", ix))
+                .flex_none()
+                .gap_3()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .when(ix == self.picked, |row| row.bg(accent))
+                .child(div().flex_none().child(entry.text))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(muted)
+                        .child(entry.description),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.picked = ix;
+                    this.pick(window, cx);
+                }))
+        });
+        Some(
+            v_flex()
+                .id("suggestions")
+                .track_scroll(&self.picker_scroll)
+                .max_h(px(240.))
+                .overflow_y_scroll()
+                .p_1()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .text_sm()
+                .children(rows.collect::<Vec<_>>()),
+        )
     }
 
     fn render_goal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -1820,6 +2242,25 @@ impl ThreadView {
                     ),
             )
             .child(
+                h_flex()
+                    .gap_2()
+                    .children(
+                        accounts::PROVIDERS
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, provider)| {
+                                Button::new(("sign-in", ix))
+                                    .small()
+                                    .outline()
+                                    .label(format!("Sign in to {}", usage::provider_name(provider)))
+                                    .disabled(!ready || self.signing_in.is_some())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.sign_in(provider, cx);
+                                    }))
+                            }),
+                    ),
+            )
+            .child(
                 v_flex()
                     .gap_1()
                     .text_color(theme.muted_foreground)
@@ -1932,13 +2373,11 @@ impl Render for ThreadView {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                let images = paths
-                    .paths()
-                    .iter()
-                    .map(|path| attachments::read(path))
-                    .collect();
-                this.attach(images, cx);
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                let files = paths.paths().iter();
+                let files = files.map(|path| Ok(attachments::read(path))).collect();
+                this.attach(files, window, cx);
+                this.focus(window, cx);
             }))
             .child(
                 div().flex_1().min_h_0().child(
@@ -1954,7 +2393,9 @@ impl Render for ThreadView {
                     .gap_2()
                     .children(self.render_goal(cx))
                     .children(self.render_subagents(cx))
+                    .children(self.render_jobs(cx))
                     .children(self.render_todos(cx))
+                    .children(self.render_accounts(cx))
                     .children(self.show_usage.then(|| self.render_usage(cx)))
                     .children(
                         self.dialogs
@@ -1983,16 +2424,38 @@ impl Render for ThreadView {
                             }),
                         )
                     }))
+                    .children(self.render_suggestions(cx))
                     .child(
-                        Textarea::new(&self.input)
-                            .disabled(self.phase == Phase::Stopped)
-                            .on_paste(move |item, _, cx| {
-                                let Some(images) = attachments::from_clipboard(item) else {
-                                    return false;
-                                };
-                                paste.update(cx, |this, cx| this.attach(images, cx));
-                                true
-                            }),
+                        div()
+                            .capture_action(
+                                cx.listener(|this, _: &MoveDown, _, cx| this.move_pick(true, cx)),
+                            )
+                            .capture_action(
+                                cx.listener(|this, _: &MoveUp, _, cx| this.move_pick(false, cx)),
+                            )
+                            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                                if this.pick(window, cx) {
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                                if !this.suggestions(cx).is_empty() {
+                                    this.unpicked = Some(this.input.read(cx).value().to_string());
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                Textarea::new(&self.input)
+                                    .disabled(self.phase == Phase::Stopped)
+                                    .on_paste(move |item, window, cx| {
+                                        let Some(files) = attachments::from_clipboard(item) else {
+                                            return false;
+                                        };
+                                        paste.update(cx, |this, cx| this.attach(files, window, cx));
+                                        true
+                                    }),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -2022,7 +2485,9 @@ impl Render for ThreadView {
                                         )
                                     })
                                     .child(Button::new("attach").ghost().label("Attach").on_click(
-                                        cx.listener(|this, _, _, cx| this.choose_images(cx)),
+                                        cx.listener(|this, _, window, cx| {
+                                            this.choose_files(window, cx)
+                                        }),
                                     ))
                                     .child(
                                         Button::new("send")
@@ -2064,6 +2529,9 @@ mod tests {
             "get_available_thinking_levels",
             "get_session_stats",
             "get_subscription_limits",
+            "get_commands",
+            "get_provider_accounts",
+            "get_provider_accounts",
         ] {
             assert_eq!(next()["type"], kind);
         }
@@ -2147,18 +2615,23 @@ mod tests {
             assert_eq!(view.read(cx).thinking, "high");
         });
 
-        act(&|_, cx| {
+        act(&|window, cx| {
             view.update(cx, |view, cx| {
                 let png = Image::from_bytes(gpui_kit::ImageFormat::Png, b"\x89PNG".to_vec());
                 view.attach(
-                    vec![Ok(Arc::new(png)), Err(anyhow::anyhow!("not an image"))],
+                    vec![
+                        Ok(Attachment::Image(Arc::new(png))),
+                        Ok(Attachment::File("/a/my plan.docx".into())),
+                        Err(anyhow::anyhow!("not an image")),
+                    ],
+                    window,
                     cx,
                 );
             })
         });
         act(&|window, cx| window.click("send", cx));
         let prompt = next();
-        assert_eq!(prompt["message"], "");
+        assert_eq!(prompt["message"], "\"/a/my plan.docx\"");
         let image = json!({"type": "image", "data": "iVBORw==", "mimeType": "image/png"});
         assert_eq!(prompt["images"], json!([image]));
         act(&|_, cx| assert!(view.read(cx).attachments.is_empty()));
@@ -2173,6 +2646,9 @@ mod tests {
             receive(question, cx);
             receive(json!({"type": "agent_settled"}), cx);
         });
+        for _ in accounts::PROVIDERS {
+            assert_eq!(next()["type"], "get_provider_accounts");
+        }
         act(&|_, cx| assert_eq!(view.read(cx).dialogs.len(), 1));
         act(&|window, cx| window.click(("option", 0_usize), cx));
         act(&|window, cx| window.click(("option", 1_usize), cx));
@@ -2219,6 +2695,86 @@ mod tests {
         });
         assert_eq!(next()["confirmed"], true);
 
+        act(&|_, cx| {
+            let item = |id: &str| json!({"id": id, "label": id});
+            let lifecycle = json!({"waitingOn": {"background": [
+                {"source": "senpi-codemode", "items": [item("cell")]},
+                {"source": "terminal-background-sessions", "items": [item("bash_1")]}]}});
+            receive(
+                json!({"type": "session_lifecycle", "lifecycle": lifecycle}),
+                cx,
+            );
+            view.update(cx, |view, _| {
+                (view.show_jobs, view.busy) = (true, false);
+                assert_eq!(view.status(), Some("Waiting"));
+            });
+        });
+        act(&|window, cx| window.click(("stop-job", 0_usize), cx));
+        assert_eq!(next()["cellId"], "cell");
+        act(&|window, cx| window.click(("stop-job", 1_usize), cx));
+        let asked = next();
+        assert_eq!(asked["type"], "prompt");
+        assert!(asked["message"].as_str().unwrap().contains("bash_1"));
+        act(&|_, cx| receive(json!({"type": "session_lifecycle", "lifecycle": {}}), cx));
+
+        act(&|_, cx| {
+            view.update(cx, |view, _| {
+                let accounts = json!([{"name": "a", "blocked": true}]);
+                view.problems = accounts::problems(accounts::PROVIDERS[0], &accounts);
+                view.provider = accounts::PROVIDERS[0].into();
+            });
+        });
+        act(&|window, cx| window.click(("unblock", 0_usize), cx));
+        let unblock = next();
+        assert_eq!(
+            (&unblock["type"], &unblock["name"]),
+            (&json!("account_reset"), &json!("a"))
+        );
+        act(&|window, cx| window.click(("sign-in-again", 0_usize), cx));
+        assert_eq!(next()["type"], "login_start");
+        act(&|_, cx| {
+            receive(
+                json!({"type": "extension_ui_request", "id": "s", "method": "input",
+                "title": "Paste the code", "raisedBy": "socket-1"}),
+                cx,
+            );
+            receive(json!({"type": "agent_settled"}), cx);
+            assert_eq!(view.read(cx).dialogs.len(), 1);
+            receive(
+                json!({"type": "auth_login_end", "provider": accounts::PROVIDERS[0], "success": true}),
+                cx,
+            );
+            assert!(view.read(cx).dialogs.is_empty());
+        });
+        for kind in [
+            "get_provider_accounts",
+            "get_provider_accounts",
+            "get_available_models",
+            "get_subscription_limits",
+        ] {
+            assert_eq!(next()["type"], kind);
+        }
+
+        act(&|_, cx| {
+            let commands = json!([{"name": "skill:git"}, {"name": "skill:github"}]);
+            receive(
+                json!({"type": "commands_changed", "commands": commands}),
+                cx,
+            );
+        });
+        act(&|window, cx| {
+            view.read(cx)
+                .input
+                .clone()
+                .update(cx, |input, cx| input.focus(window, cx))
+        });
+        act(&|window, cx| window.input("use $gi", cx));
+        act(&|window, cx| window.press("down", cx));
+        act(&|window, cx| window.press("enter", cx));
+        act(&|_, cx| assert_eq!(view.read(cx).input.read(cx).value(), "use $github "));
+        act(&|window, cx| window.press("enter", cx));
+        assert_eq!(next()["message"], "use $github");
+
         act(&|window, cx| window.click("context", cx));
         act(&|window, cx| {
             let input = view.read(cx).compact_input.clone();
@@ -2239,6 +2795,9 @@ mod tests {
             assert_eq!(view.read(cx).status(), Some("Working"));
             receive(json!({"type": "agent_settled"}), cx);
         });
+        for _ in accounts::PROVIDERS {
+            assert_eq!(next()["type"], "get_provider_accounts");
+        }
         cx.executor().advance_clock(RELEASE_INTERVAL);
         cx.run_until_parked();
         assert_eq!(next()["type"], "unload_session");

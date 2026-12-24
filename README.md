@@ -67,9 +67,14 @@ Above the message box, you see what the agent works on:
 
 - **Goal**: what the agent works toward on its own. You can pause, resume, or clear it. To set a goal, send `/goal` and the goal.
 - **Subagents**: the agents that this agent started. Select the line to see each one and to stop it.
+- **In the background**: commands, code, and watches that go on after the agent's turn. Until they end, the list shows the thread as **Waiting**. Select the line to see each one. **Stop** ends only that one. If the engine can't do that, you see **Ask to stop**, which sends the agent a message.
 - **To-do**: the agent's open tasks. Select the line to see the whole list.
 
-To attach images, paste them, drop them on the window, or select **Attach**. A message can hold up to 11 MB of PNG, JPEG, GIF, and WebP images.
+To use a skill, type `$`. To use a command, type `/` at the start of a message. Then select one from the list, or press Tab or Enter.
+
+To attach images, paste them, drop them on the window, or select **Attach**. A message can hold up to 11 MB of PNG, JPEG, GIF, and WebP images. For other files and folders, the client adds the path to your message, and the agent reads them from there.
+
+If an account reaches its limit or its sign-in is rejected, the client tells you above the message box. If you reset the limit, select **Unblock**, and then send your message again. To renew the sign-in, select **Sign in**, and then continue in your browser. To sign in at any other time, select the context size next to the model name.
 
 To see what an edit changed, select it in the thread. To load older messages, scroll up.
 

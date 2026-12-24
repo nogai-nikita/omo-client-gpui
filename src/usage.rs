@@ -97,11 +97,7 @@ impl Usage {
         let mut lines = Vec::new();
         for account in &self.accounts {
             let provider = account["provider"].as_str().unwrap_or_default();
-            let name = match provider {
-                "anthropic-subscription" => "Claude",
-                "chatgpt-subscription" => "ChatGPT",
-                other => other,
-            };
+            let name = provider_name(provider);
             for window in account["windows"].as_array().into_iter().flatten() {
                 let label = window["label"].as_str().unwrap_or_default();
                 let used = window["usedPercent"].as_f64().unwrap_or_default();
@@ -115,6 +111,14 @@ impl Usage {
         }
         lines.sort();
         lines
+    }
+}
+
+pub fn provider_name(provider: &str) -> &str {
+    match provider {
+        "anthropic-subscription" => "Claude",
+        "chatgpt-subscription" => "ChatGPT",
+        other => other,
     }
 }
 
