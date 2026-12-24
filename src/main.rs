@@ -1,6 +1,7 @@
 mod attachments;
 mod engine;
 mod host;
+mod reveal;
 mod thread_view;
 mod threads;
 mod transcript;

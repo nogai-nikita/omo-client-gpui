@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Result;
@@ -33,9 +33,13 @@ use serde_json::{Value, json};
 use crate::{
     attachments,
     engine::{Engine, EngineConfig, EngineEvent, Source},
+    reveal::Reveal,
     threads::{self, ThreadInfo},
-    transcript::{Change, Item, Patch, ToolStatus, Transcript},
+    transcript::{Changed, Item, Patch, ToolStatus, Transcript},
 };
+
+/// Often enough to look continuous, because each bit also fades in.
+const REVEAL_INTERVAL: Duration = Duration::from_millis(30);
 
 /// What a pending command asked for, so its response can be handled.
 enum Request {
@@ -86,6 +90,10 @@ pub struct ThreadView {
     scroller: Entity<MessageScrollerState>,
     /// Parsed Markdown, created when a reply first scrolls into view.
     markdown: HashMap<usize, Entity<TextViewState>>,
+    /// Live replies that are not fully shown yet.
+    reveals: HashMap<usize, Reveal>,
+    revealing: bool,
+    _revealing: Task<()>,
     expanded_tools: HashSet<usize>,
     /// Parsed patches of expanded edits. None if a patch could not be parsed.
     diffs: HashMap<usize, Option<Entity<DiffState>>>,
@@ -152,6 +160,9 @@ impl ThreadView {
             transcript: Transcript::default(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             markdown: HashMap::new(),
+            reveals: HashMap::new(),
+            revealing: false,
+            _revealing: Task::ready(()),
             expanded_tools: HashSet::new(),
             diffs: HashMap::new(),
             attachments: Vec::new(),
@@ -291,6 +302,7 @@ impl ThreadView {
         if !self.transcript.contains(&transcript) {
             self.transcript = transcript;
             self.markdown.clear();
+            self.reveals.clear();
             self.expanded_tools.clear();
             self.diffs.clear();
             let count = self.transcript.items().len();
@@ -355,6 +367,11 @@ impl ThreadView {
             .diffs
             .drain()
             .map(|(ix, state)| (moved(ix), state))
+            .collect();
+        self.reveals = self
+            .reveals
+            .drain()
+            .map(|(ix, reveal)| (moved(ix), reveal))
             .collect();
         self.expanded_tools = self.expanded_tools.drain().map(moved).collect();
         self.scroller.update(cx, |scroller, cx| {
@@ -507,7 +524,7 @@ impl ThreadView {
         });
     }
 
-    fn receive_record(&mut self, record: &Value) -> Option<Change> {
+    fn receive_record(&mut self, record: &Value) -> Option<Changed> {
         match record["type"].as_str()? {
             "response" => self.receive_response(record),
             "agent_start" => self.busy = true,
@@ -735,48 +752,81 @@ impl ThreadView {
     }
 
     /// Runs an update of the transcript and brings the list and Markdown in line with it.
-    fn change(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut Self) -> Vec<Change>) {
+    fn change(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut Self) -> Vec<Changed>) {
         let known = self.transcript.items().len();
         let changes = update(self);
         let added = self.transcript.items().len() - known;
 
-        // A burst of deltas for one reply becomes one Markdown update.
-        let mut appended: HashMap<usize, String> = HashMap::new();
-        let mut replaced = HashSet::new();
-        for change in changes {
-            match change {
-                Change::Appended { ix, text } => appended.entry(ix).or_default().push_str(&text),
-                Change::Updated(ix) => {
-                    replaced.insert(ix);
+        let mut changed: HashSet<usize> = changes.into_iter().map(|Changed(ix)| ix).collect();
+        changed.extend(known..known + added);
+        for ix in &changed {
+            let Item::Assistant(text) = &self.transcript.items()[*ix] else {
+                continue;
+            };
+            let reveal = self.reveals.entry(*ix).or_default();
+            if cx.reduce_motion() || !reveal.retarget(text) {
+                *reveal = Reveal::complete(text);
+                if let Some(state) = self.markdown.get(ix) {
+                    state.update(cx, |state, cx| state.set_text(text, cx));
                 }
             }
         }
-        for ix in &replaced {
-            appended.remove(ix);
-            if let (Some(state), Item::Assistant(text)) =
-                (self.markdown.get(ix), &self.transcript.items()[*ix])
-            {
-                state.update(cx, |state, cx| state.set_text(text, cx));
-            }
-        }
-        for (ix, text) in &appended {
-            if let Some(state) = self.markdown.get(ix) {
-                state.update(cx, |state, cx| state.push_str(text, cx));
-            }
-        }
         self.scroller.update(cx, |scroller, cx| {
-            for ix in replaced
-                .into_iter()
-                .chain(appended.into_keys())
-                .filter(|ix| *ix < known)
-            {
+            for ix in changed.into_iter().filter(|ix| *ix < known) {
                 scroller.remeasure_items(ix..ix + 1, cx);
             }
             if added > 0 {
                 scroller.append(added, cx);
             }
         });
+        if !self.reveals.is_empty() && !self.revealing {
+            self.reveal(cx);
+        }
         cx.notify();
+    }
+
+    /// Shows the waiting text of live replies bit by bit until all of it is there.
+    fn reveal(&mut self, cx: &mut Context<Self>) {
+        self.revealing = true;
+        self._revealing = cx.spawn(async move |this, cx| {
+            let mut last = Instant::now();
+            loop {
+                cx.background_executor().timer(REVEAL_INTERVAL).await;
+                let elapsed = last.elapsed();
+                last = Instant::now();
+                let more = this.update(cx, |this, cx| this.reveal_more(elapsed, cx));
+                if !more.unwrap_or(false) {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Returns whether text is still waiting.
+    fn reveal_more(&mut self, elapsed: Duration, cx: &mut Context<Self>) -> bool {
+        let (items, markdown, scroller) = (self.transcript.items(), &self.markdown, &self.scroller);
+        let streaming = self.transcript.streaming();
+        self.reveals.retain(|ix, reveal| {
+            let Item::Assistant(text) = &items[*ix] else {
+                return false;
+            };
+            let next = reveal.advance(text, elapsed, !streaming.contains(ix));
+            if !next.is_empty() {
+                if let Some(state) = markdown.get(ix) {
+                    state.update(cx, |state, cx| state.push_str(next, cx));
+                }
+                scroller.update(cx, |scroller, cx| {
+                    scroller.remeasure_items(*ix..*ix + 1, cx);
+                });
+            }
+            // A reply that may still grow keeps its place.
+            reveal.shown().len() < text.len() || streaming.contains(ix)
+        });
+        self.revealing = self.reveals.iter().any(|(ix, reveal)| {
+            matches!(&items[*ix], Item::Assistant(text) if reveal.shown().len() < text.len())
+        });
+        cx.notify();
+        self.revealing
     }
 
     fn render_item(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -832,11 +882,12 @@ impl ThreadView {
                 }))
                 .into_any_element(),
             Item::Assistant(text) => {
+                let shown = self.reveals.get(&ix).map_or(text.as_str(), Reveal::shown);
                 let state = self
                     .markdown
                     .entry(ix)
-                    .or_insert_with(|| cx.new(|cx| TextViewState::markdown(text, cx)));
-                row.child(TextView::new(state).selectable(true))
+                    .or_insert_with(|| cx.new(|cx| TextViewState::markdown(shown, cx)));
+                row.child(TextView::new(state).selectable(true).stream_fade(true))
                     .into_any_element()
             }
             Item::Tool {

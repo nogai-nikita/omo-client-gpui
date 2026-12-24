@@ -1,7 +1,7 @@
 //! Turns engine records into the list of items a thread shows.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
 };
 
@@ -74,10 +74,7 @@ impl Item {
 
 /// A change to an existing item. New items show up as a longer list.
 #[derive(Debug, PartialEq)]
-pub enum Change {
-    Appended { ix: usize, text: String },
-    Updated(usize),
-}
+pub struct Changed(pub usize);
 
 #[derive(Default)]
 pub struct Transcript {
@@ -91,6 +88,11 @@ pub struct Transcript {
 }
 
 impl Transcript {
+    /// The items that the engine is still writing.
+    pub fn streaming(&self) -> HashSet<usize> {
+        self.streaming.values().copied().collect()
+    }
+
     pub fn items(&self) -> &[Item] {
         &self.items
     }
@@ -200,7 +202,7 @@ impl Transcript {
         }
     }
 
-    pub fn apply(&mut self, record: &Value) -> Option<Change> {
+    pub fn apply(&mut self, record: &Value) -> Option<Changed> {
         match record["type"].as_str()? {
             "message_start" => {
                 self.start_message(&record["message"]);
@@ -220,7 +222,7 @@ impl Transcript {
                     return None;
                 };
                 *output = tail(&text_of(&record["partialResult"]));
-                Some(Change::Updated(ix))
+                Some(Changed(ix))
             }
             "tool_execution_end" => {
                 self.finish_tool(&record["toolCallId"], &record["result"], &record["isError"])
@@ -252,7 +254,7 @@ impl Transcript {
         }
     }
 
-    fn stream(&mut self, event: &Value) -> Option<Change> {
+    fn stream(&mut self, event: &Value) -> Option<Changed> {
         if event["type"] != "text_delta" {
             return None;
         }
@@ -267,14 +269,11 @@ impl Transcript {
             return None;
         };
         text.push_str(delta);
-        Some(Change::Appended {
-            ix,
-            text: delta.into(),
-        })
+        Some(Changed(ix))
     }
 
     /// Reconciles streamed text with the finished message, which is authoritative.
-    fn finish_assistant(&mut self, message: &Value) -> Option<Change> {
+    fn finish_assistant(&mut self, message: &Value) -> Option<Changed> {
         let streamed = std::mem::take(&mut self.streaming);
         let mut change = None;
         for (index, block) in message["content"]
@@ -289,7 +288,7 @@ impl Transcript {
             match streamed.get(&(index as u64)) {
                 Some(&ix) if self.items[ix] != Item::Assistant(text.into()) => {
                     self.items[ix] = Item::Assistant(text.into());
-                    change = Some(Change::Updated(ix));
+                    change = Some(Changed(ix));
                 }
                 Some(_) => {}
                 None if text.trim().is_empty() => {}
@@ -324,7 +323,7 @@ impl Transcript {
         });
     }
 
-    fn finish_tool(&mut self, id: &Value, result: &Value, is_error: &Value) -> Option<Change> {
+    fn finish_tool(&mut self, id: &Value, result: &Value, is_error: &Value) -> Option<Changed> {
         let ix = *self.tools.get(id.as_str()?)?;
         let Item::Tool {
             output,
@@ -342,7 +341,7 @@ impl Transcript {
         } else {
             ToolStatus::Done
         };
-        Some(Change::Updated(ix))
+        Some(Changed(ix))
     }
 
     fn take_unconfirmed(&mut self, text: &str) -> bool {
@@ -415,10 +414,7 @@ mod tests {
         let mut thread = Transcript::default();
         thread.apply(&json!({"type": "message_start", "message": {"role": "assistant"}}));
         assert_eq!(thread.apply(&delta(1, "Hel")), None);
-        let appended = Change::Appended {
-            ix: 0,
-            text: "lo".into(),
-        };
+        let appended = Changed(0);
         assert_eq!(thread.apply(&delta(1, "lo")), Some(appended));
 
         let same = end(json!([{"type": "thinking"}, {"type": "text", "text": "Hello"}]));
@@ -431,7 +427,7 @@ mod tests {
         let mut thread = Transcript::default();
         thread.apply(&delta(0, "Helo"));
         let fixed = end(json!([{"type": "text", "text": "Hello"}]));
-        assert_eq!(thread.apply(&fixed), Some(Change::Updated(0)));
+        assert_eq!(thread.apply(&fixed), Some(Changed(0)));
         assert_eq!(thread.items(), [Item::Assistant("Hello".into())]);
     }
 
