@@ -166,7 +166,8 @@ fn open_at(path: &Path) -> Result<Connection> {
     )?)
 }
 
-/// Where this app keeps its own files.
+/// Where this app keeps its own files. The folder has the app's first name, so that
+/// settings from before the rename still count.
 pub fn data_folder() -> Result<PathBuf> {
     if let Some(folder) = std::env::var_os("OMO_CLIENT_HOME") {
         return Ok(folder.into());

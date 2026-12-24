@@ -35,9 +35,9 @@ use gpui_kit::{
 };
 use workspace::Workspace;
 
-actions!(omo_client, [Quit]);
+actions!(vellkite, [Quit]);
 
-const USAGE: &str = "Usage: omo-client-gpui [--fork <session path or id>] [folder]";
+const USAGE: &str = "Usage: vellkite [--fork <session path or id>] [folder]";
 
 fn main() -> Result<()> {
     // Shows usage errors in the terminal that started this, if one did.
@@ -53,7 +53,7 @@ fn main() -> Result<()> {
         .with_assets(tools::Icons)
         .run(move |cx| {
             // Windows shows notifications only for programs with a name.
-            cx.set_app_identity("omo-client-gpui", "omo client");
+            cx.set_app_identity("vellkite", "Vellkite");
             gpui_kit::init(cx);
             theme::init(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
@@ -70,7 +70,7 @@ fn main() -> Result<()> {
                 window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(900.)), cx)),
                 window_min_size: Some(size(px(720.), px(480.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("omo".into()),
+                    title: Some("Vellkite".into()),
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(12.), px(15.))),
                 }),

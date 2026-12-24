@@ -4,21 +4,23 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-name="omo client"
+name="Vellkite"
+# The ID and the signing folder keep the app's first name, so macOS keeps its permissions.
 id="io.github.nogai-nikita.omo-client-gpui"
-program="omo-client-gpui"
+program="vellkite"
 app="${1:-/Applications}/$name.app"
+old="${1:-/Applications}/omo client.app"
 signing="$HOME/Library/Application Support/omo-client-gpui/signing"
 
 export PATH="$PATH:$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin"
 cargo build --release --locked
 
-if [ -e "$app" ]; then
-  installed=$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist" 2>/dev/null || true)
-  if [ "$installed" != "$id" ]; then
-    echo "$app is another app, so it stays as it is." >&2
-    exit 1
-  fi
+ours() {
+  [ "$(plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist" 2>/dev/null)" = "$id" ]
+}
+if [ -e "$app" ] && ! ours "$app"; then
+  echo "$app is another app, so it stays as it is." >&2
+  exit 1
 fi
 
 # macOS ties permissions, like notifications, to an app's signature. A certificate that
@@ -37,7 +39,7 @@ distinguished_name = name
 x509_extensions = usage
 prompt = no
 [name]
-CN = omo-client-gpui local signing
+CN = Vellkite local signing
 [usage]
 basicConstraints = critical, CA:false
 keyUsage = critical, digitalSignature
@@ -89,9 +91,10 @@ codesign --force --keychain "$signing/client.keychain-db" -s "$(cat "$signing/fi
 codesign --verify --strict "$new"
 
 # Threads run in the engine, so they continue while the app restarts.
-running() { pgrep -f "^$app/Contents/MacOS/$program" >/dev/null; }
+programs="^($app/Contents/MacOS/$program|$old/Contents/MacOS/omo-client-gpui)"
+running() { pgrep -f "$programs" >/dev/null; }
 if running; then
-  pkill -f "^$app/Contents/MacOS/$program"
+  pkill -f "$programs"
   for _ in $(seq 50); do
     running || break
     sleep 0.1
@@ -100,5 +103,9 @@ fi
 rm -rf "$app"
 ditto "$new" "$app"
 rm -rf "$new"
+# Removes the app under its old name. Its settings are elsewhere and stay.
+if ours "$old"; then
+  rm -rf "$old"
+fi
 open "$app"
 echo "Installed $app ($version, build $build)"

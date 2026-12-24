@@ -1,11 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#2b2f3a"/>
-      <stop offset="1" stop-color="#12141a"/>
+    <linearGradient id="night" x2="0" y2="1">
+      <stop stop-color="#343154"/>
+      <stop offset="1" stop-color="#15132b"/>
+    </linearGradient>
+    <linearGradient id="wing" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#ff693f"/>
+      <stop offset="1" stop-color="#ffda79"/>
     </linearGradient>
   </defs>
-  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#back)"/>
-  <circle cx="440" cy="512" r="170" fill="none" stroke="#f5f6f8" stroke-width="76"/>
-  <rect x="690" y="304" width="76" height="416" rx="22" fill="#7cc4ff"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#night)"/>
+  <path fill="#ff9582" d="M205 326 438 393 506 552 462 796Z"/>
+  <path fill="#e44363" d="M205 326 506 552 462 796Z"/>
+  <path fill="url(#wing)" d="M462 796 512 389 833 235Z"/>
+  <path fill="#fff0be" d="M512 389 833 235 496 520Z"/>
 </svg>

@@ -1,8 +1,8 @@
 [package]
-name = "omo-client-gpui"
+name = "vellkite"
 version = "0.1.0"
 edition = "2024"
-description = "A small native client for the omo coding agent, built with GPUI"
+description = "An unofficial native client for the omo coding agent, built with GPUI"
 publish = false
 
 [dependencies]

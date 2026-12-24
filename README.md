@@ -1,6 +1,10 @@
-# omo-client-gpui
+# Vellkite
+
+<img src="assets/icon.svg" width="128" alt="The Vellkite logo: a folded paper kite in the shape of a V">
 
 A small native client for the [omo](https://github.com/code-yeongyu/oh-my-openagent) coding agent, built with [GPUI](https://github.com/zed-industries/gpui). It lists your omo threads, including the ones from the terminal and the OmO app, and lets you continue them.
+
+Vellkite is an independent project. It isn't made or endorsed by the makers of omo.
 
 ## Requirements
 
@@ -21,7 +25,7 @@ In the project's folder, run this command in PowerShell:
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-The script builds the client, puts it in `%LOCALAPPDATA%\Programs\omo-client-gpui`, adds **omo client** to the Start menu, and opens it. To update the client, run `git pull`, and then run the script again. The client restarts, but your threads keep working in the engine. A message that you typed but didn't send is lost.
+The script builds the client, puts it in `%LOCALAPPDATA%\Programs\vellkite`, adds **Vellkite** to the Start menu, and opens it. To update the client, run `git pull`, and then run the script again. The client restarts, but your threads keep working in the engine. A message that you typed but didn't send is lost.
 
 ### macOS
 
@@ -31,9 +35,13 @@ To install the client as a Mac app, run this command:
 ./install.sh
 ```
 
-The script builds the client, puts **omo client** in `/Applications`, and opens it. To update the app, run `git pull && ./install.sh`. The app restarts, but your threads keep working in the engine. A message that you typed but didn't send is lost.
+The script builds the client, puts **Vellkite** in `/Applications`, and opens it. To update the app, run `git pull && ./install.sh`. The app restarts, but your threads keep working in the engine. A message that you typed but didn't send is lost.
 
 The first time, the script creates a certificate that signs the app on this Mac only. The certificate stays the same, so macOS keeps the app's permissions after an update. It's in a keychain of its own, in `~/Library/Application Support/omo-client-gpui/signing`.
+
+### Update from omo client
+
+Vellkite was called **omo client** before. The install scripts replace the app under its old name. Your settings stay in the `omo-client-gpui` folder, so nothing is lost.
 
 ## Run without installing
 
@@ -78,7 +86,7 @@ To hide the panel, press Command+I or select **Hide**. The context size then mov
 
 To change how much the model thinks, select **Thinking** next to the model name. This changes only the current thread.
 
-If a thread finishes or needs an answer while you're in another thread or app, the client shows a notification, and the thread's title turns bold. After you quit the client, you don't get notifications. To open the thread, select its notification. The first time, macOS asks you to allow notifications from **omo client**.
+If a thread finishes or needs an answer while you're in another thread or app, the client shows a notification, and the thread's title turns bold. After you quit the client, you don't get notifications. To open the thread, select its notification. The first time, macOS asks you to allow notifications from **Vellkite**.
 
 If you run the client with `cargo run` on macOS, selecting a notification doesn't open the thread, and macOS might list the notifications under **Script Editor**.
 

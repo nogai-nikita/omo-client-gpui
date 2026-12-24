@@ -4,13 +4,14 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::{Arc, LazyLock},
 };
 
 use gpui_kit::{
     Anchor, AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, Focusable as _,
-    FontWeight, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
-    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, SystemNotification, Task, Window, actions,
+    FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, SystemNotification, Task, Window, actions,
     component::{
         ActiveTheme as _, Sizable as _, TitleBar,
         button::Button,
@@ -19,7 +20,7 @@ use gpui_kit::{
         menu::PopupMenuItem,
         v_flex,
     },
-    div,
+    div, img,
     prelude::FluentBuilder as _,
     px, rems, uniform_list,
 };
@@ -35,6 +36,11 @@ use crate::{
 };
 
 actions!(workspace, [Search, NewThread, StopTurn, TogglePanel]);
+
+static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    let png = include_bytes!("../assets/logo.png").to_vec();
+    Arc::new(Image::from_bytes(ImageFormat::Png, png))
+});
 
 /// Keys without a context come before all others. With this one, an open menu or list
 /// gets Escape first.
@@ -238,7 +244,7 @@ impl Workspace {
             return;
         };
         let thread = self.threads.iter().find(|thread| thread.session_id == id);
-        let title = thread.map_or("omo".into(), |thread| thread.title.clone());
+        let title = thread.map_or("Vellkite".into(), |thread| thread.title.clone());
         let text: String = text.chars().take(200).collect();
         self.unread.insert(id.clone());
         if bundle::can_notify() {
@@ -621,7 +627,12 @@ impl Render for Workspace {
                             .pr_2()
                             .border_0()
                             .bg(theme.sidebar)
-                            .child(div())
+                            // On macOS, the window buttons take this place.
+                            .child(h_flex().gap_2().when(cfg!(windows), |brand| {
+                                brand
+                                    .child(img(LOGO.clone()).size(rems(1.25)))
+                                    .child("Vellkite")
+                            }))
                             .child(self.render_new_thread(cx)),
                     )
                     .child(

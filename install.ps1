@@ -1,10 +1,14 @@
-# Builds omo client, installs it for this user, adds it to the Start menu, and opens it.
+# Builds Vellkite, installs it for this user, adds it to the Start menu, and opens it.
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
-$program = 'omo-client-gpui'
+$program = 'vellkite'
 $folder = Join-Path $env:LOCALAPPDATA "Programs\$program"
 $app = Join-Path $folder "$program.exe"
+$menu = [Environment]::GetFolderPath('Programs')
+# The app had another name at first.
+$oldFolder = Join-Path $env:LOCALAPPDATA 'Programs\omo-client-gpui'
+$oldApp = Join-Path $oldFolder 'omo-client-gpui.exe'
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     $env:PATH += ";$HOME\.cargo\bin"
@@ -16,7 +20,8 @@ $ErrorActionPreference = 'Stop'
 if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }
 
 # Windows can't replace a program that is running. Threads keep working in the engine.
-$running = Get-Process $program -ErrorAction SilentlyContinue | Where-Object Path -eq $app
+$running = Get-Process $program, 'omo-client-gpui' -ErrorAction SilentlyContinue |
+    Where-Object Path -in $app, $oldApp
 if ($running) {
     $running | Stop-Process
     $running | Wait-Process -Timeout 10
@@ -35,11 +40,16 @@ while ($true) {
     }
 }
 
-$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut(
-    (Join-Path ([Environment]::GetFolderPath('Programs')) 'omo client.lnk'))
+$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $menu 'Vellkite.lnk'))
 $shortcut.TargetPath = $app
 $shortcut.WorkingDirectory = $HOME
 $shortcut.Save()
 
+# Removes the app under its old name. Its settings are elsewhere and stay.
+foreach ($old in $oldApp, (Join-Path $menu 'omo client.lnk')) {
+    if (Test-Path $old) { Remove-Item $old -ErrorAction Continue }
+}
+if ((Test-Path $oldFolder) -and -not (Get-ChildItem $oldFolder -Force)) { Remove-Item $oldFolder }
+
 Start-Process $app -WorkingDirectory $HOME
-"Installed omo client in $folder"
+"Installed Vellkite in $folder"
