@@ -1,154 +1,190 @@
+<img align="right" src="assets/icon.svg" width="96" alt="Vellkite paper kite">
+
 # Vellkite
 
-<img src="assets/icon.svg" width="128" alt="The Vellkite logo: a folded paper kite in the shape of a V">
+A native desktop client for the [omo coding agent](https://github.com/code-yeongyu/oh-my-openagent) on **Windows and macOS**. Pick up a thread you started in the terminal or the OmO app, review the agent’s edits, and continue in the same project.
 
-A small native client for the [omo](https://github.com/code-yeongyu/oh-my-openagent) coding agent, built with [GPUI](https://github.com/zed-industries/gpui). It lists your omo threads, including the ones from the terminal and the OmO app, and lets you continue them.
+Vellkite is built with Rust and [GPUI](https://github.com/zed-industries/gpui). It uses your existing omo engine and is an independent project, not made or endorsed by the makers of omo.
 
-Vellkite is an independent project. It isn't made or endorsed by the makers of omo.
+[Quick start](#quick-start) · [Install](#install-and-update) · [Workspace](#workspace) · [Shortcuts](#keyboard-shortcuts) · [Engine](#engine-and-sessions)
 
-## Requirements
+## Quick start
 
-- macOS on Apple silicon, or Windows on x64.
-- Rust, installed with `rustup`. If you installed `rustup` with Homebrew, add `/opt/homebrew/opt/rustup/bin` to your `PATH`.
-- On Windows, the [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++**.
-- The OmO app, installed in its usual place, or `omo` on your `PATH`. To install `omo`, run `bun add -g --trust omo-ai`.
+You need Rust and an omo engine. Install the OmO desktop app in its usual location or make `omo` available on your `PATH`. If you use Bun, you can install the CLI with `bun add -g --trust omo-ai`.
 
-If you've used the OmO app, the client takes thread titles, approval modes, and archived threads from its data in `~/.omo/desktop`.
+| Platform | Build requirements |
+| --- | --- |
+| Windows x64 | Rust via `rustup` and [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++** |
+| macOS on Apple silicon | Rust via `rustup`. If you installed `rustup` with Homebrew, add `/opt/homebrew/opt/rustup/bin` to your `PATH`. |
 
-## Install
+> **Before the first launch:** If Vellkite uses `omo` from your `PATH`, it runs `omo update` at startup. This can update the CLI you use in the terminal. To prevent that, [set `OMO_BIN` to an absolute executable path](#choose-an-engine).
+
+To try Vellkite without installing it, run these commands in PowerShell or a macOS terminal:
+
+```sh
+git clone https://github.com/nogai-nikita/omo-client-gpui.git
+cd omo-client-gpui
+cargo run --release --locked
+```
+
+Select an existing thread, or choose **New thread** and pick a project or folder. A new thread appears in the list after you send the first message.
+
+> **Check your approval mode before you start.** Threads from the OmO app keep the mode you chose there. Other threads use your omo settings. In `full-access` mode, the agent runs commands without asking.
+
+## Install and update
+
+Run the installer from the repository root. Both scripts build a release version and open the installed app.
+
+**Save any unsent drafts first.** The installer restarts Vellkite. Running tasks continue in the engine, but unsent messages are lost.
 
 ### Windows
 
-In the project's folder, run this command in PowerShell:
-
 ```powershell
-powershell -ExecutionPolicy Bypass -File install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-The script builds the client, puts it in `%LOCALAPPDATA%\Programs\vellkite`, adds **Vellkite** to the Start menu, and opens it. To update the client, run `git pull`, and then run the script again. The client restarts, but your threads keep working in the engine. A message that you typed but didn't send is lost.
+The installer puts Vellkite in `%LOCALAPPDATA%\Programs\vellkite` and adds a Start menu shortcut.
 
 ### macOS
-
-To install the client as a Mac app, run this command:
 
 ```sh
 ./install.sh
 ```
 
-The script builds the client, puts **Vellkite** in `/Applications`, and opens it. To update the app, run `git pull && ./install.sh`. The app restarts, but your threads keep working in the engine. A message that you typed but didn't send is lost.
+The default destination is `/Applications/Vellkite.app`. To install for your user only, run `./install.sh "$HOME/Applications"`.
 
-The first time, the script creates a certificate that signs the app on this Mac only. The certificate stays the same, so macOS keeps the app's permissions after an update. It's in a keychain of its own, in `~/Library/Application Support/omo-client-gpui/signing`.
+On the first install, the script creates a local signing certificate so macOS can retain permissions across updates. Its keychain lives in `~/Library/Application Support/omo-client-gpui/signing`.
 
-### Update from omo client
+### Updating an existing installation
 
-Vellkite was called **omo client** before. The install scripts replace the app under its old name. Your settings stay in the `omo-client-gpui` folder, so nothing is lost.
+Run `git pull`, then rerun the same installer. If you used **omo client**, the previous name for Vellkite, the installer replaces the old app. Your settings stay in the `omo-client-gpui` directory.
 
-## Run without installing
+## Workspace
 
-```sh
-cargo run --release
-```
+The Graphite interface keeps the conversation in the center, threads on the left, and project status on the right. It follows your system’s light or dark appearance.
 
-The client uses the engine inside the OmO app if the app is installed, because that engine can offer newer models. Otherwise, it uses the `omo` on your `PATH`. To use that one while the app is installed, set `OMO_BIN` to `omo`:
+### Find and organize threads
 
-```sh
-OMO_BIN=omo cargo run --release
-```
+- **Search** matches titles, projects, and messages, including those in done threads. It skips tool output. Use ↑ and ↓ to highlight a result and Enter to open it. Escape clears the query; press it again to return to the composer.
+- **Done** appears when you hover over a thread. To bring a thread back, select **Reopen** or send it a message. Vellkite reads archived status from OmO, but marking a thread done in Vellkite doesn’t change it in OmO.
+- **Notifications** tell you when another thread finishes or needs an answer. Select a notification to open the thread, or look for a bold title in the list. Notifications stop when you quit Vellkite.
 
-In PowerShell, run `$env:OMO_BIN = 'omo'` first, and then `cargo run --release`.
+On macOS, allow notifications when prompted. When running from Cargo rather than the installed app, notifications may appear under **Script Editor** and won’t open the thread when clicked.
 
-If the client uses the `omo` on your `PATH`, it updates `omo` when it starts. This also updates the `omo` you use in the terminal. If the client's engine still has a running turn, a background command, or an open question, that engine stays in use. The client switches to the new version when you open a thread after that work has ended.
+### Write a message
 
-To use another engine, set `OMO_BIN` to its path. The client doesn't update that engine or the one inside the OmO app.
+Select the model and thinking level in the composer. The thinking level applies to the current thread. In a narrow window, the level appears without the **Thinking** label.
 
-If the engine doesn't offer the model that a thread last used, it opens the thread with another model, and the client tells you.
-
-Select a thread to continue it. You can keep the OmO app open:
-
-- If OmO has the thread open, the client joins OmO's engine, and both apps show new messages.
-- Otherwise, the client runs the thread in an engine of its own. While that engine has the thread, OmO can't open it.
-
-When you select another thread or quit the client, running turns, background commands, and open questions continue in the engine. If a thread has none of these, the engine closes it when you select another thread. A thread that's idle for 30 minutes closes by itself.
-
-The panel on the right shows the state of the thread and of omo:
-
-- The folder that the thread works in, its git branch, and how many files changed since the last commit.
-- **Context**: how full the context is, and what the thread used so far. You can compact the thread, say what the summary should keep, and turn automatic compaction on or off for that thread. After a compaction, the client warns you if the summary failed.
-- **Goal**: what the agent works toward on its own. You can pause, resume, or clear it. To set a goal, send `/goal` and the goal.
-- **To-do**: the agent's open tasks.
-- **Subagents**: the running agents that this agent started. You can stop each one.
-- **In the background**: commands, code, and watches that go on after the agent's turn. Until they end, the list shows the thread as **Waiting**. **Stop** ends only that one. If the engine can't do that, you see **Ask to stop**, which sends the agent a message.
-- **Limits used**: what you used of your subscriptions, in all threads. To sign in to an account, select **Sign in**.
-
-The keys below are the ones for macOS. On Windows, press Ctrl instead of Command.
-
-Drag either sidebar's inner edge to resize it. Double-click the edge to reset its width. Vellkite remembers the widths, text size and sidebar choices. In a narrow window, the thread list collapses to a strip. Select **›** to show it or **‹** beside Search to hide it.
-
-To hide the right panel, press Command+I or select **Hide**. To show it again, select the context size beside the model or press Command+I. If there's too little room, the panel opens over the thread. In the compact toolbar, the thinking level appears without its label and the context button shows the percentage used.
-
-Select **Focus** beside Search to temporarily hide both sidebars. **Exit focus** restores the previous layout. Search and New thread also bring back the thread list.
-
-To change how much the model thinks, select **Thinking** next to the model name. This changes only the current thread.
-
-If a thread finishes or needs an answer while you're in another thread or app, the client shows a notification, and the thread's title turns bold. After you quit the client, you don't get notifications. To open the thread, select its notification. The first time, macOS asks you to allow notifications from **Vellkite**.
-
-If you run the client with `cargo run` on macOS, selecting a notification doesn't open the thread, and macOS might list the notifications under **Script Editor**.
-
-To mark a thread as done, hold the pointer over it in the list, and then select **Done**. Done threads move to the end of the list. To bring one back, send it a message or select **Reopen**. Threads that you marked as done in the OmO app, or that it marked after a few days without activity, are done here too. The OmO app doesn't see what you mark here.
-
-To search, press Command+F. The search covers titles, projects, and messages, including those of done threads, but not tool output. Use Up and Down to move through results and Enter to open the highlighted thread. Escape clears the search; with an empty search, it returns to the message box.
-
-The window has no title bar. To move it, drag the empty space next to **New thread** or the top of the panel on the right. On Windows, you can also drag the top of the thread while the panel is hidden.
-
-To start a new thread, select **New thread**, and then select a project or folder. The thread joins the list when you send its first message.
-
-Select a step count to see the activity between messages. The summary shows the current operation while it runs. Failed steps and image previews stay visible even when the group is closed. Select a step to read its details or enlarge its images. With a step or group focused, press Enter or Space to expand or collapse it.
-
-To use a skill, type `$`. To use a command, type `/` at the start of a message. Then select one from the list, or press Tab or Enter. These commands do the same as the buttons in the window:
-
-- `/compact`: compacts the thread. To say what the summary should keep, add it after the command, for example `/compact keep the API decisions`.
-- `/model`: opens the list of models.
-- `/thinking`: opens the list of thinking levels.
-
-To use the same text in many messages, type it, select **Prompts**, and then select **Save this message as a prompt**. To add a saved prompt at the cursor, select it under **Prompts**.
-
-To copy a reply or a code block, hold the pointer over the reply, and then select the copy icon. If a reply fails, select **Retry** to continue without sending your message again.
-
-These keys work in the whole window:
-
-| Key | What it does |
+| Control | What it does |
 | --- | --- |
-| Command+N | Opens the **New thread** menu |
-| Command+F | Searches the threads |
-| Command+B | Shows or hides the thread list |
-| Command+I | Shows or hides the panel |
-| Command+Shift+J | Enters or leaves focus mode |
-| Command+= / Command+− | Increases or decreases text size (14–24 px) |
-| Command+0 | Resets text size to 18 px |
-| Shift+Enter | Inserts a new line in the message box |
-| Escape | Closes an open list or menu. If none is open, stops the agent |
+| Bookmark · **Prompts** | Save the current message as a reusable prompt, or insert a saved prompt at the cursor. |
+| Paperclip · **Attach files** | Choose files. You can also paste images or drop files onto the window. |
+| Up arrow · **Send** | Send the message once pending attachments finish loading. |
 
-In an empty message box, press the Up arrow key to get your last message back.
+Images can total up to **11 MiB per message** across PNG, JPEG, GIF, and WebP files. For other files and folders, Vellkite inserts a local path for the agent to read. You can keep typing while files load. **Cancel** stops pending reads and keeps completed attachments.
 
-To attach images, paste them, drop them on the window, or select **Attach**. A message can hold up to 11 MB of PNG, JPEG, GIF, and WebP images. For other files and folders, the client adds the path to your message, and the agent reads them from there.
+Type `$` to choose a skill or `/` at the start of a message to choose a command. Press Tab or Enter to accept a suggestion.
 
-You can keep typing while files load. **Send** becomes available when loading finishes. **Cancel** stops pending reads and keeps anything already attached.
+| Example | Action |
+| --- | --- |
+| `/model` | Choose a model. |
+| `/thinking` | Choose a thinking level. |
+| `/compact keep the API decisions` | Summarize the thread and specify what to preserve. |
+| `/goal get the test suite passing` | Give the agent a goal to work toward. |
 
-If an account reaches its limit or its sign-in is rejected, the client tells you above the message box. If you reset the limit, select **Unblock**, and then send your message again. To renew the sign-in, select **Sign in**, and then continue in your browser. To sign in at any other time, select **Sign in** in the panel.
+### Review the agent’s work
 
-To see what an edit changed, select it in the thread. To load older messages, scroll up.
+Select a **step count** to expand the activity between replies. The summary shows the current operation. Failed steps and image previews stay visible even when the group is collapsed. Open an edit to inspect its diff, or select an image to enlarge it.
 
-You can also start a new thread from the command line by passing a folder. To work on a copy of a session, also pass its path or ID.
+Hover over a reply or code block to copy it. If a reply fails, choose **Retry** to continue without resending your message. Scroll up to load older messages.
 
-```sh
-cargo run --release -- ~/projects/my-project
-cargo run --release -- --fork <session> ~/projects/my-project
+### Monitor a project
+
+The right panel shows the working folder, Git branch, and changed file count. The sections below it reflect what’s happening in the thread:
+
+| Section | What you can do |
+| --- | --- |
+| **Context** | Check token usage, compact the thread, specify what to keep, or toggle automatic compaction. Vellkite warns you if a summary fails. |
+| **Goal** | Pause, resume, or clear the current goal. |
+| **To-do** | Follow open tasks and reveal completed ones. |
+| **Subagents** | Inspect or stop individual agents started by the main agent. |
+| **In the background** | Track commands and watches that keep a thread in **Waiting**. **Stop** ends one job. **Ask to stop** sends the agent a request instead. |
+| **Limits used** | Check subscription usage across threads or choose **Sign in** to connect an account. |
+
+**Signed in, limits not available** means the engine hasn’t supplied usage figures. It doesn’t mean your quota is exhausted. If a sign-in is rejected, select **Sign in** and continue in your browser. After a blocked account’s limit resets, select **Unblock** and resend your message.
+
+### Adjust the layout
+
+Drag either sidebar’s inner edge to resize it, or double-click to reset its width. Vellkite remembers sidebar widths, visibility, and text size. **Focus** hides both sidebars temporarily; **Exit focus** restores the previous layout.
+
+In small windows, the thread list collapses to a strip. Select **›** to expand it. Select the context percentage in the composer to open the right panel over the conversation.
+
+To move the window, drag the space beside **New thread** or the top of the right panel. On Windows, you can also drag the top of the conversation when the panel is hidden.
+
+## Keyboard shortcuts
+
+| Action | Windows | macOS |
+| --- | --- | --- |
+| New thread | `Ctrl+N` | `⌘N` |
+| Search threads | `Ctrl+F` | `⌘F` |
+| Toggle thread list | `Ctrl+B` | `⌘B` |
+| Toggle right panel | `Ctrl+I` | `⌘I` |
+| Toggle focus mode | `Ctrl+Shift+J` | `⌘⇧J` |
+| Increase / decrease text size (14–24 px) | `Ctrl+=` / `Ctrl+-` | `⌘=` / `⌘-` |
+| Reset text size to 18 px | `Ctrl+0` | `⌘0` |
+| Quit | `Ctrl+Q` | `⌘Q` |
+
+In the composer, **Enter** sends, **Shift+Enter** inserts a line break, and **↑** recalls your last message when the box is empty. **Escape** dismisses an open menu or suggestion list; in the composer it can also stop the current turn. On a focused activity group or step, **Space** or **Enter** toggles details.
+
+## Engine and sessions
+
+### Choose an engine
+
+Vellkite checks these locations in order:
+
+1. The executable specified by `OMO_BIN`.
+2. The engine bundled with the OmO desktop app.
+3. The `omo` executable on your `PATH`.
+
+To prefer the terminal version even when OmO is installed:
+
+**PowerShell**
+
+```powershell
+$env:OMO_BIN = 'omo'
+cargo run --release --locked
 ```
 
-Threads from the OmO app keep the approval mode you chose there. Other threads use your omo settings. If the mode is `full-access`, the agent runs commands without asking.
-
-## Test
+**macOS**
 
 ```sh
-cargo test
+OMO_BIN=omo cargo run --release --locked
+```
+
+Replace `omo` with an absolute executable path to use a specific build. Vellkite doesn’t update that build or the engine bundled with OmO. When an update is available while work is running, Vellkite keeps the active engine until that work ends. If the selected engine lacks a thread’s previous model, Vellkite tells you when it switches models.
+
+### Share threads with OmO
+
+Vellkite reads thread titles, approval modes, and archive information from `~/.omo/desktop` when available.
+
+- If OmO already has the thread open, Vellkite joins that engine. Both apps show new messages.
+- Otherwise, Vellkite opens the thread in its own engine. OmO can’t open that thread while Vellkite’s engine holds it.
+
+Switching threads or quitting Vellkite leaves running turns, background commands, and open questions in the engine. Switching away from an idle thread releases it. Threads also close after 30 minutes of inactivity.
+
+### Open a folder or fork a session
+
+From the repository root, pass a project folder after `--`. Add `--fork` with a session ID or path to work on a copy of an existing conversation. The folder defaults to the current directory when you fork without specifying one.
+
+```sh
+cargo run --release --locked -- ../my-project
+cargo run --release --locked -- --fork SESSION_ID ../my-project
+```
+
+## Development
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
