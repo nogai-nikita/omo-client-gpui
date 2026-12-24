@@ -1,18 +1,20 @@
 //! The window content: the thread list and the selected thread.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use gpui_kit::{
-    Anchor, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, Window,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, actions,
     component::{
-        ActiveTheme as _,
+        ActiveTheme as _, Sizable as _,
         button::Button,
         h_flex,
+        input::{Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
         v_flex,
     },
@@ -23,13 +25,33 @@ use gpui_kit::{
 
 use crate::{
     engine::{self, EngineConfig, Source},
-    host,
+    host, notify,
     thread_view::{ThreadEvent, ThreadView},
     threads::{self, ThreadInfo},
 };
 
+actions!(workspace, [Search]);
+
+/// A line of the thread list.
+enum Row {
+    /// A thread, and the text in it that was searched for.
+    Thread(ThreadInfo, Option<String>),
+    /// Shows or hides that many done threads.
+    Done(usize),
+}
+
 pub struct Workspace {
     threads: Vec<ThreadInfo>,
+    show_done: bool,
+    search: Entity<InputState>,
+    /// Lines with the searched text, by session id. None while the search runs.
+    found: Option<HashMap<String, String>>,
+    _search: Task<()>,
+    _search_events: Subscription,
+    /// Threads that finished or asked something while you looked elsewhere.
+    unread: HashSet<String>,
+    /// The window is in front.
+    active: bool,
     projects: Vec<(String, PathBuf)>,
     list_error: Option<SharedString>,
     /// News about omo or a problem with saving, and whether it is an error.
@@ -45,8 +67,23 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(start: Option<EngineConfig>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        if start.is_none() {
+            search.update(cx, |search, cx| search.focus(window, cx));
+        }
         let mut this = Self {
             threads: Vec::new(),
+            show_done: false,
+            found: None,
+            _search: Task::ready(()),
+            _search_events: cx.subscribe(&search, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.search(cx);
+                }
+            }),
+            search,
+            unread: HashSet::new(),
+            active: window.is_window_active(),
             projects: Vec::new(),
             list_error: None,
             notice: None,
@@ -55,7 +92,11 @@ impl Workspace {
             selected: None,
             current: None,
             _activation: cx.observe_window_activation(window, |this, window, cx| {
-                if window.is_window_active() {
+                this.active = window.is_window_active();
+                if this.active {
+                    if let Some(id) = &this.selected {
+                        this.unread.remove(id);
+                    }
                     this.refresh(cx);
                 }
             }),
@@ -114,20 +155,116 @@ impl Workspace {
     fn new_view(&self, window: &mut Window, cx: &mut Context<Self>) -> Entity<ThreadView> {
         let view = cx.new(|cx| ThreadView::new(window, cx));
         cx.subscribe(&view, |this, view, event, cx| {
-            if let ThreadEvent::Used(session_id) = event {
-                if this.current.as_ref() == Some(&view) {
-                    this.selected = Some(session_id.clone());
+            match event {
+                ThreadEvent::Changed => {}
+                ThreadEvent::Finished(reply) => this.tell(&view, reply, cx),
+                ThreadEvent::Asks(question) => {
+                    this.tell(&view, &format!("Needs an answer: {question}"), cx);
                 }
-                this.views.insert(session_id.clone(), view);
-                if let Err(error) = threads::mark_used(session_id) {
-                    let text = format!("Could not save when the thread was used: {error:#}");
-                    this.notice = Some((text.into(), true));
+                ThreadEvent::Used(session_id) => {
+                    if this.current.as_ref() == Some(&view) {
+                        this.selected = Some(session_id.clone());
+                    }
+                    this.views.insert(session_id.clone(), view);
+                    if let Err(error) = threads::mark_used(session_id) {
+                        let text = format!("Could not save when the thread was used: {error:#}");
+                        this.notice = Some((text.into(), true));
+                    }
                 }
             }
             this.refresh(cx);
         })
         .detach();
         view
+    }
+
+    /// Marks a thread that you don't look at as unread, and shows a notification.
+    fn tell(&mut self, view: &Entity<ThreadView>, text: &str, cx: &mut Context<Self>) {
+        if self.active && self.current.as_ref() == Some(view) {
+            return;
+        }
+        let Some(id) = view.read(cx).session_id().cloned() else {
+            return;
+        };
+        let thread = self.threads.iter().find(|thread| thread.session_id == id);
+        let title = thread.map_or("omo".into(), |thread| thread.title.clone());
+        let text: String = text.chars().take(200).collect();
+        self.unread.insert(id);
+        let showing = cx.background_spawn(async move { notify::show(&title, &text) });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = showing.await {
+                // Fails only if the window closed meanwhile.
+                let _ = this.update(cx, |this, cx| {
+                    let text = format!("Could not show a notification: {error:#}");
+                    this.notice = Some((text.into(), true));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn set_done(&mut self, session_id: &str, done: bool, cx: &mut Context<Self>) {
+        if let Err(error) = threads::set_done(session_id, done) {
+            let text = format!("Could not save that the thread is done: {error:#}");
+            self.notice = Some((text.into(), true));
+        }
+        self.refresh(cx);
+    }
+
+    fn search(&mut self, cx: &mut Context<Self>) {
+        self.found = None;
+        cx.notify();
+        let query = self.search.read(cx).value().to_string();
+        if threads::words(&query).is_empty() {
+            self._search = Task::ready(());
+            return;
+        }
+        let threads = self.threads.clone();
+        let searching = cx.background_spawn(async move { threads::search(&threads, &query) });
+        self._search = cx.spawn(async move |this, cx| {
+            let found = searching.await;
+            // Fails only if the window closed meanwhile.
+            let _ = this.update(cx, |this, cx| {
+                this.found = Some(found.unwrap_or_else(|error| {
+                    let text = format!("Could not search the messages: {error:#}");
+                    this.notice = Some((text.into(), true));
+                    HashMap::new()
+                }));
+                cx.notify();
+            });
+        });
+    }
+
+    /// The thread list. In a search, matching titles and projects come first.
+    fn rows(&self, cx: &App) -> Vec<Row> {
+        let words = threads::words(&self.search.read(cx).value());
+        if words.is_empty() {
+            let (done, open): (Vec<_>, Vec<_>) =
+                self.threads.iter().cloned().partition(|thread| thread.done);
+            let count = done.len();
+            let thread = |thread| Row::Thread(thread, None);
+            let mut rows: Vec<_> = open.into_iter().map(thread).collect();
+            if count > 0 {
+                rows.push(Row::Done(count));
+            }
+            if self.show_done {
+                rows.extend(done.into_iter().map(thread));
+            }
+            return rows;
+        }
+        let (named, others): (Vec<_>, Vec<_>) = self.threads.iter().partition(|thread| {
+            let name = format!("{} {}", thread.title, thread.project).to_lowercase();
+            words.iter().all(|word| name.contains(word))
+        });
+        let named = named
+            .into_iter()
+            .map(|thread| Row::Thread(thread.clone(), None));
+        let others = others.into_iter().filter_map(|thread| {
+            let line = self.found.as_ref()?.get(&thread.session_id)?;
+            Some(Row::Thread(thread.clone(), Some(line.clone())))
+        });
+        named.chain(others).collect()
     }
 
     /// Shows a new thread. It joins the list with its first message.
@@ -205,6 +342,7 @@ impl Workspace {
             }
         };
         self.selected = Some(thread.session_id.clone());
+        self.unread.remove(&thread.session_id);
         let config = EngineConfig {
             program: engine::default_program(),
             cwd: thread.cwd,
@@ -241,29 +379,90 @@ impl Workspace {
             })
     }
 
-    fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let thread = self.threads[ix].clone();
+    fn render_done(&self, count: usize, cx: &mut Context<Self>) -> AnyElement {
+        let arrow = if self.show_done { "▾" } else { "▸" };
+        h_flex()
+            .id("done")
+            .w_full()
+            .h(px(48.))
+            .px_3()
+            .cursor_pointer()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(format!("{arrow} Done ({count})"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_done = !this.show_done;
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn render_row(
+        &self,
+        ix: usize,
+        thread: ThreadInfo,
+        found: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let selected = self.selected.as_ref() == Some(&thread.session_id);
+        let unread = self.unread.contains(&thread.session_id);
+        let view = self.views.get(&thread.session_id);
+        let status = view
+            .and_then(|view| view.read(cx).status())
+            .or(unread.then_some("Finished"));
+        // The list is narrow, so found text takes the place of the project.
+        let details = [Some(found.as_deref().unwrap_or(&thread.project)), status];
+        let details: Vec<_> = details.into_iter().flatten().collect();
+        let (id, done) = (thread.session_id.clone(), thread.done);
+        let mark = Button::new(("mark", ix))
+            .xsmall()
+            .outline()
+            .label(if done { "Reopen" } else { "Done" })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // The click must not select the thread too.
+                cx.stop_propagation();
+                this.set_done(&id, !done, cx);
+            }));
+        let mark = div()
+            .absolute()
+            .right_2()
+            .top(px(12.))
+            .rounded_md()
+            .bg(theme.background)
+            .child(mark);
         v_flex()
             .id(("thread", ix))
+            .group("thread")
+            .relative()
             .w_full()
             .h(px(48.))
             .px_3()
             .justify_center()
             .cursor_pointer()
             .when(selected, |row| row.bg(theme.secondary))
-            .child(div().text_sm().truncate().child(thread.title.clone()))
+            .child(
+                div()
+                    .text_sm()
+                    .truncate()
+                    .when(unread, |title| title.font_weight(FontWeight::BOLD))
+                    .child(thread.title.clone()),
+            )
             .child(
                 div()
                     .text_xs()
                     .truncate()
                     .text_color(theme.muted_foreground)
-                    .child(thread.project.clone()),
+                    .child(details.join(" · ")),
+            )
+            .child(
+                mark.invisible()
+                    .group_hover("thread", |mark| mark.visible()),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.select(thread.clone(), window, cx);
             }))
+            .into_any_element()
     }
 }
 
@@ -271,8 +470,20 @@ impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let rows = self.rows(cx);
+        let searching = !threads::words(&self.search.read(cx).value()).is_empty();
+        let nothing = match (searching, &self.found) {
+            (true, None) => Some("Searching the messages…"),
+            (true, Some(_)) if rows.is_empty() => Some("No threads match."),
+            _ => None,
+        };
+        let (count, rows) = (rows.len(), Rc::new(rows));
         h_flex()
             .size_full()
+            .on_action(cx.listener(|this, _: &Search, window, cx| {
+                this.search
+                    .update(cx, |search, cx| search.focus(window, cx));
+            }))
             .items_start()
             .bg(theme.background)
             .text_color(theme.foreground)
@@ -283,7 +494,13 @@ impl Render for Workspace {
                     .flex_none()
                     .border_r_1()
                     .border_color(theme.border)
-                    .child(div().p_2().child(self.render_new_thread(cx)))
+                    .child(
+                        v_flex()
+                            .p_2()
+                            .gap_2()
+                            .child(self.render_new_thread(cx))
+                            .child(Input::new(&self.search).cleanable(true)),
+                    )
                     .children(
                         self.list_error
                             .clone()
@@ -293,12 +510,23 @@ impl Render for Workspace {
                         let color = if error { danger } else { muted };
                         div().px_3().pb_2().text_xs().text_color(color).child(text)
                     }))
+                    .children(
+                        nothing.map(|text| {
+                            div().px_3().pb_2().text_xs().text_color(muted).child(text)
+                        }),
+                    )
                     .child(
                         uniform_list(
                             "threads",
-                            self.threads.len(),
-                            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                                range.map(|ix| this.render_row(ix, cx)).collect::<Vec<_>>()
+                            count,
+                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                                let row = |ix: usize| match &rows[ix] {
+                                    Row::Thread(thread, found) => {
+                                        this.render_row(ix, thread.clone(), found.clone(), cx)
+                                    }
+                                    Row::Done(count) => this.render_done(*count, cx),
+                                };
+                                range.map(row).collect::<Vec<_>>()
                             }),
                         )
                         .flex_1(),

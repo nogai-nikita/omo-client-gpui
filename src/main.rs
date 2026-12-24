@@ -1,6 +1,7 @@
 mod attachments;
 mod engine;
 mod host;
+mod notify;
 mod reveal;
 mod thread_view;
 mod threads;
@@ -16,7 +17,7 @@ use gpui_kit::{
     AppContext as _, KeyBinding, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions,
     actions, px, size,
 };
-use workspace::Workspace;
+use workspace::{Search, Workspace};
 
 actions!(omo_client, [Quit]);
 
@@ -30,7 +31,10 @@ fn main() -> Result<()> {
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.bind_keys([
+                KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("cmd-f", Search, None),
+            ]);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();

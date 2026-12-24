@@ -131,9 +131,52 @@ impl Item {
 #[derive(Debug, PartialEq)]
 pub struct Changed(pub usize);
 
+/// A group of tasks on the agent's to-do list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Phase {
+    pub name: String,
+    pub tasks: Vec<Task>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Task {
+    pub text: String,
+    pub status: TaskStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TaskStatus {
+    Pending,
+    Current,
+    Done,
+    Dropped,
+}
+
+impl Phase {
+    fn new(phase: &Value) -> Self {
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+        let tasks = phase["tasks"].as_array().into_iter().flatten();
+        Self {
+            name: text(&phase["name"]),
+            tasks: tasks
+                .map(|task| Task {
+                    text: text(&task["content"]),
+                    status: match task["status"].as_str() {
+                        Some("in_progress") => TaskStatus::Current,
+                        Some("completed") => TaskStatus::Done,
+                        Some("abandoned") => TaskStatus::Dropped,
+                        _ => TaskStatus::Pending,
+                    },
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Transcript {
     items: Vec<Item>,
+    todos: Vec<Phase>,
     /// Items of the message being streamed, by content index.
     streaming: HashMap<u64, usize>,
     /// Tool items by call id.
@@ -216,6 +259,9 @@ impl Transcript {
                     thread.push_notice(text_of(entry), false);
                 }
                 Some("compaction") => thread.push_compaction(entry),
+                Some("custom") if entry["customType"] == "senpi.todo-state" => {
+                    thread.set_todos(&entry["data"]);
+                }
                 _ => {}
             }
         }
@@ -229,6 +275,32 @@ impl Transcript {
             shown => shown,
         };
         self.items.ends_with(shown)
+    }
+
+    pub fn todos(&self) -> &[Phase] {
+        &self.todos
+    }
+
+    /// Takes over the to-do list of the same thread, read later.
+    pub fn update_todos(&mut self, other: Self) {
+        if !other.todos.is_empty() {
+            self.todos = other.todos;
+        }
+    }
+
+    fn set_todos(&mut self, list: &Value) {
+        if let Some(phases) = list["phases"].as_array() {
+            self.todos = phases.iter().map(Phase::new).collect();
+        }
+    }
+
+    /// The first line of the last reply.
+    pub fn last_reply(&self) -> Option<&str> {
+        let reply = self.items.iter().rev().find_map(|item| match item {
+            Item::Assistant(text) => Some(text),
+            _ => None,
+        })?;
+        reply.lines().find(|line| !line.trim().is_empty())
     }
 
     pub fn into_items(self) -> Vec<Item> {
@@ -428,6 +500,9 @@ impl Transcript {
 
     fn finish_tool(&mut self, id: &Value, result: &Value, is_error: &Value) -> Option<Changed> {
         let ix = *self.tools.get(id.as_str()?)?;
+        if matches!(&self.items[ix], Item::Tool { name, .. } if name == "todo") {
+            self.set_todos(&result["details"]);
+        }
         let Item::Tool {
             output,
             patch,
@@ -552,6 +627,21 @@ mod tests {
         assert_eq!(thread.items(), [Item::user("hi")]);
         thread.apply(&echo);
         assert_eq!(thread.items().len(), 2);
+    }
+
+    #[test]
+    fn follows_the_todo_list() {
+        let list = |status: &str| json!({"phases": [{"name": "Build", "tasks": [{"content": "Fix", "status": status}]}]});
+        let stored = json!({"type": "custom", "customType": "senpi.todo-state", "id": "a",
+            "data": list("pending")});
+        let mut thread = Transcript::from_entries(&[stored], None);
+        let status = |thread: &Transcript| thread.todos()[0].tasks[0].status;
+        assert_eq!(status(&thread), TaskStatus::Pending);
+        thread.apply(&json!({"type": "tool_execution_start", "toolCallId": "t",
+            "toolName": "todo", "args": {}}));
+        thread.apply(&json!({"type": "tool_execution_end", "toolCallId": "t",
+            "result": {"content": [], "details": list("completed")}, "isError": false}));
+        assert_eq!(status(&thread), TaskStatus::Done);
     }
 
     #[test]

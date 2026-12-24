@@ -2,6 +2,7 @@
 //! are only read; what this app knows about threads is in a file of its own.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Read as _, Seek as _, SeekFrom},
@@ -30,6 +31,7 @@ pub struct ThreadInfo {
     pub permission: Option<&'static str>,
     /// When the thread was last used, in seconds since 1970.
     pub active: i64,
+    pub done: bool,
 }
 
 /// The threads in omo's session files. If the OmO app was used here, its titles and
@@ -37,13 +39,15 @@ pub struct ThreadInfo {
 pub fn list() -> Result<Vec<ThreadInfo>> {
     let mut threads = Vec::new();
     let mut known = HashSet::new();
+    let mut done_in_app = HashMap::new();
     if let Some(db) = open()? {
         let mut query = db.prepare(
             "SELECT t.title, p.title, coalesce(t.worktree_path, p.workspace_root),
                     json_extract(r.resume_cursor_json, '$.sessionFile'),
                     json_extract(r.resume_cursor_json, '$.sessionId'), t.runtime_mode,
-                    coalesce(unixepoch(coalesce(t.latest_user_message_at, t.updated_at)), 0),
-                    t.deleted_at IS NULL AND t.archived_at IS NULL
+                    coalesce(unixepoch(coalesce(t.latest_user_message_at, t.settled_at, t.updated_at)), 0),
+                    t.deleted_at IS NULL AND t.archived_at IS NULL,
+                    coalesce(unixepoch(t.settled_at), 0)
              FROM projection_threads t
              JOIN projection_projects p USING (project_id)
              JOIN provider_session_runtime r USING (thread_id)
@@ -59,12 +63,14 @@ pub fn list() -> Result<Vec<ThreadInfo>> {
                 session_id: row.get(4)?,
                 permission: Some(permission(&row.get::<_, String>(5)?)),
                 active: row.get(6)?,
+                done: false,
             };
-            Ok((thread, row.get::<_, bool>(7)?))
+            Ok((thread, row.get::<_, bool>(7)?, row.get::<_, i64>(8)?))
         })?;
         for row in rows {
-            let (thread, visible) = row?;
+            let (thread, visible, done_at) = row?;
             known.insert(thread.session_id.clone());
+            done_in_app.insert(thread.session_id.clone(), done_at);
             if visible {
                 threads.push(thread);
             }
@@ -74,13 +80,20 @@ pub fn list() -> Result<Vec<ThreadInfo>> {
     // OmO only notes use while it runs, so messages sent here count too.
     let notes = read_notes(&notes_file()?)?;
     for thread in &mut threads {
-        let used = notes[&thread.session_id]["used"]
-            .as_i64()
-            .unwrap_or_default();
-        thread.active = thread.active.max(used);
+        let note = &notes[&thread.session_id];
+        thread.active = thread.active.max(note["used"].as_i64().unwrap_or_default());
+        let done_at = done_in_app.get(&thread.session_id).copied();
+        thread.done = is_done(thread.active, done_at.unwrap_or_default(), note);
     }
     threads.sort_by_key(|thread| std::cmp::Reverse(thread.active));
     Ok(threads)
+}
+
+/// The latest choice counts, here or in the OmO app. A new message brings a thread back.
+fn is_done(active: i64, done_in_app: i64, note: &Value) -> bool {
+    let time = |key: &str| note[key].as_i64().unwrap_or_default();
+    let done = done_in_app.max(time("done"));
+    done > time("reopened") && done >= active
 }
 
 /// The folders to start a thread in, most recently used first: OmO's projects, and
@@ -156,8 +169,8 @@ pub fn data_folder() -> Result<PathBuf> {
     Ok(home.join("Library/Application Support/omo-client-gpui"))
 }
 
-/// Notes on any thread by session id: when it was last used here, and whether it
-/// compacts automatically.
+/// Notes on any thread by session id: when it was last used, done, or reopened here,
+/// and whether it compacts automatically.
 fn notes_file() -> Result<PathBuf> {
     Ok(data_folder()?.join("notes.json"))
 }
@@ -181,6 +194,20 @@ pub fn mark_used(session_id: &str) -> Result<()> {
     note(&notes_file()?, session_id, "used", json!(now))
 }
 
+pub fn set_done(session_id: &str, done: bool) -> Result<()> {
+    let (file, now) = (notes_file()?, Utc::now().timestamp());
+    note(
+        &file,
+        session_id,
+        "reopened",
+        json!(if done { 0 } else { now }),
+    )?;
+    if done {
+        note(&file, session_id, "done", json!(now))?;
+    }
+    Ok(())
+}
+
 pub fn set_auto_compaction(session_id: &str, on: bool) -> Result<()> {
     note(&notes_file()?, session_id, "autoCompaction", json!(on))
 }
@@ -198,6 +225,30 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
     Ok(fs::rename(new, path)?)
 }
 
+/// The complete lines that a file got since `read`, which moves on. A file that got
+/// shorter is another one, so it returns None and starts again.
+fn new_lines(path: &Path, read: &mut u64) -> Result<Option<Vec<u8>>> {
+    let mut file = File::open(path)?;
+    if file.metadata()?.len() < *read {
+        *read = 0;
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(*read))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    // The last line may still be being written.
+    let end = bytes.iter().rposition(|byte| *byte == b'\n');
+    bytes.truncate(end.map_or(0, |end| end + 1));
+    *read += bytes.len() as u64;
+    Ok(Some(bytes))
+}
+
+/// The start of a line, which says what it is. Files get long, so only lines that
+/// matter are parsed.
+fn start(line: &[u8]) -> Cow<'_, str> {
+    String::from_utf8_lossy(&line[..line.len().min(300)])
+}
+
 /// What the list needs from a session file. Files only grow, so what was read stays.
 #[derive(Default)]
 struct Session {
@@ -213,17 +264,10 @@ struct Session {
 
 impl Session {
     fn read_on(&mut self, path: &Path) -> Result<()> {
-        let mut file = File::open(path)?;
-        if file.metadata()?.len() < self.read {
+        let Some(bytes) = new_lines(path, &mut self.read)? else {
             *self = Self::default();
-        }
-        file.seek(SeekFrom::Start(self.read))?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        // The last line may still be being written.
-        let end = bytes.iter().rposition(|byte| *byte == b'\n');
-        let bytes = &bytes[..end.map_or(0, |end| end + 1)];
-        self.read += bytes.len() as u64;
+            return self.read_on(path);
+        };
         for line in bytes.split(|byte| *byte == b'\n') {
             self.add(line);
         }
@@ -231,8 +275,7 @@ impl Session {
     }
 
     fn add(&mut self, line: &[u8]) {
-        // Files get long, so only lines that matter are parsed.
-        let start = String::from_utf8_lossy(&line[..line.len().min(300)]);
+        let start = start(line);
         let wanted = start.starts_with(r#"{"type":"session"#)
             || start.starts_with(r#"{"type":"message"#) && start.contains(r#""role":"user""#);
         if !wanted {
@@ -305,10 +348,87 @@ fn sessions(folder: &Path, known: &HashSet<String>) -> Result<Vec<ThreadInfo>> {
                 session_id: session.id.clone(),
                 permission: None,
                 active: session.used,
+                done: false,
             });
         }
     }
     Ok(threads)
+}
+
+/// Finds threads whose messages contain every word, and a line that shows the first
+/// one, by session id. Tool output isn't searched.
+pub fn search(threads: &[ThreadInfo], query: &str) -> Result<HashMap<String, String>> {
+    static TEXTS: Mutex<Option<HashMap<PathBuf, Text>>> = Mutex::new(None);
+    let mut texts = TEXTS.lock().unwrap();
+    let texts = texts.get_or_insert_default();
+    let words = words(query);
+    let mut found = HashMap::new();
+    for thread in threads {
+        // OmO can list a thread whose file is gone.
+        if !thread.file.exists() {
+            continue;
+        }
+        let text = texts.entry(thread.file.clone()).or_default();
+        text.read_on(&thread.file)
+            .with_context(|| format!("cannot read {}", thread.file.display()))?;
+        if let Some(line) = text.find(&words) {
+            found.insert(thread.session_id.clone(), line);
+        }
+    }
+    Ok(found)
+}
+
+pub fn words(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_lowercase).collect()
+}
+
+/// The messages in a session file.
+#[derive(Default)]
+struct Text {
+    read: u64,
+    text: String,
+    lowercase: String,
+}
+
+impl Text {
+    fn read_on(&mut self, path: &Path) -> Result<()> {
+        let Some(bytes) = new_lines(path, &mut self.read)? else {
+            *self = Self::default();
+            return self.read_on(path);
+        };
+        for line in bytes.split(|byte| *byte == b'\n') {
+            let start = start(line);
+            let message = start.starts_with(r#"{"type":"message"#)
+                && [r#""role":"user""#, r#""role":"assistant""#]
+                    .iter()
+                    .any(|role| start.contains(role));
+            if message && let Ok(entry) = serde_json::from_slice::<Value>(line) {
+                let text = transcript::text_of(&entry["message"]);
+                self.lowercase.push_str(&text.to_lowercase());
+                self.lowercase.push('\n');
+                self.text.push_str(&text);
+                self.text.push('\n');
+            }
+        }
+        Ok(())
+    }
+
+    fn find(&self, words: &[String]) -> Option<String> {
+        let first = words.first()?;
+        if !words.iter().all(|word| self.lowercase.contains(word)) {
+            return None;
+        }
+        let (line, at) = self.text.lines().find_map(|line| {
+            let lowercase = line.to_lowercase();
+            let at = lowercase.find(first)?;
+            Some((line, lowercase[..at].chars().count()))
+        })?;
+        // The list is narrow, so the word has to come early.
+        let skipped = at.saturating_sub(12);
+        let shown: String = line.chars().skip(skipped).take(80).collect();
+        let dots = if skipped > 0 { "…" } else { "" };
+        Some(format!("{dots}{}", shown.trim()))
+    }
 }
 
 /// The model that the thread last used.
@@ -408,6 +528,42 @@ mod tests {
         assert_eq!(
             (unnamed, named),
             (vec![thread("Fix it")], vec![thread("Repair")])
+        );
+    }
+
+    #[test]
+    fn a_new_message_brings_a_done_thread_back() {
+        let none = json!({});
+        assert!(!is_done(5, 0, &none));
+        assert!(is_done(5, 6, &none));
+        assert!(!is_done(7, 6, &none));
+        assert!(!is_done(5, 6, &json!({"reopened": 7})));
+        assert!(is_done(5, 0, &json!({"done": 8, "reopened": 0})));
+    }
+
+    #[test]
+    fn finds_words_in_messages_only() {
+        let file = std::env::temp_dir().join(format!("omo-client-find-{}", std::process::id()));
+        let line = |role: &str, text: &str| {
+            let message = json!({"role": role, "content": text});
+            format!(r#"{{"type":"message","message":{message}}}"#) + "\n"
+        };
+        fs::write(&file, line("user", "Hello\nWhy does the Blue build fail?")).unwrap();
+        let mut text = Text::default();
+        text.read_on(&file).unwrap();
+        let more = line("assistant", "Fixed") + &line("toolResult", "secret");
+        let mut writer = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        writer.write_all(more.as_bytes()).unwrap();
+        text.read_on(&file).unwrap();
+        fs::remove_file(&file).unwrap();
+        let find = |query| text.find(&words(query));
+        assert_eq!(
+            find("BLUE fixed").as_deref(),
+            Some("…hy does the Blue build fail?")
+        );
+        assert_eq!(
+            (find("secret"), find("blue red"), find(" ")),
+            (None, None, None)
         );
     }
 

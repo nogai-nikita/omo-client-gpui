@@ -37,6 +37,16 @@ When you select another thread or quit the client, running turns, background com
 
 To see how full the context is, look next to the model name. Select it to compact the thread, to turn automatic compaction on or off for that thread, and to see statistics and subscription limits. After a compaction, the client warns you if the summary failed.
 
+To change how much the model thinks, select **Thinking** next to the model name. This changes only the current thread.
+
+While the agent has open to-dos, its progress appears above the message box. Select it to see the whole list.
+
+If a thread finishes or needs an answer while you're in another thread or app, the client shows a notification, and the thread's title turns bold. After you quit the client, you don't get notifications. The first time, macOS might ask you to allow notifications from **Script Editor**, because the client uses its `osascript` tool to show them.
+
+To mark a thread as done, hold the pointer over it in the list, and then select **Done**. Done threads move to the end of the list. To bring one back, send it a message or select **Reopen**. Threads that you marked as done in the OmO app, or that it marked after a few days without activity, are done here too. The OmO app doesn't see what you mark here.
+
+To search, press Command+F. The search covers titles, projects, and messages, including those of done threads, but not tool output.
+
 To start a new thread, select **New thread**, and then select a project or folder. The thread joins the list when you send its first message.
 
 To attach images, paste them, drop them on the window, or select **Attach**. A message can hold up to 11 MB of PNG, JPEG, GIF, and WebP images.

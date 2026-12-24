@@ -36,12 +36,15 @@ use crate::{
     engine::{Engine, EngineConfig, EngineEvent, Source},
     reveal::Reveal,
     threads,
-    transcript::{Changed, Item, Patch, ToolStatus, Transcript},
+    transcript::{Changed, Item, Patch, Task as Todo, TaskStatus, ToolStatus, Transcript},
     usage::{self, Level, Usage},
 };
 
 /// Often enough to look continuous, because each bit also fades in.
 const REVEAL_INTERVAL: Duration = Duration::from_millis(30);
+
+/// How often a thread that was left is checked for remaining work.
+const RELEASE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// What a pending command asked for, so its response can be handled.
 enum Request {
@@ -49,6 +52,8 @@ enum Request {
     History,
     Models,
     SetModel,
+    ThinkingLevels,
+    SetThinking(String),
     Prompt(String),
     Abort,
     Stats,
@@ -100,6 +105,10 @@ pub enum ThreadEvent {
     Changed,
     /// The thread with this session id got a message.
     Used(String),
+    /// The agent finished a turn. Carries the start of its reply.
+    Finished(String),
+    /// The agent needs an answer or approval.
+    Asks(String),
 }
 
 impl EventEmitter<ThreadEvent> for ThreadView {}
@@ -144,6 +153,10 @@ pub struct ThreadView {
     answer_input: Entity<TextareaState>,
     answering: Option<String>,
     models: Vec<Model>,
+    /// How much the model thinks, and what else it can do.
+    thinking: String,
+    thinking_levels: Vec<String>,
+    show_todos: bool,
     session: SharedString,
     phase: Phase,
     busy: bool,
@@ -151,6 +164,9 @@ pub struct ThreadView {
     closed: bool,
     /// The thread is out of view, and its engine was asked to let go of it.
     releasing: bool,
+    /// The engine still works on something, and keeps the thread.
+    kept: bool,
+    _releasing: Task<()>,
     /// Entries read from the file, which can reach further back than the engine's answer.
     preview: Vec<Value>,
     /// Entries that arrive while the history is being read.
@@ -222,11 +238,16 @@ impl ThreadView {
             answer_input,
             answering: None,
             models: Vec::new(),
+            thinking: String::new(),
+            thinking_levels: Vec::new(),
+            show_todos: false,
             session: "Starting…".into(),
             phase: Phase::Opening,
             busy: false,
             closed: false,
             releasing: false,
+            kept: false,
+            _releasing: Task::ready(()),
             preview: Vec::new(),
             late_entries: Vec::new(),
             _events: Task::ready(()),
@@ -299,6 +320,7 @@ impl ThreadView {
         self.dialogs.clear();
         self.request(json!({"type": "get_state"}), Request::State);
         self.request(json!({"type": "get_available_models"}), Request::Models);
+        self.request_thinking_levels();
         if stored {
             self.request(
                 json!({"type": "get_entries", "tail": 1000}),
@@ -310,6 +332,11 @@ impl ThreadView {
         self.request_stats();
         self.request(json!({"type": "get_subscription_limits"}), Request::Limits);
         cx.notify();
+    }
+
+    fn request_thinking_levels(&mut self) {
+        let command = json!({"type": "get_available_thinking_levels"});
+        self.request(command, Request::ThinkingLevels);
     }
 
     fn request_stats(&mut self) {
@@ -326,16 +353,46 @@ impl ThreadView {
     }
 
     /// Leaves the thread. A running turn, background work, and questions stay with
-    /// the engine. If there is none of that, the engine closes the thread, so OmO
-    /// can open it.
+    /// the engine, and the connection stays to tell when they end. If there is none
+    /// of that, the engine closes the thread, so OmO can open it.
     pub fn release(&mut self, cx: &mut Context<Self>) {
         self.releasing = true;
-        if self.phase == Phase::Ready && self.engine.as_ref().is_some_and(Engine::is_own) {
-            self.request(json!({"type": "unload_session"}), Request::Unload);
-        } else {
+        if self.phase != Phase::Ready || !self.engine.as_ref().is_some_and(Engine::is_own) {
             self.disconnect();
+        } else if self.status().is_some() {
+            // Closing the thread now would cancel an approval that waits for an answer.
+            self.release_later(cx);
+        } else {
+            self.request(json!({"type": "unload_session"}), Request::Unload);
         }
         cx.notify();
+    }
+
+    /// The engine doesn't tell when the last background work of a thread ends.
+    fn release_later(&mut self, cx: &mut Context<Self>) {
+        self._releasing = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RELEASE_INTERVAL).await;
+            // Fails only if the window closed meanwhile.
+            let _ = this.update(cx, |this, cx| {
+                if this.releasing && this.engine.is_some() {
+                    this.release(cx);
+                }
+            });
+        });
+    }
+
+    pub fn session_id(&self) -> Option<&String> {
+        self.session_id.as_ref()
+    }
+
+    pub fn status(&self) -> Option<&'static str> {
+        if !self.dialogs.is_empty() {
+            Some("Needs an answer")
+        } else if self.busy {
+            Some("Working")
+        } else {
+            None
+        }
     }
 
     fn disconnect(&mut self) {
@@ -376,6 +433,8 @@ impl ThreadView {
                 scroller.reset(count, cx);
                 scroller.scroll_to_end(cx);
             });
+        } else {
+            self.transcript.update_todos(transcript);
         }
         cx.notify();
     }
@@ -594,6 +653,9 @@ impl ThreadView {
             self.closed = false;
             self.reopen(cx);
         }
+        if std::mem::take(&mut self.kept) {
+            self.release_later(cx);
+        }
     }
 
     fn receive_events(&mut self, batch: Vec<EngineEvent>, cx: &mut Context<Self>) {
@@ -616,10 +678,17 @@ impl ThreadView {
     fn receive_record(&mut self, record: &Value) -> Option<Changed> {
         match record["type"].as_str()? {
             "response" => self.receive_response(record),
-            "agent_start" => self.busy = true,
+            "agent_start" => {
+                self.busy = true;
+                self.events.push(ThreadEvent::Changed);
+            }
             "session_info_changed" => self.events.push(ThreadEvent::Changed),
             "agent_settled" => {
                 self.events.push(ThreadEvent::Changed);
+                if self.busy {
+                    let reply = self.transcript.last_reply().unwrap_or_default();
+                    self.events.push(ThreadEvent::Finished(reply.into()));
+                }
                 self.busy = false;
                 // Another app may have answered these.
                 self.dialogs.retain(|dialog| !dialog.questions.is_empty());
@@ -648,9 +717,22 @@ impl ThreadView {
             },
             "model_changed" => {
                 self.show_model(&record["model"]);
+                self.show_thinking(&record["thinkingLevel"]);
+                self.request_thinking_levels();
                 self.request_stats();
             }
-            "extension_ui_request" => self.receive_ui_request(record),
+            "extension_ui_request" => {
+                let known = self.dialogs.len();
+                self.receive_ui_request(record);
+                if let Some(dialog) = self.dialogs.get(known) {
+                    let question = dialog.questions.first().map(|question| &question.text);
+                    let text = question.unwrap_or(&dialog.title).to_string();
+                    self.events.push(ThreadEvent::Asks(text));
+                }
+            }
+            "entry_appended" if record["entry"]["type"] == "thinking_level_change" => {
+                self.show_thinking(&record["entry"]["thinkingLevel"]);
+            }
             "entry_appended" if self.phase == Phase::Opening => {
                 self.late_entries.push(record["entry"].clone());
             }
@@ -677,11 +759,16 @@ impl ThreadView {
                 Request::State => "Could not read the session state",
                 Request::Models => "Could not list the models",
                 Request::SetModel => "Could not switch the model",
+                Request::ThinkingLevels => "Could not list the thinking levels",
+                Request::SetThinking(_) => "Could not change the thinking level",
                 Request::Stats => "Could not read the statistics",
                 Request::Limits => "Could not read the subscription limits",
                 Request::Compact => "Could not compact",
                 Request::AutoCompaction(_) => "Could not change automatic compaction",
-                Request::Unload => return self.disconnect(),
+                Request::Unload => {
+                    self.kept = true;
+                    return;
+                }
                 Request::History => {
                     self.phase = Phase::Ready;
                     "Could not load the history"
@@ -699,6 +786,7 @@ impl ThreadView {
                 self.compacting = data["isCompacting"] == true;
                 self.auto_compaction = data["autoCompactionEnabled"] != false;
                 self.show_model(&data["model"]);
+                self.show_thinking(&data["thinkingLevel"]);
                 self.file = data["sessionFile"]
                     .as_str()
                     .map(PathBuf::from)
@@ -719,9 +807,13 @@ impl ThreadView {
             Request::Stats => self.usage.set_stats(data),
             Request::Limits => self.usage.set_accounts(&data["accounts"]),
             Request::AutoCompaction(on) => self.auto_compaction = on,
-            // Otherwise the engine still works on something, and keeps the thread.
             Request::Unload if data["outcome"] == "unloaded" => self.closed = true,
-            Request::Unload if self.releasing => self.disconnect(),
+            Request::ThinkingLevels => {
+                let levels = data["levels"].as_array().into_iter().flatten();
+                let levels = levels.filter_map(Value::as_str).map(str::to_string);
+                self.thinking_levels = levels.collect();
+            }
+            Request::SetThinking(level) => self.thinking = level,
             Request::Models => {
                 let models = data["models"].as_array().into_iter().flatten();
                 let models = models.filter_map(|model| {
@@ -735,11 +827,17 @@ impl ThreadView {
                 self.models = models.collect();
             }
             Request::History | Request::Abort | Request::SetModel => {}
-            Request::Compact | Request::Unload => {}
+            Request::Compact => {}
+            Request::Unload => self.kept = true,
         }
     }
 
-    /// Puts a new thread in the thread list, named after its first message.
+    fn show_thinking(&mut self, level: &Value) {
+        if let Some(level) = level.as_str() {
+            self.thinking = level.into();
+        }
+    }
+
     fn show_model(&mut self, model: &Value) {
         self.model_id = model["id"].as_str().map(str::to_string);
         self.session = model["name"]
@@ -955,6 +1053,91 @@ impl ThreadView {
         });
         self.request(command, Request::SetModel);
         cx.notify();
+    }
+
+    /// Changes this thread only, like [`Self::set_model`].
+    fn set_thinking(&mut self, level: &str, cx: &mut Context<Self>) {
+        let command = json!({"type": "set_thinking_level", "level": level, "scope": "turn"});
+        self.request(command, Request::SetThinking(level.into()));
+        cx.notify();
+    }
+
+    fn render_thinking(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (view, levels) = (cx.entity(), self.thinking_levels.clone());
+        let current = self.thinking.clone();
+        Button::new("thinking")
+            .ghost()
+            .label(format!("Thinking: {current}"))
+            .disabled(self.phase != Phase::Ready)
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                levels.iter().fold(menu, |menu, level| {
+                    let (view, level) = (view.clone(), level.clone());
+                    let item = PopupMenuItem::new(level.clone())
+                        .checked(level == current)
+                        .on_click(move |_, _, cx| {
+                            view.update(cx, |view, cx| view.set_thinking(&level, cx));
+                        });
+                    menu.item(item)
+                })
+            })
+    }
+
+    /// The agent's to-do list, while something on it is open.
+    fn render_todos(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let phases = self.transcript.todos();
+        let tasks = || phases.iter().flat_map(|phase| &phase.tasks);
+        let count = |status| tasks().filter(|task| task.status == status).count();
+        let find = |status| tasks().find(|task| task.status == status);
+        let next = find(TaskStatus::Current).or_else(|| find(TaskStatus::Pending))?;
+        let (done, total) = (
+            count(TaskStatus::Done),
+            tasks().count() - count(TaskStatus::Dropped),
+        );
+        let theme = cx.theme();
+        let (muted, foreground) = (theme.muted_foreground, theme.foreground);
+        let row = |task: &Todo| {
+            let (mark, color) = match task.status {
+                TaskStatus::Done => ("✓", muted),
+                TaskStatus::Current => ("→", foreground),
+                TaskStatus::Pending => ("○", muted),
+                TaskStatus::Dropped => ("–", muted),
+            };
+            h_flex()
+                .gap_2()
+                .text_color(color)
+                .child(div().w(px(14.)).flex_none().child(mark))
+                .child(div().min_w_0().flex_1().child(task.text.clone()))
+        };
+        let list = self.show_todos.then(|| {
+            v_flex()
+                .id("todo-list")
+                .max_h(px(240.))
+                .overflow_y_scroll()
+                .gap_1()
+                .children(phases.iter().map(|phase| {
+                    v_flex()
+                        .gap_1()
+                        .pb_1()
+                        .child(div().text_xs().text_color(muted).child(phase.name.clone()))
+                        .children(phase.tasks.iter().map(row))
+                }))
+        });
+        let line = h_flex()
+            .id("todos")
+            .gap_2()
+            .cursor_pointer()
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(muted)
+                    .child(format!("To-do {done}/{total}")),
+            )
+            .child(div().min_w_0().truncate().child(next.text.clone()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_todos = !this.show_todos;
+                cx.notify();
+            }));
+        Some(v_flex().gap_2().px_1().text_sm().child(line).children(list))
     }
 
     fn render_model(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1477,6 +1660,7 @@ impl Render for ThreadView {
                 v_flex()
                     .p_4()
                     .gap_2()
+                    .children(self.render_todos(cx))
                     .children(self.show_usage.then(|| self.render_usage(cx)))
                     .children(
                         self.dialogs
@@ -1525,6 +1709,11 @@ impl Render for ThreadView {
                                 h_flex()
                                     .gap_3()
                                     .child(self.render_model(cx))
+                                    // A model that can't think only has "off".
+                                    .children(
+                                        (self.thinking_levels.len() > 1)
+                                            .then(|| self.render_thinking(cx)),
+                                    )
                                     .child(self.render_context(cx))
                                     .child(status),
                             )
@@ -1578,6 +1767,7 @@ mod tests {
         assert_eq!(next()["type"], "get_state");
         for kind in [
             "get_available_models",
+            "get_available_thinking_levels",
             "get_session_stats",
             "get_subscription_limits",
         ] {
@@ -1649,6 +1839,19 @@ mod tests {
             })
         });
         assert_eq!(next()["scope"], "session");
+        act(&|_, cx| view.update(cx, |view, cx| view.set_thinking("high", cx)));
+        let thinking = next();
+        assert_eq!(
+            (&thinking["level"], &thinking["scope"]),
+            (&json!("high"), &json!("turn"))
+        );
+        act(&|_, cx| {
+            receive(
+                json!({"type": "response", "id": thinking["id"], "success": true}),
+                cx,
+            );
+            assert_eq!(view.read(cx).thinking, "high");
+        });
 
         act(&|_, cx| {
             view.update(cx, |view, cx| {
@@ -1702,7 +1905,19 @@ mod tests {
         act(&|window, cx| window.click("compact", cx));
         assert_eq!(next()["customInstructions"], "the plan");
         act(&|_, cx| view.update(cx, |view, cx| view.release(cx)));
+        let unload = next();
+        assert_eq!(unload["type"], "unload_session");
+        act(&|_, cx| {
+            receive(json!({"type": "agent_start"}), cx);
+            receive(
+                json!({"type": "response", "id": unload["id"], "success": false}),
+                cx,
+            );
+            assert_eq!(view.read(cx).status(), Some("Working"));
+            receive(json!({"type": "agent_settled"}), cx);
+        });
+        cx.executor().advance_clock(RELEASE_INTERVAL);
+        cx.run_until_parked();
         assert_eq!(next()["type"], "unload_session");
-        act(&|_, cx| assert!(view.read(cx).engine.is_some()));
     }
 }
