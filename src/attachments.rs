@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    io::Read as _,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -33,8 +34,15 @@ fn read_image(path: &Path) -> Option<Arc<Image>> {
     if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
-    Some(Arc::new(Image::from_bytes(format_of(&bytes)?, bytes)))
+    let mut file = fs::File::open(path).ok()?.take(MAX_BYTES as u64 + 1);
+    let mut header = [0; 12];
+    let len = header.len().min(meta.len() as usize);
+    file.read_exact(&mut header[..len]).ok()?;
+    let format = format_of(&header[..len])?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    bytes.extend_from_slice(&header[..len]);
+    file.read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= MAX_BYTES).then(|| Arc::new(Image::from_bytes(format, bytes)))
 }
 
 /// A path as it stands in a message.
@@ -54,7 +62,14 @@ pub fn from_clipboard(item: &ClipboardItem) -> Option<Vec<Result<Attachment>>> {
     for entry in item.entries() {
         match entry {
             ClipboardEntry::ExternalPaths(paths) => {
-                return Some(paths.paths().iter().map(|path| Ok(read(path))).collect());
+                return Some(
+                    paths
+                        .paths()
+                        .iter()
+                        .cloned()
+                        .map(|path| Ok(Attachment::File(path)))
+                        .collect(),
+                );
             }
             ClipboardEntry::Image(image) => images.push(
                 format_of(&image.bytes)

@@ -11,7 +11,7 @@ use anyhow::Result;
 use gpui_kit::{
     Anchor, AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, EventEmitter,
     ExternalPaths, Focusable as _, Image, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, PathPromptOptions, Pixels, Rems, Render, ScrollHandle, SharedString,
+    ParentElement as _, PathPromptOptions, Pixels, Rems, Render, Role, ScrollHandle, SharedString,
     Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _,
     Subscription, Task, Window,
     assets::IconName,
@@ -48,7 +48,7 @@ use crate::{
     reveal::Reveal,
     subagents::{self, Subagent},
     threads, tools,
-    transcript::{Changed, Item, Patch, Task as Todo, TaskStatus, ToolStatus, Transcript},
+    transcript::{Changed, Item, Task as Todo, TaskStatus, ToolStatus, Transcript},
     usage::{self, Level, Usage},
 };
 
@@ -146,6 +146,12 @@ pub enum ThreadEvent {
 
 impl EventEmitter<ThreadEvent> for ThreadView {}
 
+enum Preview {
+    Parsing(Arc<str>),
+    Ready(Entity<DiffState>, Rems),
+    Unavailable,
+}
+
 pub struct ThreadView {
     /// None until the engine opens, and after it stops or lets go of the thread.
     engine: Option<Engine>,
@@ -167,9 +173,10 @@ pub struct ThreadView {
     revealing: bool,
     _revealing: Task<()>,
     expanded: HashSet<usize>,
-    /// Parsed patches of expanded edits. None if a patch could not be parsed.
-    diffs: HashMap<usize, Option<Entity<DiffState>>>,
+    diffs: HashMap<usize, Preview>,
     attachments: Vec<Arc<Image>>,
+    pending_files: VecDeque<Result<Attachment>>,
+    reading_file: Option<Task<()>>,
     /// Where the engine stores the thread, once known.
     file: Option<PathBuf>,
     session_id: Option<String>,
@@ -297,6 +304,8 @@ impl ThreadView {
             expanded: HashSet::new(),
             diffs: HashMap::new(),
             attachments: Vec::new(),
+            pending_files: VecDeque::new(),
+            reading_file: None,
             file: None,
             session_id: None,
             unlisted: false,
@@ -883,7 +892,7 @@ impl ThreadView {
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_string();
         let empty = text.is_empty() && self.attachments.is_empty();
-        if empty || self.phase != Phase::Ready {
+        if empty || self.phase != Phase::Ready || self.reading_file.is_some() {
             return;
         }
         if self.busy && text.split_whitespace().next() == Some("/compact") {
@@ -1032,6 +1041,39 @@ impl ThreadView {
             .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
     }
 
+    fn queue_files(
+        &mut self,
+        files: impl IntoIterator<Item = Result<Attachment>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_files.extend(files);
+        if self.reading_file.is_none() {
+            self.read_next(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn read_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(file) = self.pending_files.pop_front() {
+            let Ok(Attachment::File(path)) = file else {
+                self.attach(vec![file], window, cx);
+                continue;
+            };
+            let reading = cx.background_spawn(async move { attachments::read(&path) });
+            self.reading_file = Some(cx.spawn_in(window, async move |this, cx| {
+                let file = reading.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.attach(vec![Ok(file)], window, cx);
+                    this.read_next(window, cx);
+                });
+            }));
+            return;
+        }
+        self.reading_file = None;
+        cx.notify();
+    }
+
     fn attach(
         &mut self,
         attachments: Vec<Result<Attachment>>,
@@ -1081,14 +1123,14 @@ impl ThreadView {
         cx.spawn_in(window, async move |this, cx| {
             let files = match chosen.await {
                 Ok(Ok(Some(paths))) => paths
-                    .iter()
-                    .map(|path| Ok(attachments::read(path)))
+                    .into_iter()
+                    .map(|path| Ok(Attachment::File(path)))
                     .collect(),
                 Ok(Err(error)) => vec![Err(error)],
                 Ok(Ok(None)) | Err(_) => return,
             };
             // Fails only if the thread closed meanwhile.
-            let _ = this.update_in(cx, |this, window, cx| this.attach(files, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| this.queue_files(files, window, cx));
         })
         .detach();
     }
@@ -1921,22 +1963,56 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn render_item(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn prepare_diff(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if !self.expanded.contains(&ix) || self.diffs.contains_key(&ix) {
+            return;
+        }
+        let Item::Tool {
+            patch: Some(patch), ..
+        } = &self.transcript.items()[ix]
+        else {
+            return;
+        };
+        let text = patch.text.clone();
+        self.diffs.insert(ix, Preview::Parsing(text.clone()));
+        let parsing = cx.background_spawn(async move {
+            let files = DiffFile::parse(&text)
+                .ok()
+                .filter(|files| !files.is_empty());
+            let height = diff_height(&text);
+            (text, files, height)
+        });
+        cx.spawn(async move |this, cx| {
+            let (text, files, height) = parsing.await;
+            let _ = this.update(cx, |this, cx| {
+                // Loading history can shift the index or replace the transcript entirely.
+                let Some(ix) = this.diffs.iter().find_map(|(&ix, preview)| {
+                    matches!(preview, Preview::Parsing(key) if Arc::ptr_eq(key, &text))
+                        .then_some(ix)
+                }) else {
+                    return;
+                };
+                let preview = match files {
+                    Some(files) => Preview::Ready(cx.new(|cx| DiffState::new(files, cx)), height),
+                    None => Preview::Unavailable,
+                };
+                this.diffs.insert(ix, preview);
+                if let Some(row) = activity::position(&this.rows, ix) {
+                    this.scroller.update(cx, |scroller, cx| {
+                        scroller.remeasure_items(row..row + 1, cx);
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_item(&mut self, ix: usize, keyboard: bool, cx: &mut Context<Self>) -> AnyElement {
         if matches!(self.transcript.items()[ix], Item::Older(_)) {
             self.load_older(cx);
         }
-        if self.expanded.contains(&ix)
-            && let Item::Tool {
-                patch: Some(patch), ..
-            } = &self.transcript.items()[ix]
-        {
-            self.diffs.entry(ix).or_insert_with(|| {
-                let files = DiffFile::parse(&patch.text)
-                    .ok()
-                    .filter(|files| !files.is_empty())?;
-                Some(cx.new(|cx| DiffState::new(files, cx)))
-            });
-        }
+        self.prepare_diff(ix, cx);
         let theme = cx.theme();
         let item = &self.transcript.items()[ix];
         // Adjacent steps share a continuous rail, even when rendered individually.
@@ -1994,9 +2070,11 @@ impl ThreadView {
                     .markdown
                     .entry(ix)
                     .or_insert_with(|| cx.new(|cx| TextViewState::markdown(shown, cx)));
-                let hidden = |button: Clipboard| {
+                let copy_control = move |button: Clipboard| {
                     let hover = |style: StyleRefinement| style.visible();
-                    div().invisible().group_hover("reply", hover).child(button)
+                    div()
+                        .when(!keyboard, |row| row.invisible().group_hover("reply", hover))
+                        .child(button)
                 };
                 let done =
                     !self.reveals.contains_key(&ix) && !self.transcript.streaming().contains(&ix);
@@ -2014,10 +2092,12 @@ impl ThreadView {
                             .stream_fade(true)
                             .code_block_actions(move |code, _, _| {
                                 let copy = Clipboard::new("copy-code").tooltip("Copy the code");
-                                hidden(copy.value(code.code()))
+                                copy_control(copy.value(code.code()))
                             }),
                     )
-                    .children(done.then(|| div().absolute().top_1().right_4().child(hidden(copy))))
+                    .children(
+                        done.then(|| div().absolute().top_1().right_4().child(copy_control(copy))),
+                    )
                     .into_any_element()
             }
             Item::Thinking(text) => {
@@ -2032,10 +2112,16 @@ impl ThreadView {
                 let line = line.unwrap_or_default().to_string();
                 row.py(px(3.))
                     .child(
-                        step(("thinking-text", ix), tools::THINKING, "Thinking")
-                            .children((!expanded).then(|| div().min_w_0().truncate().child(line)))
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
-                            .test_support(),
+                        step(
+                            ("thinking-text", ix),
+                            tools::THINKING,
+                            "Thinking",
+                            expanded,
+                            cx,
+                        )
+                        .children((!expanded).then(|| div().min_w_0().truncate().child(line)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
+                        .test_support(),
                     )
                     .children(expanded.then(|| {
                         div()
@@ -2062,11 +2148,13 @@ impl ThreadView {
                 };
                 let (icon, name) = tools::look(name);
                 let expanded = self.expanded.contains(&ix);
-                let diff = self.diffs.get(&ix).cloned().flatten();
-                let show_output = expanded && diff.is_none() && !output.is_empty();
+                let preview = self.diffs.get(&ix).filter(|_| expanded);
+                let show_output = expanded
+                    && matches!(preview, None | Some(Preview::Unavailable))
+                    && !output.is_empty();
                 row.py(px(3.))
                     .child(
-                        step(("tool", ix), icon, name)
+                        step(("tool", ix), icon, name, expanded, cx)
                             .child(div().min_w_0().truncate().child(summary.clone()))
                             .children(patch.as_ref().map(|patch| {
                                 div()
@@ -2093,25 +2181,26 @@ impl ThreadView {
                                     .object_fit(ObjectFit::Contain)
                             }))
                     }))
-                    .children(
-                        diff.filter(|_| expanded)
-                            .zip(patch.as_ref())
-                            .map(|(diff, patch)| {
+                    .children(preview.and_then(|preview| {
+                        match preview {
+                            Preview::Parsing(_) => {
+                                Some(div().mt_1().text_xs().child("Preparing diff…"))
+                            }
+                            Preview::Unavailable => None,
+                            Preview::Ready(diff, height) => Some(
                                 div()
                                     .mt_1()
-                                    .h(diff_height(patch))
+                                    .h(*height)
                                     .rounded_md()
                                     .overflow_hidden()
                                     .border_1()
                                     .border_color(theme.border)
                                     .child(
-                                        Diff::new(&diff)
-                                            .header_visible(false)
-                                            .size_full()
-                                            .text_xs(),
-                                    )
-                            }),
-                    )
+                                        Diff::new(diff).header_visible(false).size_full().text_xs(),
+                                    ),
+                            ),
+                        }
+                    }))
                     .when(show_output, |row| {
                         row.child(
                             div()
@@ -2290,24 +2379,31 @@ impl Question {
 }
 
 /// The line of something the agent did on the way to its reply. Selecting it shows more.
-fn step(id: impl Into<ElementId>, icon: IconName, name: impl Into<SharedString>) -> Stateful<Div> {
+fn step(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    name: impl Into<SharedString>,
+    expanded: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let name = name.into();
     h_flex()
         .id(id)
+        .map(|row| activity::disclosure(row, expanded, cx))
         .gap_2()
         .text_xs()
-        .cursor_pointer()
         .child(Icon::new(icon).size(rems(0.75)).flex_none())
-        .child(div().flex_none().font_medium().child(name.into()))
+        .child(div().flex_none().font_medium().child(name))
 }
 
 /// Fits a short diff. A long one scrolls inside its box.
-fn diff_height(patch: &Patch) -> Rems {
-    let rows = patch
-        .text
+fn diff_height(text: &str) -> Rems {
+    let rows = text
         .lines()
         .skip_while(|line| !line.starts_with("@@"))
+        .take(24)
         .count();
-    rems(rows.min(24) as f32 * 1.25 + 0.75)
+    rems(rows as f32 * 1.25 + 0.75)
 }
 
 impl Render for ThreadView {
@@ -2333,9 +2429,12 @@ impl Render for ThreadView {
             .min_w_0()
             .h_full()
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                let files = paths.paths().iter();
-                let files = files.map(|path| Ok(attachments::read(path))).collect();
-                this.attach(files, window, cx);
+                let files = paths
+                    .paths()
+                    .iter()
+                    .cloned()
+                    .map(|path| Ok(Attachment::File(path)));
+                this.queue_files(files, window, cx);
                 this.focus(window, cx);
             }))
             .children(
@@ -2345,10 +2444,14 @@ impl Render for ThreadView {
             )
             .child(
                 div().flex_1().min_h_0().child(
-                    MessageScroller::new("thread", self.scroller.clone(), move |ix, _, cx| {
+                    MessageScroller::new("thread", self.scroller.clone(), move |ix, window, cx| {
                         let item = view.update(cx, |this, cx| match this.rows[ix] {
                             activity::Row::Group(start) => this.render_group(start, cx),
-                            activity::Row::Item(item) => this.render_item(item, cx),
+                            activity::Row::Item(item) => {
+                                let keyboard = window.last_input_was_keyboard()
+                                    && !this.input.focus_handle(cx).is_focused(window);
+                                this.render_item(item, keyboard, cx)
+                            }
                         });
                         div().w_full().max_w(READING_WIDTH).mx_auto().child(item)
                     })
@@ -2372,6 +2475,25 @@ impl Render for ThreadView {
                             .front()
                             .map(|dialog| self.render_dialog(dialog, cx)),
                     )
+                    .children(self.reading_file.is_some().then(|| {
+                        let count = self.pending_files.len() + 1;
+                        h_flex()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("Loading attachments… {count} left"))
+                            .child(
+                                Button::new("cancel-files")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending_files.clear();
+                                        this.reading_file = None;
+                                        cx.notify();
+                                    })),
+                            )
+                    }))
                     .children((!self.attachments.is_empty()).then(|| {
                         h_flex().flex_wrap().gap_2().children(
                             self.attachments.iter().enumerate().map(|(ix, image)| {
@@ -2430,7 +2552,9 @@ impl Render for ThreadView {
                                         let Some(files) = attachments::from_clipboard(item) else {
                                             return false;
                                         };
-                                        paste.update(cx, |this, cx| this.attach(files, window, cx));
+                                        paste.update(cx, |this, cx| {
+                                            this.queue_files(files, window, cx)
+                                        });
                                         true
                                     }),
                             ),
@@ -2489,7 +2613,7 @@ impl Render for ThreadView {
                                             .primary()
                                             .when(compact, |button| button.small())
                                             .label("Send")
-                                            .disabled(!ready)
+                                            .disabled(!ready || self.reading_file.is_some())
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.submit(window, cx)
                                             })),
@@ -2515,6 +2639,81 @@ mod tests {
     use gpui_kit::{App, TestAppContext, base::Root, test::TestWindowExt as _};
 
     use super::*;
+
+    #[gpui_kit::test]
+    fn queued_paths_keep_order_and_block_early_send(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let thread = cx.new(|cx| ThreadView::new(window, cx));
+            view = Some(thread.clone());
+            Root::new(thread, window, cx)
+        });
+        let view = view.unwrap();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let paths = ["Cargo.toml", "assets/logo.png", "README.md"].map(|name| root.join(name));
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.phase = Phase::Ready;
+                view.input
+                    .update(cx, |input, cx| input.set_value("draft", window, cx));
+                for path in &paths {
+                    view.queue_files([Ok(Attachment::File(path.clone()))], window, cx);
+                }
+                view.submit(window, cx);
+                assert_eq!(view.input.read(cx).value(), "draft");
+                assert!(view.reading_file.is_some());
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert!(view.reading_file.is_none());
+            assert_eq!(view.attachments.len(), 1);
+            let text = view.input.read(cx).value().to_string();
+            assert!(text.contains("draft"));
+            assert!(text.find("Cargo.toml").unwrap() < text.find("README.md").unwrap());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn background_diff_follows_its_edit_after_prepend(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut view = None;
+        let _window = cx.add_window(|window, cx| {
+            let thread = cx.new(|cx| ThreadView::new(window, cx));
+            view = Some(thread.clone());
+            Root::new(thread, window, cx)
+        });
+        let view = view.unwrap();
+        let patch = format!(
+            "--- a/file.txt\n+++ b/file.txt\n@@ -0,0 +1,2000 @@\n{}",
+            "+line\n".repeat(2000)
+        );
+        let before = Instant::now();
+        assert_eq!(DiffFile::parse(&patch).unwrap().len(), 1);
+        let direct = before.elapsed();
+        view.update(cx, |view, cx| {
+            let entries = [
+                json!({"id":"a","parentId":"old","type":"message","message":{
+                    "role":"assistant","content":[{"type":"toolCall","id":"edit","name":"edit","arguments":{}}]}}),
+                json!({"id":"b","parentId":"a","type":"message","message":{
+                    "role":"toolResult","toolCallId":"edit","details":{"patch":patch},"content":[]}}),
+            ];
+            view.show_history(&json!({"entries":entries}), cx);
+            view.expanded.insert(1);
+            let before = Instant::now();
+            view.prepare_diff(1, cx);
+            eprintln!("2000-line diff: direct parse {direct:?}, UI dispatch {:?}", before.elapsed());
+            assert!(matches!(view.diffs.get(&1), Some(Preview::Parsing(_))));
+            view.show_older("old", Ok(vec![Item::user("a"), Item::Assistant("b".into())]), cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert!(matches!(view.diffs.get(&2), Some(Preview::Ready(_, _))));
+            assert!(!view.diffs.contains_key(&1));
+        });
+    }
 
     /// Moves the cursor to the end of the text.
     const END: &str = if cfg!(target_os = "macos") {

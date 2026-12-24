@@ -1,5 +1,16 @@
 use super::*;
 
+pub(super) fn disclosure(row: Stateful<Div>, open: bool, cx: &App) -> Stateful<Div> {
+    let (hover, pressed, ring) = (cx.theme().muted, cx.theme().secondary, cx.theme().ring);
+    row.tab_index(0)
+        .role(Role::Button)
+        .aria_expanded(open)
+        .cursor_pointer()
+        .hover(move |row| row.bg(hover))
+        .active(move |row| row.bg(pressed))
+        .focus_visible(move |row| row.bg(hover).text_color(ring))
+}
+
 /// Both kinds use transcript indices, not positions in the scrolling list.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Row {
@@ -176,6 +187,7 @@ impl ThreadView {
         let (muted, link, danger) = (theme.muted_foreground, theme.link, theme.danger);
         let row = h_flex()
             .id(("activity", start))
+            .map(|row| disclosure(row, open, cx))
             .w_full()
             .gap_2()
             .px_3()
@@ -189,7 +201,6 @@ impl ThreadView {
                 theme.border
             })
             .bg(theme.sidebar)
-            .cursor_pointer()
             .text_xs()
             .text_color(muted)
             .child(
@@ -316,6 +327,22 @@ mod tests {
         };
         click(("activity", 1_usize));
         click(("thinking-text", 1_usize));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let header = window.find(("activity", 1_usize));
+            assert_eq!(header.role(), Some(Role::Button));
+            assert_eq!(header.expanded(), Some(true));
+            window.press("space", cx);
+            assert!(!view.read(cx).expanded.contains(&1));
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(("thinking-text", 1_usize)).expanded(),
+                Some(false)
+            );
+            window.press("enter", cx);
+            assert!(view.read(cx).expanded.contains(&1));
+        })
+        .unwrap();
         view.update(cx, |view, cx| {
             view.show_older(
                 "old",

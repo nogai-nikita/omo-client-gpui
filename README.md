@@ -96,13 +96,13 @@ If you run the client with `cargo run` on macOS, selecting a notification doesn'
 
 To mark a thread as done, hold the pointer over it in the list, and then select **Done**. Done threads move to the end of the list. To bring one back, send it a message or select **Reopen**. Threads that you marked as done in the OmO app, or that it marked after a few days without activity, are done here too. The OmO app doesn't see what you mark here.
 
-To search, press Command+F. The search covers titles, projects, and messages, including those of done threads, but not tool output.
+To search, press Command+F. The search covers titles, projects, and messages, including those of done threads, but not tool output. Use Up and Down to move through results and Enter to open the highlighted thread. Escape clears the search; with an empty search, it returns to the message box.
 
 The window has no title bar. To move it, drag the empty space next to **New thread** or the top of the panel on the right. On Windows, you can also drag the top of the thread while the panel is hidden.
 
 To start a new thread, select **New thread**, and then select a project or folder. The thread joins the list when you send its first message.
 
-Select a step count to see the activity between messages. The summary shows the current operation while it runs. Failed steps and image previews stay visible even when the group is closed. Select a step to read its details or enlarge its images.
+Select a step count to see the activity between messages. The summary shows the current operation while it runs. Failed steps and image previews stay visible even when the group is closed. Select a step to read its details or enlarge its images. With a step or group focused, press Enter or Space to expand or collapse it.
 
 To use a skill, type `$`. To use a command, type `/` at the start of a message. Then select one from the list, or press Tab or Enter. These commands do the same as the buttons in the window:
 
@@ -131,6 +131,8 @@ These keys work in the whole window:
 In an empty message box, press the Up arrow key to get your last message back.
 
 To attach images, paste them, drop them on the window, or select **Attach**. A message can hold up to 11 MB of PNG, JPEG, GIF, and WebP images. For other files and folders, the client adds the path to your message, and the agent reads them from there.
+
+You can keep typing while files load. **Send** becomes available when loading finishes. **Cancel** stops pending reads and keeps anything already attached.
 
 If an account reaches its limit or its sign-in is rejected, the client tells you above the message box. If you reset the limit, select **Unblock**, and then send your message again. To renew the sign-in, select **Sign in**, and then continue in your browser. To sign in at any other time, select **Sign in** in the panel.
 

@@ -10,13 +10,14 @@ use std::{
 use gpui_kit::{
     Anchor, AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, Focusable as _,
     FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, SystemNotification, Task, Window, actions,
+    ParentElement as _, PathPromptOptions, Render, Role, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification, Task,
+    UniformListScrollHandle, Window, actions,
     component::{
         ActiveTheme as _, Sizable as _, TitleBar,
         button::{Button, ButtonVariants as _},
         h_flex,
-        input::{Input, InputEvent, InputState},
+        input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp},
         menu::PopupMenuItem,
         v_flex,
     },
@@ -84,10 +85,35 @@ enum Row {
     Done(usize),
 }
 
+#[derive(Clone, PartialEq)]
+enum Target {
+    Thread(String),
+    Done,
+}
+
+impl Row {
+    fn matches_target(&self, target: &Target) -> bool {
+        match (self, target) {
+            (Self::Thread(thread, _), Target::Thread(id)) => thread.session_id == *id,
+            (Self::Done(_), Target::Done) => true,
+            _ => false,
+        }
+    }
+
+    fn target(&self) -> Target {
+        match self {
+            Self::Thread(thread, _) => Target::Thread(thread.session_id.clone()),
+            Self::Done(_) => Target::Done,
+        }
+    }
+}
+
 pub struct Workspace {
     threads: Vec<ThreadInfo>,
     show_done: bool,
     search: Entity<InputState>,
+    highlighted: Option<Target>,
+    list_scroll: UniformListScrollHandle,
     /// Lines with the searched text, by session id. None while the search runs.
     found: Option<HashMap<String, String>>,
     _search: Task<()>,
@@ -130,9 +156,13 @@ impl Workspace {
             show_done: false,
             found: None,
             _search: Task::ready(()),
-            _search_events: cx.subscribe(&search, |this, _, event, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.search(cx);
+            highlighted: None,
+            list_scroll: UniformListScrollHandle::new(),
+            _search_events: cx.subscribe_in(&search, window, |this, _, event, window, cx| {
+                match event {
+                    InputEvent::Change => this.search(cx),
+                    InputEvent::PressEnter { shift: false, .. } => this.open_highlight(window, cx),
+                    _ => {}
                 }
             }),
             search,
@@ -363,6 +393,8 @@ impl Workspace {
     }
 
     fn search(&mut self, cx: &mut Context<Self>) {
+        self.highlighted = None;
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.found = None;
         cx.notify();
         let query = self.search.read(cx).value().to_string();
@@ -384,6 +416,49 @@ impl Workspace {
                 cx.notify();
             });
         });
+    }
+
+    fn move_highlight(&mut self, down: bool, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let rows = self.rows(cx);
+        let Some(last) = rows.len().checked_sub(1) else {
+            return;
+        };
+        let current = self
+            .highlighted
+            .as_ref()
+            .and_then(|target| rows.iter().position(|row| row.matches_target(target)));
+        let ix = match (current, down) {
+            (None, true) => 0,
+            (None, false) => last,
+            (Some(ix), true) => (ix + 1).min(last),
+            (Some(ix), false) => ix.saturating_sub(1),
+        };
+        self.highlighted = Some(rows[ix].target());
+        self.list_scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn open_highlight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut rows = self.rows(cx).into_iter();
+        let row = match &self.highlighted {
+            Some(target) => rows.find(|row| row.matches_target(target)),
+            None => rows.next(),
+        };
+        match row {
+            Some(Row::Thread(thread, _)) => {
+                self.highlighted = None;
+                self.select(thread, window, cx);
+                if let Some(view) = &self.current {
+                    view.update(cx, |view, cx| view.focus(window, cx));
+                }
+            }
+            Some(Row::Done(_)) => {
+                self.show_done = !self.show_done;
+                cx.notify();
+            }
+            None => {}
+        }
     }
 
     /// The thread list. In a search, matching titles and projects come first.
@@ -552,10 +627,15 @@ impl Workspace {
         );
     }
 
-    fn render_done(&self, count: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_done(&self, count: usize, highlighted: bool, cx: &mut Context<Self>) -> AnyElement {
         let arrow = if self.show_done { "▾" } else { "▸" };
+        let (hover, ring) = (cx.theme().muted, cx.theme().ring);
         h_flex()
             .id("done")
+            .role(Role::Button)
+            .aria_expanded(self.show_done)
+            .hover(move |row| row.bg(hover))
+            .when(highlighted, |row| row.border_1().border_color(ring))
             .w_full()
             .h(rems(2.75))
             .px_3()
@@ -575,10 +655,16 @@ impl Workspace {
         ix: usize,
         thread: ThreadInfo,
         found: Option<String>,
+        highlighted: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
         let selected = self.selected.as_ref() == Some(&thread.session_id);
+        let hover = if selected {
+            theme.secondary
+        } else {
+            theme.muted
+        };
         let unread = self.unread.contains(&thread.session_id);
         let view = self.views.get(&thread.session_id);
         let status = view
@@ -591,6 +677,7 @@ impl Workspace {
         // The list is narrow, so found text takes the place of the project.
         let details = found.as_deref().unwrap_or(&thread.project).to_string();
         let (id, done) = (thread.session_id.clone(), thread.done);
+        let space = rems(if done { 4.75 } else { 3.75 });
         let mark = Button::new(("mark", ix))
             .xsmall()
             .outline()
@@ -616,6 +703,12 @@ impl Workspace {
             .px_3()
             .justify_center()
             .cursor_pointer()
+            .role(Role::Button)
+            .aria_label(thread.title.clone())
+            .hover(move |row| row.pr(space).bg(hover))
+            .when(highlighted, |row| {
+                row.pr(space).border_1().border_color(theme.ring)
+            })
             .when(selected, |row| row.bg(theme.secondary))
             .child(
                 div()
@@ -634,10 +727,10 @@ impl Workspace {
                         status.map(|status| div().flex_none().text_color(color).child(status)),
                     ),
             )
-            .child(
+            .child(mark.when(!highlighted, |mark| {
                 mark.invisible()
-                    .group_hover("thread", |mark| mark.visible()),
-            )
+                    .group_hover("thread", |mark| mark.visible())
+            }))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.select(thread.clone(), window, cx);
             }))
@@ -658,6 +751,7 @@ impl Render for Workspace {
         let theme = cx.theme().clone();
         let (muted, danger) = (theme.muted_foreground, theme.danger);
         let rows = self.rows(cx);
+        let searching_focused = self.search.focus_handle(cx).is_focused(window);
         let searching = !threads::words(&self.search.read(cx).value()).is_empty();
         let nothing = match (searching, &self.found) {
             (true, None) => Some("Searching the messages…"),
@@ -754,6 +848,26 @@ impl Render for Workspace {
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                                        this.move_highlight(true, cx)
+                                    }))
+                                    .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                                        this.move_highlight(false, cx)
+                                    }))
+                                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                                        if !this.search.read(cx).value().is_empty() {
+                                            this.search.update(cx, |search, cx| {
+                                                search.set_value("", window, cx)
+                                            });
+                                            cx.stop_propagation();
+                                        } else if let Some(thread) = &this.current {
+                                            this.highlighted = None;
+                                            thread
+                                                .update(cx, |thread, cx| thread.focus(window, cx));
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                    }))
                                     .child(Input::new(&self.search).cleanable(true)),
                             )
                             .children(self.current.is_some().then(|| {
@@ -796,15 +910,29 @@ impl Render for Workspace {
                             "threads",
                             count,
                             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                                let row = |ix: usize| match &rows[ix] {
-                                    Row::Thread(thread, found) => {
-                                        this.render_row(ix, thread.clone(), found.clone(), cx)
+                                let row = |ix: usize| {
+                                    let highlighted = searching_focused
+                                        && this
+                                            .highlighted
+                                            .as_ref()
+                                            .is_some_and(|target| rows[ix].matches_target(target));
+                                    match &rows[ix] {
+                                        Row::Thread(thread, found) => this.render_row(
+                                            ix,
+                                            thread.clone(),
+                                            found.clone(),
+                                            highlighted,
+                                            cx,
+                                        ),
+                                        Row::Done(count) => {
+                                            this.render_done(*count, highlighted, cx)
+                                        }
                                     }
-                                    Row::Done(count) => this.render_done(*count, cx),
                                 };
                                 range.map(row).collect::<Vec<_>>()
                             }),
                         )
+                        .track_scroll(&self.list_scroll)
                         .flex_1(),
                     )
                     .child(layout::divider(Side::List))
@@ -827,6 +955,56 @@ impl Render for Workspace {
 mod tests {
     use super::*;
     use gpui_kit::{TestAppContext, base::Root, test::TestWindowExt as _};
+
+    #[gpui_kit::test]
+    fn search_arrows_follow_the_thread_when_results_move(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let workspace = cx.new(|cx| {
+                let mut workspace = Workspace::new(None, window, cx);
+                workspace._refresh = Task::ready(());
+                workspace.threads = ["one", "two"]
+                    .map(|id| ThreadInfo {
+                        session_id: id.into(),
+                        title: id.into(),
+                        project: "test".into(),
+                        file: PathBuf::new(),
+                        cwd: PathBuf::new(),
+                        permission: None,
+                        active: 0,
+                        done: false,
+                    })
+                    .into();
+                workspace.selected = Some("two".into());
+                workspace
+            });
+            view = Some(workspace.clone());
+            Root::new(workspace, window, cx)
+        });
+        let view = view.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("down", cx);
+            assert!(view.read(cx).highlighted == Some(Target::Thread("one".into())));
+            window.press("down", cx);
+            assert!(view.read(cx).highlighted == Some(Target::Thread("two".into())));
+            view.update(cx, |view, cx| {
+                view.threads.reverse();
+                view.current = Some(view.new_view(window, cx));
+                view.search
+                    .update(cx, |search, cx| search.focus(window, cx));
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        view.update(cx, |view, _| {
+            assert!(view.highlighted.is_none());
+            assert_eq!(view.selected.as_deref(), Some("two"));
+        });
+    }
 
     #[gpui_kit::test]
     fn workspace_shortcuts_preserve_sidebar_choices(cx: &mut TestAppContext) {

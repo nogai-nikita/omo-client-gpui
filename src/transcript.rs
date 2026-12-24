@@ -24,7 +24,7 @@ pub enum ToolStatus {
 /// What an edit changed, as a unified diff.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Patch {
-    pub text: String,
+    pub text: Arc<str>,
     pub added: usize,
     pub removed: usize,
 }
