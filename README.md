@@ -19,7 +19,13 @@ Select a thread to continue it. You can keep the OmO app open:
 - If OmO has the thread open, the client joins the same engine, and both apps show new messages.
 - Otherwise, the client starts an engine for the thread. It stops that engine when you select another thread and the current turn is finished. Until then, OmO can't open the thread.
 
-To start a new thread, pass a folder. To work on a copy of a session, also pass its path or ID.
+To start a new thread, select **New thread**, and then select a project or folder. The thread joins the list when you send its first message.
+
+To attach images, paste them, drop them on the window, or select **Attach**. A message can hold up to 11 MB of PNG, JPEG, GIF, and WebP images.
+
+To see what an edit changed, select it in the thread. To load older messages, scroll up.
+
+You can also start a new thread from the command line by passing a folder. To work on a copy of a session, also pass its path or ID.
 
 ```sh
 cargo run --release -- ~/projects/my-project

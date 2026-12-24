@@ -1,14 +1,22 @@
 //! The window content: one thread, its input box, and its approval prompts.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::PathBuf,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
+use anyhow::Result;
 use gpui_kit::{
-    Anchor, AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Anchor, AnyElement, AppContext as _, Context, Entity, EventEmitter, ExternalPaths, Image,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions, Pixels,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
     Subscription, Task, Window,
     component::{
         ActiveTheme as _, Disableable as _, Theme,
         button::{Button, ButtonVariants as _},
+        diff::{Diff, DiffFile, DiffState},
         h_flex,
         input::{InputEvent, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenuItem},
@@ -16,16 +24,17 @@ use gpui_kit::{
         text::{TextView, TextViewState},
         v_flex,
     },
-    div,
+    div, img,
     prelude::FluentBuilder as _,
     px,
 };
 use serde_json::{Value, json};
 
 use crate::{
+    attachments,
     engine::{Engine, EngineConfig, EngineEvent, Source},
-    threads,
-    transcript::{Change, Item, ToolStatus, Transcript},
+    threads::{self, ThreadInfo},
+    transcript::{Change, Item, Patch, ToolStatus, Transcript},
 };
 
 /// What a pending command asked for, so its response can be handled.
@@ -62,15 +71,33 @@ struct Dialog {
     choices: Vec<(SharedString, Value)>,
 }
 
+/// A new thread has its first message.
+pub struct Started(pub ThreadInfo);
+
+impl EventEmitter<Started> for ThreadView {}
+
 pub struct ThreadView {
     /// None until the engine opens, and after it stops or is released.
     engine: Option<Engine>,
+    /// The previous engine, while it is still shutting down.
+    closing: Option<async_channel::Receiver<()>>,
     requests: HashMap<String, Request>,
     transcript: Transcript,
     scroller: Entity<MessageScrollerState>,
     /// Parsed Markdown, created when a reply first scrolls into view.
     markdown: HashMap<usize, Entity<TextViewState>>,
     expanded_tools: HashSet<usize>,
+    /// Parsed patches of expanded edits. None if a patch could not be parsed.
+    diffs: HashMap<usize, Option<Entity<DiffState>>>,
+    attachments: Vec<Arc<Image>>,
+    cwd: PathBuf,
+    /// Where the engine stores the thread, once known.
+    file: Option<PathBuf>,
+    session_id: Option<String>,
+    /// The thread is new, so its first message must be announced.
+    unlisted: bool,
+    started: Option<Started>,
+    loading_older: bool,
     dialogs: VecDeque<Dialog>,
     input: Entity<TextareaState>,
     /// Holds the typed answer to the dialog named in `answering`.
@@ -120,11 +147,20 @@ impl ThreadView {
 
         Self {
             engine: None,
+            closing: None,
             requests: HashMap::new(),
             transcript: Transcript::default(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             markdown: HashMap::new(),
             expanded_tools: HashSet::new(),
+            diffs: HashMap::new(),
+            attachments: Vec::new(),
+            cwd: PathBuf::new(),
+            file: None,
+            session_id: None,
+            unlisted: false,
+            started: None,
+            loading_older: false,
             dialogs: VecDeque::new(),
             input,
             answer_input,
@@ -156,7 +192,10 @@ impl ThreadView {
         }
         self.phase = Phase::Opening;
         self.session = "Opening…".into();
+        self.cwd = config.cwd.clone();
+        self.unlisted = !matches!(config.source, Source::Session { .. });
         if let Source::Session { file, .. } = &config.source {
+            self.file = Some(file.clone());
             match threads::preview(file) {
                 Ok(entries) => {
                     self.show(Transcript::from_entries(&entries, None), cx);
@@ -166,7 +205,14 @@ impl ThreadView {
             }
         }
         let stored = !matches!(config.source, Source::New);
-        let opening = cx.background_spawn(async move { Engine::open(&config) });
+        let closing = self.closing.take();
+        let opening = cx.background_spawn(async move {
+            if let Some(closing) = closing {
+                // Nothing is ever sent: this ends when the old engine has exited.
+                let _ = closing.recv().await;
+            }
+            Engine::open(&config)
+        });
         self._events = cx.spawn(async move |this, cx| {
             let events = match opening.await {
                 Ok((engine, events)) => {
@@ -229,7 +275,9 @@ impl ThreadView {
 
     fn release_if_idle(&mut self) {
         if self.releasing && !self.busy {
-            self.engine = None;
+            if let Some(engine) = self.engine.take() {
+                self.closing = engine.close();
+            }
             self._events = Task::ready(());
             self.requests.clear();
             self.dialogs.clear();
@@ -238,19 +286,82 @@ impl ThreadView {
         }
     }
 
-    /// Replaces the thread, keeping the scroll position when nothing changed.
+    /// Replaces the thread. If everything is shown already, nothing moves.
     fn show(&mut self, transcript: Transcript, cx: &mut Context<Self>) {
-        let same = transcript.items() == self.transcript.items();
-        self.transcript = transcript;
-        if !same {
+        if !self.transcript.contains(&transcript) {
+            self.transcript = transcript;
             self.markdown.clear();
             self.expanded_tools.clear();
+            self.diffs.clear();
             let count = self.transcript.items().len();
             self.scroller.update(cx, |scroller, cx| {
                 scroller.reset(count, cx);
                 scroller.scroll_to_end(cx);
             });
         }
+        cx.notify();
+    }
+
+    /// Reads the messages before the first one shown.
+    fn load_older(&mut self, cx: &mut Context<Self>) {
+        let (Some(Item::Older(leaf)), Some(file)) = (self.transcript.items().first(), &self.file)
+        else {
+            return;
+        };
+        if self.loading_older || self.phase != Phase::Ready {
+            return;
+        }
+        self.loading_older = true;
+        let (leaf, file) = (leaf.clone(), file.clone());
+        let last = leaf.clone();
+        let reading = cx.background_spawn(async move {
+            let entries = threads::entries(&file)?;
+            anyhow::Ok(Transcript::from_entries(&entries, Some(&last)).into_items())
+        });
+        cx.spawn(async move |this, cx| {
+            let older = reading.await;
+            // Fails only if the thread closed meanwhile.
+            let _ = this.update(cx, |this, cx| this.show_older(&leaf, older, cx));
+        })
+        .detach();
+    }
+
+    fn show_older(&mut self, leaf: &str, older: Result<Vec<Item>>, cx: &mut Context<Self>) {
+        self.loading_older = false;
+        // The thread may have been replaced while the file was being read.
+        if !matches!(self.transcript.items().first(), Some(Item::Older(id)) if id == leaf) {
+            return;
+        }
+        let problem = |text: String| Item::Notice { text, error: true };
+        let missing = || problem("Older messages are missing from the thread's file.".into());
+        let mut older = older.unwrap_or_else(|error| {
+            vec![problem(format!("Could not read older messages: {error:#}"))]
+        });
+        match older.first_mut() {
+            Some(first @ Item::Older(_)) => *first = missing(),
+            Some(_) => {}
+            None => older.push(missing()),
+        }
+
+        let count = older.len();
+        self.transcript.prepend(older);
+        let moved = |ix: usize| ix + count - 1;
+        self.markdown = self
+            .markdown
+            .drain()
+            .map(|(ix, state)| (moved(ix), state))
+            .collect();
+        self.diffs = self
+            .diffs
+            .drain()
+            .map(|(ix, state)| (moved(ix), state))
+            .collect();
+        self.expanded_tools = self.expanded_tools.drain().map(moved).collect();
+        self.scroller.update(cx, |scroller, cx| {
+            // In two steps, so the message being read stays where it is.
+            scroller.prepend(count, cx);
+            scroller.splice(count..count + 1, 0, cx);
+        });
         cx.notify();
     }
 
@@ -285,7 +396,8 @@ impl ThreadView {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_string();
-        if text.is_empty() || self.phase != Phase::Ready {
+        let empty = text.is_empty() && self.attachments.is_empty();
+        if empty || self.phase != Phase::Ready {
             return;
         }
         self.input
@@ -295,13 +407,58 @@ impl ThreadView {
         if self.busy {
             command["streamingBehavior"] = json!("steer");
         }
+        let images = std::mem::take(&mut self.attachments);
+        if !images.is_empty() {
+            command["images"] = images
+                .iter()
+                .map(|image| attachments::encode(image))
+                .collect();
+        }
         self.request(command, Request::Prompt(text.clone()));
         self.change(cx, |this| {
-            this.transcript.push_sent(text);
+            this.transcript.push_sent(text, images);
             Vec::new()
         });
         self.scroller
             .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+    }
+
+    fn attach(&mut self, images: Vec<Result<Arc<Image>>>, cx: &mut Context<Self>) {
+        self.change(cx, |this| {
+            for image in images {
+                let size: usize = this.attachments.iter().map(|image| image.bytes.len()).sum();
+                match image {
+                    Ok(image) if size + image.bytes.len() <= attachments::MAX_BYTES => {
+                        this.attachments.push(image);
+                    }
+                    Ok(_) => {
+                        let text = "The images of one message can't be larger than 11 MB in total.";
+                        this.transcript.push_notice(text, true);
+                    }
+                    Err(error) => this.transcript.push_notice(format!("{error:#}"), true),
+                }
+            }
+            Vec::new()
+        });
+    }
+
+    fn choose_images(&mut self, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let images = match chosen.await {
+                Ok(Ok(Some(paths))) => paths.iter().map(|path| attachments::read(path)).collect(),
+                Ok(Err(error)) => vec![Err(error)],
+                Ok(Ok(None)) | Err(_) => return,
+            };
+            // Fails only if the thread closed meanwhile.
+            let _ = this.update(cx, |this, cx| this.attach(images, cx));
+        })
+        .detach();
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -325,6 +482,9 @@ impl ThreadView {
             }
         }
         self.receive_events(events, cx);
+        if let Some(started) = self.started.take() {
+            cx.emit(started);
+        }
         self.release_if_idle();
     }
 
@@ -399,7 +559,13 @@ impl ThreadView {
             Request::State => {
                 self.busy = data["isStreaming"] == true;
                 self.show_model(&data["model"]);
+                self.file = data["sessionFile"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .or(self.file.take());
+                self.session_id = data["sessionId"].as_str().map(str::to_string);
             }
+            Request::Prompt(text) => self.announce(&text),
             Request::Models => {
                 let models = data["models"].as_array().into_iter().flatten();
                 let models = models.filter_map(|model| {
@@ -412,8 +578,45 @@ impl ThreadView {
                 });
                 self.models = models.collect();
             }
-            Request::History | Request::Prompt(_) | Request::Abort | Request::SetModel => {}
+            Request::History | Request::Abort | Request::SetModel => {}
         }
+    }
+
+    /// Puts a new thread in the thread list, named after its first message.
+    fn announce(&mut self, text: &str) {
+        let (true, Some(file), Some(session_id)) = (self.unlisted, &self.file, &self.session_id)
+        else {
+            return;
+        };
+        let title: String = text
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(80)
+            .collect();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        self.started = Some(Started(ThreadInfo {
+            title: if title.is_empty() {
+                "Image".into()
+            } else {
+                title
+            },
+            project: self
+                .cwd
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into(),
+            cwd: self.cwd.clone(),
+            file: file.clone(),
+            session_id: session_id.clone(),
+            permission: None,
+            active: now.as_secs() as i64,
+        }));
+        self.unlisted = false;
     }
 
     fn show_model(&mut self, model: &Value) {
@@ -577,21 +780,56 @@ impl ThreadView {
     }
 
     fn render_item(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        if matches!(self.transcript.items()[ix], Item::Older(_)) {
+            self.load_older(cx);
+        }
+        if self.expanded_tools.contains(&ix)
+            && let Item::Tool {
+                patch: Some(patch), ..
+            } = &self.transcript.items()[ix]
+        {
+            self.diffs.entry(ix).or_insert_with(|| {
+                let files = DiffFile::parse(&patch.text)
+                    .ok()
+                    .filter(|files| !files.is_empty())?;
+                Some(cx.new(|cx| DiffState::new(files, cx)))
+            });
+        }
         let theme = cx.theme();
         let row = div().w_full().px_5().py_2();
         match &self.transcript.items()[ix] {
-            Item::User(text) => row
+            Item::Older(_) => row
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("Loading older messages…")
+                .into_any_element(),
+            Item::User { text, images } => row
                 .flex()
-                .justify_end()
-                .child(
+                .flex_col()
+                .items_end()
+                .gap_2()
+                .children((!images.is_empty()).then(|| {
+                    // A fixed size, so nothing jumps when an image finishes decoding.
+                    h_flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap_2()
+                        .children(images.iter().map(|image| {
+                            img(image.clone())
+                                .w(px(240.))
+                                .h(px(160.))
+                                .object_fit(ObjectFit::Contain)
+                        }))
+                }))
+                .children((!text.is_empty()).then(|| {
                     div()
                         .max_w(px(620.))
                         .px_3()
                         .py_2()
                         .rounded_lg()
                         .bg(theme.secondary)
-                        .child(text.clone()),
-                )
+                        .child(text.clone())
+                }))
                 .into_any_element(),
             Item::Assistant(text) => {
                 let state = self
@@ -605,6 +843,7 @@ impl ThreadView {
                 name,
                 summary,
                 output,
+                patch,
                 status,
             } => {
                 let mark = match status {
@@ -613,6 +852,8 @@ impl ThreadView {
                     ToolStatus::Failed => "✗",
                 };
                 let expanded = self.expanded_tools.contains(&ix);
+                let diff = self.diffs.get(&ix).cloned().flatten();
+                let show_output = expanded && diff.is_none() && !output.is_empty();
                 row.text_sm()
                     .text_color(theme.muted_foreground)
                     .child(
@@ -628,6 +869,11 @@ impl ThreadView {
                                     .child(name.clone()),
                             )
                             .child(div().min_w_0().truncate().child(summary.clone()))
+                            .children(patch.as_ref().map(|patch| {
+                                div()
+                                    .flex_none()
+                                    .child(format!("+{} −{}", patch.added, patch.removed))
+                            }))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !this.expanded_tools.remove(&ix) {
                                     this.expanded_tools.insert(ix);
@@ -638,7 +884,26 @@ impl ThreadView {
                                 cx.notify();
                             })),
                     )
-                    .when(expanded && !output.is_empty(), |row| {
+                    .children(
+                        diff.filter(|_| expanded)
+                            .zip(patch.as_ref())
+                            .map(|(diff, patch)| {
+                                div()
+                                    .mt_1()
+                                    .h(diff_height(patch))
+                                    .rounded_md()
+                                    .overflow_hidden()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        Diff::new(&diff)
+                                            .header_visible(false)
+                                            .size_full()
+                                            .text_xs(),
+                                    )
+                            }),
+                    )
+                    .when(show_output, |row| {
                         row.child(
                             div()
                                 .mt_1()
@@ -712,6 +977,16 @@ impl ThreadView {
     }
 }
 
+/// Fits a short diff. A long one scrolls inside its box.
+fn diff_height(patch: &Patch) -> Pixels {
+    let rows = patch
+        .text
+        .lines()
+        .skip_while(|line| !line.starts_with("@@"))
+        .count();
+    px(rows.min(24) as f32 * 20. + 12.)
+}
+
 impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prepare_answer(window, cx);
@@ -719,10 +994,20 @@ impl Render for ThreadView {
         let ready = self.phase == Phase::Ready;
         let status = if self.busy { "Working…" } else { "" };
 
+        let paste = view.clone();
+
         v_flex()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                let images = paths
+                    .paths()
+                    .iter()
+                    .map(|path| attachments::read(path))
+                    .collect();
+                this.attach(images, cx);
+            }))
             .child(
                 div().flex_1().min_h_0().child(
                     MessageScroller::new("thread", self.scroller.clone(), move |ix, _, cx| {
@@ -740,7 +1025,39 @@ impl Render for ThreadView {
                             .front()
                             .map(|dialog| self.render_dialog(dialog, cx)),
                     )
-                    .child(Textarea::new(&self.input).disabled(self.phase == Phase::Stopped))
+                    .children((!self.attachments.is_empty()).then(|| {
+                        h_flex().flex_wrap().gap_2().children(
+                            self.attachments.iter().enumerate().map(|(ix, image)| {
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        img(image.clone())
+                                            .size(px(56.))
+                                            .object_fit(ObjectFit::Contain),
+                                    )
+                                    .child(
+                                        Button::new(("remove", ix))
+                                            .ghost()
+                                            .label("Remove")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.attachments.remove(ix);
+                                                cx.notify();
+                                            })),
+                                    )
+                            }),
+                        )
+                    }))
+                    .child(
+                        Textarea::new(&self.input)
+                            .disabled(self.phase == Phase::Stopped)
+                            .on_paste(move |item, _, cx| {
+                                let Some(images) = attachments::from_clipboard(item) else {
+                                    return false;
+                                };
+                                paste.update(cx, |this, cx| this.attach(images, cx));
+                                true
+                            }),
+                    )
                     .child(
                         h_flex()
                             .justify_between()
@@ -757,6 +1074,9 @@ impl Render for ThreadView {
                                             ),
                                         )
                                     })
+                                    .child(Button::new("attach").ghost().label("Attach").on_click(
+                                        cx.listener(|this, _, _, cx| this.choose_images(cx)),
+                                    ))
                                     .child(
                                         Button::new("send")
                                             .primary()
@@ -816,10 +1136,7 @@ mod tests {
         assert_eq!(prompt.get("streamingBehavior"), None);
         act(&|window, cx| {
             assert_eq!(view.read(cx).input.read(cx).value(), "");
-            assert_eq!(
-                view.read(cx).transcript.items(),
-                [Item::User("hello".into())]
-            );
+            assert_eq!(view.read(cx).transcript.items(), [Item::user("hello")]);
             assert!(window.try_find("stop").is_none());
             receive(json!({"type": "agent_start"}), cx);
         });
@@ -851,14 +1168,32 @@ mod tests {
         let answer = json!({"type": "extension_ui_response", "id": "e", "value": "Because not"});
         assert_eq!(next(), answer);
 
-        view.update(cx, |view, cx| {
-            let model = Model {
-                provider: "p".into(),
-                id: "m".into(),
-                name: "M".into(),
-            };
-            view.set_model(&model, cx);
+        act(&|_, cx| {
+            view.update(cx, |view, cx| {
+                let model = Model {
+                    provider: "p".into(),
+                    id: "m".into(),
+                    name: "M".into(),
+                };
+                view.set_model(&model, cx);
+            })
         });
         assert_eq!(next()["scope"], "session");
+
+        act(&|_, cx| {
+            view.update(cx, |view, cx| {
+                let png = Image::from_bytes(gpui_kit::ImageFormat::Png, b"\x89PNG".to_vec());
+                view.attach(
+                    vec![Ok(Arc::new(png)), Err(anyhow::anyhow!("not an image"))],
+                    cx,
+                );
+            })
+        });
+        act(&|window, cx| window.click("send", cx));
+        let prompt = next();
+        assert_eq!(prompt["message"], "");
+        let image = json!({"type": "image", "data": "iVBORw==", "mimeType": "image/png"});
+        assert_eq!(prompt["images"], json!([image]));
+        act(&|_, cx| assert!(view.read(cx).attachments.is_empty()));
     }
 }

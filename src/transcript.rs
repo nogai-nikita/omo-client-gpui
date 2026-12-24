@@ -1,8 +1,14 @@
 //! Turns engine records into the list of items a thread shows.
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
+use gpui_kit::Image;
 use serde_json::Value;
+
+use crate::attachments;
 
 /// Tool output beyond this many characters keeps only its end.
 const MAX_OUTPUT_CHARS: usize = 4000;
@@ -14,20 +20,56 @@ pub enum ToolStatus {
     Failed,
 }
 
+/// What an edit changed, as a unified diff.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Patch {
+    pub text: String,
+    pub added: usize,
+    pub removed: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
-    User(String),
+    /// Earlier messages exist. They end at the entry with this id.
+    Older(String),
+    User {
+        text: String,
+        images: Vec<Arc<Image>>,
+    },
     Assistant(String),
     Tool {
         name: String,
         summary: String,
         output: String,
+        patch: Option<Patch>,
         status: ToolStatus,
     },
     Notice {
         text: String,
         error: bool,
     },
+}
+
+impl Patch {
+    fn new(text: &str) -> Self {
+        // The lines before the first hunk name the files.
+        let lines = || text.lines().skip_while(|line| !line.starts_with("@@"));
+        Self {
+            text: text.into(),
+            added: lines().filter(|line| line.starts_with('+')).count(),
+            removed: lines().filter(|line| line.starts_with('-')).count(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Item {
+    pub fn user(text: &str) -> Self {
+        Self::User {
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
 }
 
 /// A change to an existing item. New items show up as a longer list.
@@ -54,9 +96,9 @@ impl Transcript {
     }
 
     /// Shows a sent message right away instead of waiting for the engine.
-    pub fn push_sent(&mut self, text: String) {
+    pub fn push_sent(&mut self, text: String, images: Vec<Arc<Image>>) {
         self.unconfirmed.push_back(text.clone());
-        self.items.push(Item::User(text));
+        self.items.push(Item::User { text, images });
     }
 
     /// Forgets a sent message the engine refused, so a later echo is not matched to it.
@@ -92,7 +134,18 @@ impl Transcript {
             .last()
             .is_some_and(|oldest| oldest["parentId"].is_string())
         {
-            thread.push_notice("Older messages are not shown.", false);
+            // Start at a message, so a tool call is never apart from its result.
+            let starts = |entry: &Value| {
+                matches!(
+                    entry["message"]["role"].as_str(),
+                    Some("user" | "assistant")
+                )
+            };
+            while branch.len() > 1 && branch.last().is_some_and(|entry| !starts(entry)) {
+                branch.pop();
+            }
+            let older = branch.last().and_then(|oldest| id(oldest, "parentId"));
+            thread.items.extend(older.map(Item::Older));
         }
         for entry in branch.into_iter().rev() {
             match entry["type"].as_str() {
@@ -105,6 +158,28 @@ impl Transcript {
             }
         }
         thread
+    }
+
+    /// Whether `other` shows nothing that is missing here.
+    pub fn contains(&self, other: &Self) -> bool {
+        let shown = match other.items.as_slice() {
+            [Item::Older(_), shown @ ..] => shown,
+            shown => shown,
+        };
+        self.items.ends_with(shown)
+    }
+
+    pub fn into_items(self) -> Vec<Item> {
+        self.items
+    }
+
+    /// Puts earlier items in place of the [`Item::Older`] at the start.
+    pub fn prepend(&mut self, older: Vec<Item>) {
+        let indexes = self.streaming.values_mut().chain(self.tools.values_mut());
+        for ix in indexes {
+            *ix = *ix + older.len() - 1;
+        }
+        self.items.splice(..1, older);
     }
 
     /// Adds the messages of a stored session.
@@ -159,8 +234,12 @@ impl Transcript {
             Some("assistant") => self.streaming.clear(),
             Some("user") => {
                 let text = text_of(message);
-                if !self.take_unconfirmed(&text) && !text.is_empty() {
-                    self.items.push(Item::User(text));
+                let images: Vec<_> = blocks(message, "image")
+                    .filter_map(attachments::decode)
+                    .collect();
+                let empty = text.is_empty() && images.is_empty();
+                if !self.take_unconfirmed(&text) && !empty {
+                    self.items.push(Item::User { text, images });
                 }
             }
             Some("custom") if message["display"] == true => {
@@ -240,16 +319,24 @@ impl Transcript {
             name: name.as_str().unwrap_or("tool").into(),
             summary: summarize(args),
             output: String::new(),
+            patch: None,
             status: ToolStatus::Running,
         });
     }
 
     fn finish_tool(&mut self, id: &Value, result: &Value, is_error: &Value) -> Option<Change> {
         let ix = *self.tools.get(id.as_str()?)?;
-        let Item::Tool { output, status, .. } = &mut self.items[ix] else {
+        let Item::Tool {
+            output,
+            patch,
+            status,
+            ..
+        } = &mut self.items[ix]
+        else {
             return None;
         };
         *output = tail(&text_of(result));
+        *patch = result["details"]["patch"].as_str().map(Patch::new);
         *status = if *is_error == true {
             ToolStatus::Failed
         } else {
@@ -351,11 +438,11 @@ mod tests {
     #[test]
     fn shows_a_sent_message_once() {
         let mut thread = Transcript::default();
-        thread.push_sent("hi".into());
+        thread.push_sent("hi".into(), Vec::new());
         let echo = json!({"type": "message_start", "message":
             {"role": "user", "content": [{"type": "text", "text": "hi"}]}});
         thread.apply(&echo);
-        assert_eq!(thread.items(), [Item::User("hi".into())]);
+        assert_eq!(thread.items(), [Item::user("hi")]);
         thread.apply(&echo);
         assert_eq!(thread.items().len(), 2);
     }
@@ -382,13 +469,10 @@ mod tests {
             name: "bash".into(),
             summary: "ls".into(),
             output: "denied".into(),
+            patch: None,
             status: ToolStatus::Failed,
         };
-        let expected = [
-            Item::User("list".into()),
-            Item::Assistant("Sure".into()),
-            tool,
-        ];
+        let expected = [Item::user("list"), Item::Assistant("Sure".into()), tool];
         assert_eq!(thread.items(), expected);
     }
 
@@ -414,11 +498,57 @@ mod tests {
             message("c", json!("a"), "edited"),
         ];
         let thread = Transcript::from_entries(&entries, Some("c"));
+        assert_eq!(thread.items(), [Item::user("first"), Item::user("edited")]);
+        let thread = Transcript::from_entries(&entries[..2], None);
+        assert_eq!(thread.items()[1], Item::user("abandoned"));
+    }
+
+    #[test]
+    fn older_messages_join_without_splitting_a_tool_call() {
+        let entry = |id: &str, parent: Value, message: Value| json!({"type": "message", "id": id, "parentId": parent, "message": message});
+        let all = [
+            entry(
+                "a",
+                json!(null),
+                json!({"role": "user", "content": "first"}),
+            ),
+            entry(
+                "b",
+                json!("a"),
+                json!({"role": "assistant", "content": [
+                {"type": "toolCall", "id": "t", "name": "edit", "arguments": {}}]}),
+            ),
+            entry(
+                "c",
+                json!("b"),
+                json!({"role": "toolResult", "toolCallId": "t", "content": [],
+                "details": {"patch": "--- a\n+++ a\n@@ -1 +1,2 @@\n-x\n+y\n+z\n"}}),
+            ),
+            entry(
+                "d",
+                json!("c"),
+                json!({"role": "user", "content": "second"}),
+            ),
+        ];
+        let mut thread = Transcript::from_entries(&all[2..], None);
         assert_eq!(
             thread.items(),
-            [Item::User("first".into()), Item::User("edited".into())]
+            [Item::Older("c".into()), Item::user("second")]
         );
-        let thread = Transcript::from_entries(&entries[..2], None);
-        assert_eq!(thread.items()[1], Item::User("abandoned".into()));
+
+        let recent = Transcript::from_entries(&all[2..], None);
+        let whole = Transcript::from_entries(&all, None);
+        thread.prepend(Transcript::from_entries(&all, Some("c")).into_items());
+        assert_eq!(thread.items(), whole.items());
+        assert!(thread.contains(&recent) && !recent.contains(&whole));
+        let Item::Tool {
+            patch: Some(patch),
+            status: ToolStatus::Done,
+            ..
+        } = &thread.items()[1]
+        else {
+            panic!("no finished edit: {:?}", thread.items());
+        };
+        assert_eq!((patch.added, patch.removed), (2, 1));
     }
 }

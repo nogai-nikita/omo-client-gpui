@@ -48,6 +48,8 @@ pub struct Engine {
     next_id: u64,
     /// The engine's handle for the thread, when it can serve several.
     session: Option<String>,
+    /// Closes when the child engine has exited. None if another app runs the engine.
+    exited: Option<async_channel::Receiver<()>>,
 }
 
 /// The `OMO_BIN` override, then the engine inside OmO.app, then `omo` on PATH.
@@ -115,6 +117,7 @@ impl Engine {
                 records,
                 next_id: 0,
                 session: Some(session),
+                exited: None,
             },
             incoming,
         )
@@ -168,6 +171,7 @@ impl Engine {
             text
         });
 
+        let (alive, exited) = async_channel::bounded(1);
         let (events, incoming) = async_channel::unbounded();
         thread::spawn(move || {
             let read = read_records(BufReader::new(stdout), |record| {
@@ -178,6 +182,7 @@ impl Engine {
                 (_, Ok(status)) => status.to_string(),
                 (_, Err(error)) => format!("unknown status: {error}"),
             };
+            drop(alive);
             let stderr = stderr.join().unwrap_or_default();
             // A closed channel means the window is gone and nobody needs this.
             let _ = events.send_blocking(EngineEvent::Exited { status, stderr });
@@ -188,6 +193,7 @@ impl Engine {
                 records,
                 next_id: 0,
                 session: None,
+                exited: Some(exited),
             },
             incoming,
         ))
@@ -202,9 +208,15 @@ impl Engine {
                 records,
                 next_id: 0,
                 session: None,
+                exited: None,
             },
             sent,
         )
+    }
+
+    /// Shuts the engine down. The result closes once it no longer holds the thread.
+    pub fn close(self) -> Option<async_channel::Receiver<()>> {
+        self.exited
     }
 
     /// Sends a command and returns the id its response will carry.

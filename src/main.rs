@@ -1,3 +1,4 @@
+mod attachments;
 mod engine;
 mod host;
 mod thread_view;
