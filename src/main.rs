@@ -1,3 +1,6 @@
+// Without this, Windows opens a console window next to the app.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod accounts;
 mod attachments;
 mod background;
@@ -9,6 +12,8 @@ mod host;
 mod menu;
 mod notify;
 mod picker;
+#[cfg(windows)]
+mod pipe;
 mod prompts;
 mod reveal;
 mod subagents;
@@ -35,15 +40,24 @@ actions!(omo_client, [Quit]);
 const USAGE: &str = "Usage: omo-client-gpui [--fork <session path or id>] [folder]";
 
 fn main() -> Result<()> {
+    // Shows usage errors in the terminal that started this, if one did.
+    // SAFETY: this takes no pointers, and it only fails if there is no terminal.
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
     let config = parse_args(std::env::args().skip(1))?;
 
     gpui_kit::application()
         .with_assets(tools::Icons)
         .run(move |cx| {
+            // Windows shows notifications only for programs with a name.
+            cx.set_app_identity("omo-client-gpui", "omo client");
             gpui_kit::init(cx);
             theme::init(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.bind_keys([KeyBinding::new(bundle::shortcut!("q"), Quit, None)]);
             workspace::bind_keys(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -94,8 +108,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<EngineCon
         Some(folder) => folder,
         None => std::env::current_dir()?,
     };
-    let cwd = folder
-        .canonicalize()
+    // On Windows, the standard library returns `\\?\` paths, which many tools can't use.
+    let cwd = dunce::canonicalize(&folder)
         .with_context(|| format!("cannot open folder {}", folder.display()))?;
     Ok(Some(EngineConfig {
         program: engine::default_program(),

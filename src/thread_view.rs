@@ -2437,6 +2437,13 @@ mod tests {
 
     use super::*;
 
+    /// Moves the cursor to the end of the text.
+    const END: &str = if cfg!(target_os = "macos") {
+        "cmd-down"
+    } else {
+        "ctrl-end"
+    };
+
     #[gpui_kit::test]
     fn sends_stops_and_answers_through_the_ui(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -2511,7 +2518,7 @@ mod tests {
                 "title": "Why?", "prefill": "Because"});
             receive(dialog, cx);
         });
-        act(&|window, cx| window.press("cmd-down", cx));
+        act(&|window, cx| window.press(END, cx));
         act(&|window, cx| window.input(" not", cx));
         act(&|window, cx| window.click("answer", cx));
         let answer = json!({"type": "extension_ui_response", "id": "e", "value": "Because not"});
@@ -2718,7 +2725,7 @@ mod tests {
             let input = view.read(cx).input.clone();
             input.update(cx, |input, cx| input.set_value("Check it.", window, cx));
         });
-        act(&|window, cx| window.press("cmd-down", cx));
+        act(&|window, cx| window.press(END, cx));
         act(&|window, cx| {
             view.update(cx, |view, cx| view.insert_prompt("Be honest", window, cx));
             let input = view.read(cx).input.clone();

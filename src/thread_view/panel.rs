@@ -144,6 +144,7 @@ impl ThreadView {
             changed => format!("{} · {changed} changed files", git.branch),
         });
         TitleBar::new()
+            .window_controls(false)
             .h(px(52.))
             .pl_4()
             .pr_2()

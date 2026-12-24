@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 
 use crate::host;
 
-const BUNDLED_OMO: &str = "/Applications/OmO.app/Contents/Resources/omo-runtime/darwin-arm64/omo";
 /// The `omo` of the terminal, found on PATH.
 const TERMINAL_OMO: &str = "omo";
 
@@ -52,21 +51,28 @@ pub struct Engine {
     own: bool,
 }
 
-/// The `OMO_BIN` override, then the engine inside OmO.app, which can offer newer
+/// Where the OmO app keeps its engine.
+fn bundled_omo() -> Option<PathBuf> {
+    if cfg!(windows) {
+        let programs = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs");
+        Some(programs.join(r"omo\resources\omo-runtime\win32-x64\omo.exe"))
+    } else {
+        Some("/Applications/OmO.app/Contents/Resources/omo-runtime/darwin-arm64/omo".into())
+    }
+}
+
+/// The `OMO_BIN` override, then the engine inside the OmO app, which can offer newer
 /// models, then the `omo` of the terminal.
 pub fn default_program() -> PathBuf {
     if let Some(program) = std::env::var_os("OMO_BIN") {
         return program.into();
     }
-    let bundled = Path::new(BUNDLED_OMO);
-    if bundled.exists() {
-        bundled.into()
-    } else {
-        TERMINAL_OMO.into()
-    }
+    bundled_omo()
+        .filter(|bundled| bundled.exists())
+        .unwrap_or(TERMINAL_OMO.into())
 }
 
-/// OmO.app updates its own engine, and a path in `OMO_BIN` names a certain one.
+/// The OmO app updates its own engine, and a path in `OMO_BIN` names a certain one.
 pub fn updates_here(program: &Path) -> bool {
     program == Path::new(TERMINAL_OMO)
 }

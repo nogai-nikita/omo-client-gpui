@@ -4,13 +4,26 @@ A small native client for the [omo](https://github.com/code-yeongyu/oh-my-openag
 
 ## Requirements
 
-- macOS on Apple silicon.
+- macOS on Apple silicon, or Windows on x64.
 - Rust, installed with `rustup`. If you installed `rustup` with Homebrew, add `/opt/homebrew/opt/rustup/bin` to your `PATH`.
-- The OmO app in `/Applications`, or `omo` on your `PATH`. To install `omo`, run `bun add -g --trust omo-ai`.
+- On Windows, the [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++**.
+- The OmO app, installed in its usual place, or `omo` on your `PATH`. To install `omo`, run `bun add -g --trust omo-ai`.
 
 If you've used the OmO app, the client takes thread titles, approval modes, and archived threads from its data in `~/.omo/desktop`.
 
 ## Install
+
+### Windows
+
+In the project's folder, run this command in PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+The script builds the client, puts it in `%LOCALAPPDATA%\Programs\omo-client-gpui`, adds **omo client** to the Start menu, and opens it. To update the client, run `git pull`, and then run the script again. The client restarts, but your threads keep working in the engine. A message that you typed but didn't send is lost.
+
+### macOS
 
 To install the client as a Mac app, run this command:
 
@@ -33,6 +46,8 @@ The client uses the engine inside the OmO app if the app is installed, because t
 ```sh
 OMO_BIN=omo cargo run --release
 ```
+
+In PowerShell, run `$env:OMO_BIN = 'omo'` first, and then `cargo run --release`.
 
 If the client uses the `omo` on your `PATH`, it updates `omo` when it starts. This also updates the `omo` you use in the terminal. If the client's engine still has a running turn, a background command, or an open question, that engine stays in use. The client switches to the new version when you open a thread after that work has ended.
 
@@ -57,19 +72,21 @@ The panel on the right shows the state of the thread and of omo:
 - **In the background**: commands, code, and watches that go on after the agent's turn. Until they end, the list shows the thread as **Waiting**. **Stop** ends only that one. If the engine can't do that, you see **Ask to stop**, which sends the agent a message.
 - **Limits used**: what you used of your subscriptions, in all threads. To sign in to an account, select **Sign in**.
 
+The keys below are the ones for macOS. On Windows, press Ctrl instead of Command.
+
 To hide the panel, press Command+I or select **Hide**. The context size then moves next to the model name. To show the panel again, select the context size or press Command+I. In a window too narrow for the panel, it opens over the thread.
 
 To change how much the model thinks, select **Thinking** next to the model name. This changes only the current thread.
 
 If a thread finishes or needs an answer while you're in another thread or app, the client shows a notification, and the thread's title turns bold. After you quit the client, you don't get notifications. To open the thread, select its notification. The first time, macOS asks you to allow notifications from **omo client**.
 
-If you run the client with `cargo run`, selecting a notification doesn't open the thread, and macOS might list the notifications under **Script Editor**.
+If you run the client with `cargo run` on macOS, selecting a notification doesn't open the thread, and macOS might list the notifications under **Script Editor**.
 
 To mark a thread as done, hold the pointer over it in the list, and then select **Done**. Done threads move to the end of the list. To bring one back, send it a message or select **Reopen**. Threads that you marked as done in the OmO app, or that it marked after a few days without activity, are done here too. The OmO app doesn't see what you mark here.
 
 To search, press Command+F. The search covers titles, projects, and messages, including those of done threads, but not tool output.
 
-The window has no title bar. To move it, drag the empty space next to **New thread** or the top of the panel on the right.
+On macOS, the window has no title bar. To move it, drag the empty space next to **New thread** or the top of the panel on the right.
 
 To start a new thread, select **New thread**, and then select a project or folder. The thread joins the list when you send its first message.
 

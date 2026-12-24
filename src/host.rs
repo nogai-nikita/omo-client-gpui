@@ -6,18 +6,22 @@
 use std::{
     fs,
     io::{BufRead as _, BufReader, Write as _},
-    os::unix::{fs::MetadataExt as _, net::UnixStream},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::Mutex,
     time::Duration,
 };
+
+#[cfg(unix)]
+use std::os::unix::net::UnixStream as Socket;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
+#[cfg(windows)]
+use crate::pipe::Pipe as Socket;
 use crate::{
     bundle,
     engine::{EngineConfig, Source},
@@ -30,8 +34,8 @@ static INSTALL: Mutex<()> = Mutex::new(());
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub struct Connection {
-    pub reader: BufReader<UnixStream>,
-    pub writer: UnixStream,
+    pub reader: BufReader<Socket>,
+    pub writer: Socket,
     pub session: String,
     pub own: bool,
 }
@@ -71,7 +75,7 @@ pub fn open(config: &EngineConfig) -> Result<Connection> {
         Some(connection) => connection,
         None => {
             start_host(&config.program, &own)?;
-            let stream = UnixStream::connect(&own).context("could not reach the engine")?;
+            let stream = Socket::connect(&own).context("could not reach the engine")?;
             greet(stream)?.0
         }
     };
@@ -96,7 +100,7 @@ fn attach(file: &Path, id: &str, own: &Path) -> Result<Option<Connection>> {
         let Some(socket) = record["host_socket"].as_str() else {
             continue;
         };
-        let Ok(stream) = UnixStream::connect(socket) else {
+        let Ok(stream) = Socket::connect(socket) else {
             continue;
         };
         let (mut connection, instance) = greet(stream)?;
@@ -120,7 +124,7 @@ fn attach(file: &Path, id: &str, own: &Path) -> Result<Option<Connection>> {
 /// are running keep working. This blocks.
 pub fn update(program: &Path) -> Result<Option<String>> {
     let _installing = INSTALL.lock().unwrap();
-    let output = Command::new(program)
+    let output = bundle::command(program)
         .envs(bundle::environment().iter().cloned())
         .arg("update")
         .stdin(Stdio::null())
@@ -150,7 +154,7 @@ fn updated(output: &str) -> Option<String> {
 /// version takes over the threads, but that ends their background commands and
 /// questions, so it has to wait for them.
 fn working_host(socket: &Path) -> Result<Option<Connection>> {
-    let Ok(stream) = UnixStream::connect(socket) else {
+    let Ok(stream) = Socket::connect(socket) else {
         return Ok(None);
     };
     let (mut connection, _) = greet(stream)?;
@@ -196,7 +200,7 @@ fn own_socket() -> Result<PathBuf> {
 /// idle threads to a host of the new version.
 fn start_host(program: &Path, socket: &Path) -> Result<()> {
     let _installed = INSTALL.lock().unwrap();
-    let output = Command::new(program)
+    let output = bundle::command(program)
         .envs(bundle::environment().iter().cloned())
         .args(["host", "ensure", "--socket"])
         .arg(socket)
@@ -218,7 +222,7 @@ fn start_host(program: &Path, socket: &Path) -> Result<()> {
 
 /// Proves both sides and returns the connection, still without a session, and the
 /// id of the host's instance.
-fn greet(stream: UnixStream) -> Result<(Connection, Value)> {
+fn greet(stream: Socket) -> Result<(Connection, Value)> {
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
@@ -290,7 +294,7 @@ fn launch_key(launch: &str) -> Result<Vec<u8>> {
     let path = agent_dir()?.join("rpc/keys").join(launch);
     let meta = fs::symlink_metadata(&path).context("the engine's key is missing")?;
     ensure!(
-        meta.is_file() && meta.mode() & 0o077 == 0,
+        meta.is_file() && is_private(&meta),
         "the engine's key file is not private"
     );
     let record: Value = serde_json::from_slice(&fs::read(&path)?)?;
@@ -299,6 +303,18 @@ fn launch_key(launch: &str) -> Result<Vec<u8>> {
             .as_str()
             .context("the engine's key file has no key")?,
     )?)
+}
+
+#[cfg(unix)]
+fn is_private(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    meta.mode() & 0o077 == 0
+}
+
+/// Files have no mode on Windows. There, the user's folder keeps other users out.
+#[cfg(windows)]
+fn is_private(_: &fs::Metadata) -> bool {
+    true
 }
 
 pub fn agent_dir() -> Result<PathBuf> {
@@ -310,11 +326,7 @@ pub fn agent_dir() -> Result<PathBuf> {
 }
 
 /// Sends one command and waits for its answer, skipping events.
-fn call(
-    reader: &mut BufReader<UnixStream>,
-    writer: &mut UnixStream,
-    mut command: Value,
-) -> Result<Value> {
+fn call(reader: &mut BufReader<Socket>, writer: &mut Socket, mut command: Value) -> Result<Value> {
     let id = format!("handshake-{}", command["type"].as_str().unwrap_or_default());
     command["id"] = json!(id);
     writer.write_all(format!("{command}\n").as_bytes())?;

@@ -153,6 +153,12 @@ fn open_at(path: &Path) -> Result<Connection> {
         .replace('%', "%25")
         .replace('?', "%3f")
         .replace('#', "%23");
+    // A drive letter needs a slash before it to count as part of the path.
+    let path = if cfg!(windows) {
+        format!("/{}", path.replace('\\', "/"))
+    } else {
+        path
+    };
     let uri = format!("file:{path}?immutable=1");
     Ok(Connection::open_with_flags(
         uri,
@@ -164,6 +170,10 @@ fn open_at(path: &Path) -> Result<Connection> {
 pub fn data_folder() -> Result<PathBuf> {
     if let Some(folder) = std::env::var_os("OMO_CLIENT_HOME") {
         return Ok(folder.into());
+    }
+    if cfg!(windows) {
+        let data = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
+        return Ok(PathBuf::from(data).join("omo-client-gpui"));
     }
     let home = std::env::home_dir().context("no home folder")?;
     Ok(home.join("Library/Application Support/omo-client-gpui"))
@@ -490,6 +500,19 @@ mod tests {
     fn skips_lines_that_are_cut_off() {
         let entries = parse_tail(b"d\":1}\n{\"id\":\"a\"}\n{\"id\":\"b\"}\n{\"id\":");
         assert_eq!(entries, [json!({"id": "a"}), json!({"id": "b"})]);
+    }
+
+    #[test]
+    fn opens_a_database_that_nobody_writes() {
+        let path = std::env::temp_dir().join(format!("omo #1 {}.sqlite", std::process::id()));
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE t (n); INSERT INTO t VALUES (7);")
+            .unwrap();
+        drop(db);
+        let read = open_at(&path)
+            .and_then(|db| Ok(db.query_row("SELECT n FROM t", [], |row| row.get::<_, i64>(0))?));
+        fs::remove_file(&path).unwrap();
+        assert_eq!(read.unwrap(), 7);
     }
 
     #[test]

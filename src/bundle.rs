@@ -1,14 +1,13 @@
-//! What differs when this runs as a Mac app, and not from a terminal.
+//! What differs between systems, and when this runs as an app and not from a terminal.
 
 use std::{
     env,
-    ffi::OsString,
-    os::unix::ffi::OsStringExt as _,
-    process::{Command, Stdio},
+    ffi::{OsStr, OsString},
+    process::Command,
     sync::LazyLock,
 };
 
-pub fn is_app() -> bool {
+fn is_app() -> bool {
     static IS_APP: LazyLock<bool> = LazyLock::new(|| {
         let program = env::current_exe().unwrap_or_default();
         program.to_string_lossy().contains(".app/Contents/MacOS/")
@@ -16,9 +15,42 @@ pub fn is_app() -> bool {
     *IS_APP
 }
 
+/// Whether the system lets this program show notifications of its own. macOS only
+/// lets apps in a bundle do that.
+pub fn can_notify() -> bool {
+    cfg!(windows) || is_app()
+}
+
+/// A key with the modifier that shortcuts have on this system.
+macro_rules! shortcut {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $key)
+        } else {
+            concat!("ctrl-", $key)
+        }
+    };
+}
+pub(crate) use shortcut;
+
+/// A command that runs unseen. Windows would open a console window for it.
+pub fn command(program: impl AsRef<OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// The variables of a new terminal. macOS starts apps with almost none, but the
 /// agent's commands need the ones from your shell, like PATH. Empty in a terminal.
+#[cfg(unix)]
 pub fn environment() -> &'static [(OsString, OsString)] {
+    use std::process::Stdio;
+
     static ENVIRONMENT: LazyLock<Vec<(OsString, OsString)>> = LazyLock::new(|| {
         if !is_app() {
             return Vec::new();
@@ -40,8 +72,17 @@ pub fn environment() -> &'static [(OsString, OsString)] {
     &ENVIRONMENT
 }
 
+/// Empty, because Windows starts apps with the same variables as a terminal.
+#[cfg(windows)]
+pub fn environment() -> &'static [(OsString, OsString)] {
+    &[]
+}
+
 /// A shell can print greetings first, so the variables start after a marker.
+#[cfg(unix)]
 fn parse(output: &[u8]) -> Vec<(OsString, OsString)> {
+    use std::os::unix::ffi::OsStringExt as _;
+
     let mut parts = output.split(|byte| *byte == 0);
     parts.by_ref().find(|part| *part == b"omo-client");
     parts
@@ -56,7 +97,7 @@ fn parse(output: &[u8]) -> Vec<(OsString, OsString)> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

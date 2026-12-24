@@ -1,6 +1,8 @@
 //! The state of the folder that a thread works in.
 
-use std::{path::Path, process::Command};
+use std::path::Path;
+
+use crate::bundle;
 
 /// What git says about a folder.
 #[derive(Debug, PartialEq)]
@@ -12,7 +14,7 @@ pub struct Git {
 
 /// None if the folder isn't in a git repository.
 pub fn git(folder: &Path) -> Option<Git> {
-    let output = Command::new("git")
+    let output = bundle::command("git")
         // The agent may use git at the same time, so this must not take its lock.
         .args([
             "--no-optional-locks",

@@ -10,6 +10,7 @@ anyhow = "1"
 async-channel = "2"
 base64 = "0.22"
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+dunce = "1.0.5"
 getrandom = "0.4.4"
 gpui-kit = "1.1.0"
 # Compiles shaders at startup, so building does not need Xcode's Metal Toolchain.
@@ -19,6 +20,22 @@ hmac = "0.13.0"
 rusqlite = "0.44.0"
 serde_json = "1"
 sha2 = "0.11.3"
+
+[target.'cfg(windows)'.dependencies]
+# Windows has no SQLite of its own.
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0.12"
 
 [dev-dependencies]
 gpui-kit = { version = "1.1.0", features = ["test-support"] }
