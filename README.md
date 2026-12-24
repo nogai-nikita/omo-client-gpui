@@ -70,7 +70,25 @@ Above the message box, you see what the agent works on:
 - **In the background**: commands, code, and watches that go on after the agent's turn. Until they end, the list shows the thread as **Waiting**. Select the line to see each one. **Stop** ends only that one. If the engine can't do that, you see **Ask to stop**, which sends the agent a message.
 - **To-do**: the agent's open tasks. Select the line to see the whole list.
 
-To use a skill, type `$`. To use a command, type `/` at the start of a message. Then select one from the list, or press Tab or Enter.
+To use a skill, type `$`. To use a command, type `/` at the start of a message. Then select one from the list, or press Tab or Enter. These commands do the same as the buttons below the message box:
+
+- `/compact`: compacts the thread. To say what the summary should keep, add it after the command, for example `/compact keep the API decisions`.
+- `/model`: opens the list of models.
+- `/thinking`: opens the list of thinking levels.
+
+To use the same text in many messages, type it, select **Prompts**, and then select **Save this message as a prompt**. To add a saved prompt at the cursor, select it under **Prompts**.
+
+To copy a reply or a code block, hold the pointer over the reply, and then select the copy icon. If a reply fails, select **Retry** to continue without sending your message again.
+
+These keys work in the whole window:
+
+| Key | What it does |
+| --- | --- |
+| Command+N | Opens the **New thread** menu |
+| Command+F | Searches the threads |
+| Escape | Closes an open list or menu. If none is open, stops the agent |
+
+In an empty message box, press the Up arrow key to get your last message back.
 
 To attach images, paste them, drop them on the window, or select **Attach**. A message can hold up to 11 MB of PNG, JPEG, GIF, and WebP images. For other files and folders, the client adds the path to your message, and the agent reads them from there.
 

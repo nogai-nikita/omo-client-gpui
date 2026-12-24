@@ -9,13 +9,14 @@ use std::{
 
 use anyhow::Result;
 use gpui_kit::{
-    Anchor, AnyElement, App, AppContext as _, Context, Entity, EventEmitter, ExternalPaths, Image,
-    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions, Pixels,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Subscription, Task, Window,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, EventEmitter, ExternalPaths,
+    Focusable as _, Image, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
+    PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    StyleRefinement, Styled as _, StyledImage as _, Subscription, Task, Window,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
+        clipboard::Clipboard,
         diff::{Diff, DiffFile, DiffState},
         h_flex,
         input::{Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState},
@@ -37,7 +38,9 @@ use crate::{
     background::{self, Job, Kind},
     engine::{Engine, EngineConfig, EngineEvent, Source},
     goal::{self, Goal},
+    menu::Menu,
     picker::{self, Entry},
+    prompts,
     reveal::Reveal,
     subagents::{self, Subagent},
     threads,
@@ -64,6 +67,7 @@ enum Request {
     Stats,
     Limits,
     Compact,
+    Retry,
     /// A command of the engine, like `/goal pause`.
     Command,
     AutoCompaction(bool),
@@ -194,6 +198,8 @@ pub struct ThreadView {
     /// The text for which you closed the list of commands.
     unpicked: Option<String>,
     picker_scroll: ScrollHandle,
+    model_menu: Menu,
+    thinking_menu: Menu,
     session: SharedString,
     phase: Phase,
     busy: bool,
@@ -301,6 +307,8 @@ impl ThreadView {
             picked: 0,
             unpicked: None,
             picker_scroll: ScrollHandle::new(),
+            model_menu: Menu::default(),
+            thinking_menu: Menu::default(),
             session: "Starting…".into(),
             phase: Phase::Opening,
             busy: false,
@@ -849,10 +857,125 @@ impl ThreadView {
         if empty || self.phase != Phase::Ready {
             return;
         }
+        if self.busy && text.split_whitespace().next() == Some("/compact") {
+            self.notice(
+                "You can compact the thread after the agent finishes.",
+                false,
+                cx,
+            );
+            return;
+        }
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        if self.run_own_command(&text, window, cx) {
+            return;
+        }
         let images = std::mem::take(&mut self.attachments);
         self.send(text, images, cx);
+    }
+
+    /// Runs a command that the engine leaves to its clients. False if it's none.
+    fn run_own_command(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (command, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        match command {
+            "/compact" => self.compact(rest.trim(), cx),
+            "/model" => self.open_models(window, cx),
+            "/thinking" => self.open_thinking(window, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    fn notice(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
+        self.change(cx, |this| {
+            this.transcript.push_notice(text, error);
+            Vec::new()
+        });
+    }
+
+    /// Continues after a failed reply, without another message.
+    fn retry(&mut self, cx: &mut Context<Self>) {
+        self.request(json!({"type": "continue_from_leaf"}), Request::Retry);
+        cx.notify();
+    }
+
+    pub fn stop_if_busy(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            self.stop(cx);
+        }
+    }
+
+    /// Puts your last message in the empty message box.
+    fn recall(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input.read(cx).value().is_empty()
+            && let Some(text) = self.transcript.last_sent().map(str::to_string)
+        {
+            cx.stop_propagation();
+            self.input
+                .update(cx, |input, cx| input.insert(text, window, cx));
+        }
+    }
+
+    fn insert_prompt(&mut self, prompt: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            let text = prompts::continuing(&input.value()[..input.cursor()], prompt);
+            input.insert(text, window, cx);
+        });
+        self.focus(window, cx);
+    }
+
+    fn save_prompt(&mut self, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().trim().to_string();
+        match prompts::save(&text) {
+            Ok(()) => self.notice("Saved the prompt. You find it under Prompts.", false, cx),
+            Err(error) => self.notice(format!("Could not save the prompt: {error:#}"), true, cx),
+        }
+    }
+
+    fn remove_prompt(&mut self, prompt: &str, cx: &mut Context<Self>) {
+        if let Err(error) = prompts::remove(prompt) {
+            self.notice(format!("Could not remove the prompt: {error:#}"), true, cx);
+        }
+    }
+
+    fn render_prompts(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let view = cx.entity();
+        Button::new("prompts")
+            .ghost()
+            .label("Prompts")
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, window, cx| {
+                let empty = view.read(cx).input.read(cx).value().trim().is_empty();
+                let saving = view.clone();
+                let save = PopupMenuItem::new("Save this message as a prompt")
+                    .disabled(empty)
+                    .on_click(move |_, _, cx| saving.update(cx, |view, cx| view.save_prompt(cx)));
+                let prompts = match prompts::all() {
+                    Ok(prompts) => prompts,
+                    Err(error) => return menu.label(format!("{error:#}")),
+                };
+                if prompts.is_empty() {
+                    return menu.item(save);
+                }
+                let menu = prompts.iter().fold(menu, |menu, prompt| {
+                    let (view, prompt) = (view.clone(), prompt.clone());
+                    let item = PopupMenuItem::new(prompts::title(&prompt));
+                    menu.item(item.on_click(move |_, window, cx| {
+                        view.update(cx, |view, cx| view.insert_prompt(&prompt, window, cx));
+                    }))
+                });
+                let view = view.clone();
+                menu.separator()
+                    .item(save)
+                    .submenu("Remove", window, cx, move |menu, _, _| {
+                        prompts.iter().fold(menu, |menu, prompt| {
+                            let (view, prompt) = (view.clone(), prompt.clone());
+                            let item = PopupMenuItem::new(prompts::title(&prompt));
+                            menu.item(item.on_click(move |_, _, cx| {
+                                view.update(cx, |view, cx| view.remove_prompt(&prompt, cx));
+                            }))
+                        })
+                    })
+            })
     }
 
     fn send(&mut self, text: String, images: Vec<Arc<Image>>, cx: &mut Context<Self>) {
@@ -1089,6 +1212,13 @@ impl ThreadView {
             let action = match request {
                 Request::Prompt(text) => {
                     self.transcript.refuse_sent(&text);
+                    let error = record["error"].as_str().unwrap_or_default();
+                    if error.contains("is an interactive command") {
+                        let command = text.split_whitespace().next().unwrap_or_default();
+                        let text = format!("{command} works only in the terminal version of omo.");
+                        self.transcript.push_notice(text, false);
+                        return;
+                    }
                     "Message not sent"
                 }
                 Request::Abort => "Could not stop",
@@ -1100,6 +1230,7 @@ impl ThreadView {
                 Request::Stats => "Could not read the statistics",
                 Request::Limits => "Could not read the subscription limits",
                 Request::Compact => "Could not compact",
+                Request::Retry => "Could not retry",
                 Request::Command => {
                     self.stopping = None;
                     "The engine refused the command"
@@ -1201,7 +1332,7 @@ impl ThreadView {
                 self.models = models.collect();
             }
             Request::History | Request::Abort | Request::SetModel => {}
-            Request::Compact => {}
+            Request::Compact | Request::Retry => {}
             Request::Unload => self.kept = true,
         }
     }
@@ -1253,17 +1384,14 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn compact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let keep = self.compact_input.read(cx).value().trim().to_string();
+    /// `keep` says what the summary should keep, if anything.
+    fn compact(&mut self, keep: &str, cx: &mut Context<Self>) {
         let mut command = json!({"type": "compact"});
         if !keep.is_empty() {
             command["customInstructions"] = json!(keep);
         }
         self.request(command, Request::Compact);
         self.compacting = true;
-        self.show_usage = false;
-        self.compact_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
     }
 
@@ -1453,13 +1581,34 @@ impl ThreadView {
     }
 
     fn render_thinking(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let button = Button::new("thinking")
+            .ghost()
+            .label(format!("Thinking: {}", self.thinking))
+            .disabled(self.phase != Phase::Ready);
+        let toggle = cx.listener(|this, open: &bool, window, cx| {
+            if *open {
+                this.open_thinking(window, cx);
+            } else {
+                this.thinking_menu.close();
+                cx.notify();
+            }
+        });
+        self.thinking_menu
+            .render("thinking-menu", Anchor::BottomLeft, button, toggle, cx)
+    }
+
+    fn open_thinking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.thinking_levels.len() < 2 {
+            return self.notice("This model has no thinking levels.", false, cx);
+        }
         let (view, levels) = (cx.entity(), self.thinking_levels.clone());
         let current = self.thinking.clone();
-        Button::new("thinking")
-            .ghost()
-            .label(format!("Thinking: {current}"))
-            .disabled(self.phase != Phase::Ready)
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+        let back = self.input.focus_handle(cx);
+        Menu::open(
+            self,
+            |this| &mut this.thinking_menu,
+            Some(back),
+            move |menu, _, _| {
                 levels.iter().fold(menu, |menu, level| {
                     let (view, level) = (view.clone(), level.clone());
                     let item = PopupMenuItem::new(level.clone())
@@ -1469,7 +1618,10 @@ impl ThreadView {
                         });
                     menu.item(item)
                 })
-            })
+            },
+            window,
+            cx,
+        );
     }
 
     /// The agent's to-do list, while something on it is open.
@@ -1805,12 +1957,33 @@ impl ThreadView {
     }
 
     fn render_model(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (view, models, current) = (cx.entity(), self.models.clone(), self.session.clone());
-        Button::new("model")
+        let button = Button::new("model")
             .ghost()
             .label(self.session.clone())
-            .disabled(self.phase != Phase::Ready || self.models.is_empty())
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+            .disabled(self.phase != Phase::Ready || self.models.is_empty());
+        let toggle = cx.listener(|this, open: &bool, window, cx| {
+            if *open {
+                this.open_models(window, cx);
+            } else {
+                this.model_menu.close();
+                cx.notify();
+            }
+        });
+        self.model_menu
+            .render("model-menu", Anchor::BottomLeft, button, toggle, cx)
+    }
+
+    fn open_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.models.is_empty() {
+            return self.notice("The engine offers no other model.", false, cx);
+        }
+        let (view, models, current) = (cx.entity(), self.models.clone(), self.session.clone());
+        let back = self.input.focus_handle(cx);
+        Menu::open(
+            self,
+            |this| &mut this.model_menu,
+            Some(back),
+            move |menu, _, _| {
                 let menu = menu.scrollable(true).max_h(px(400.));
                 models.iter().fold(menu, |menu, model| {
                     let (view, model) = (view.clone(), model.clone());
@@ -1821,7 +1994,10 @@ impl ThreadView {
                         });
                     menu.item(item)
                 })
-            })
+            },
+            window,
+            cx,
+        );
     }
 
     fn answer(&mut self, choice: usize, cx: &mut Context<Self>) {
@@ -1980,7 +2156,33 @@ impl ThreadView {
                     .markdown
                     .entry(ix)
                     .or_insert_with(|| cx.new(|cx| TextViewState::markdown(shown, cx)));
-                row.child(TextView::new(state).selectable(true).stream_fade(true))
+                let hidden = |button: Clipboard| {
+                    let hover = |style: StyleRefinement| style.visible();
+                    div().invisible().group_hover("reply", hover).child(button)
+                };
+                let done =
+                    !self.reveals.contains_key(&ix) && !self.transcript.streaming().contains(&ix);
+                let copy = Clipboard::new(("copy", ix))
+                    .tooltip("Copy the reply")
+                    .value(text.clone());
+                row.group("reply")
+                    .pb_0()
+                    .child(
+                        TextView::new(state)
+                            .selectable(true)
+                            .stream_fade(true)
+                            .code_block_actions(move |code, _, _| {
+                                let copy = Clipboard::new("copy-code").tooltip("Copy the code");
+                                hidden(copy.value(code.code()))
+                            }),
+                    )
+                    // It keeps its space, so nothing moves when it appears.
+                    .child(
+                        h_flex()
+                            .h(px(20.))
+                            .justify_end()
+                            .children(done.then(|| hidden(copy))),
+                    )
                     .into_any_element()
             }
             Item::Thinking(text) => {
@@ -2121,7 +2323,18 @@ impl ThreadView {
                 } else {
                     theme.muted_foreground
                 })
+                // Always leaves room for the button, so the text never wraps anew.
+                .when(*error, |row| row.relative().pr(px(96.)))
                 .child(text.clone())
+                .when(self.transcript.failed() == Some(ix) && !self.busy, |row| {
+                    let retry = Button::new("retry")
+                        .small()
+                        .outline()
+                        .label("Retry")
+                        .disabled(self.phase != Phase::Ready)
+                        .on_click(cx.listener(|this, _, _, cx| this.retry(cx)));
+                    row.child(div().absolute().top_1().right_5().child(retry))
+                })
                 .into_any_element(),
         }
     }
@@ -2230,7 +2443,13 @@ impl ThreadView {
                             .primary()
                             .label("Compact now")
                             .disabled(!ready || self.busy || self.compacting)
-                            .on_click(cx.listener(|this, _, window, cx| this.compact(window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let keep = this.compact_input.read(cx).value().to_string();
+                                this.compact(keep.trim(), cx);
+                                this.show_usage = false;
+                                this.compact_input
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                            })),
                     )
                     .child(
                         Switch::new("auto-compaction")
@@ -2430,9 +2649,10 @@ impl Render for ThreadView {
                             .capture_action(
                                 cx.listener(|this, _: &MoveDown, _, cx| this.move_pick(true, cx)),
                             )
-                            .capture_action(
-                                cx.listener(|this, _: &MoveUp, _, cx| this.move_pick(false, cx)),
-                            )
+                            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                                this.recall(window, cx);
+                                this.move_pick(false, cx);
+                            }))
                             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
                                 if this.pick(window, cx) {
                                     cx.stop_propagation();
@@ -2443,6 +2663,9 @@ impl Render for ThreadView {
                                     this.unpicked = Some(this.input.read(cx).value().to_string());
                                     cx.stop_propagation();
                                     cx.notify();
+                                } else if this.busy {
+                                    cx.stop_propagation();
+                                    this.stop(cx);
                                 }
                             }))
                             .child(
@@ -2484,6 +2707,7 @@ impl Render for ThreadView {
                                             ),
                                         )
                                     })
+                                    .child(self.render_prompts(cx))
                                     .child(Button::new("attach").ghost().label("Attach").on_click(
                                         cx.listener(|this, _, window, cx| {
                                             this.choose_files(window, cx)
@@ -2774,6 +2998,84 @@ mod tests {
         act(&|_, cx| assert_eq!(view.read(cx).input.read(cx).value(), "use $github "));
         act(&|window, cx| window.press("enter", cx));
         assert_eq!(next()["message"], "use $github");
+
+        let focus = |window: &mut Window, cx: &mut App| {
+            view.update(cx, |view, cx| view.focus(window, cx));
+        };
+        act(&|window, cx| {
+            let input = view.read(cx).input.clone();
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        });
+        act(&focus);
+        act(&|window, cx| window.press("up", cx));
+        act(&|_, cx| {
+            let input = view.read(cx).input.clone();
+            assert_eq!(input.read(cx).value(), "use $github");
+        });
+        act(&|window, cx| {
+            let input = view.read(cx).input.clone();
+            input.update(cx, |input, cx| input.set_value("Check it.", window, cx));
+        });
+        act(&|window, cx| window.press("cmd-down", cx));
+        act(&|window, cx| {
+            view.update(cx, |view, cx| view.insert_prompt("Be honest", window, cx));
+            let input = view.read(cx).input.clone();
+            assert_eq!(input.read(cx).value(), "Check it. Be honest");
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        });
+
+        act(&|_, cx| receive(json!({"type": "agent_start"}), cx));
+        act(&|window, cx| window.press("escape", cx));
+        assert_eq!(next()["type"], "abort");
+        act(&|window, cx| window.input("/compact the API", cx));
+        act(&|window, cx| window.press("enter", cx));
+        assert!(sent.try_recv().is_err());
+        act(&|_, cx| {
+            receive(
+                json!({"type": "message_end", "message": {"role": "assistant", "content": [],
+                    "stopReason": "error", "errorMessage": "No network"}}),
+                cx,
+            );
+        });
+        act(&|window, cx| {
+            assert!(window.try_find("retry").is_none());
+            receive(json!({"type": "agent_settled"}), cx);
+        });
+        act(&|window, cx| window.click("retry", cx));
+        // The client also asks whether an account made the reply fail.
+        let asked =
+            std::iter::repeat_with(&next).find(|sent| sent["type"] != "get_provider_accounts");
+        assert_eq!(asked.unwrap()["type"], "continue_from_leaf");
+        act(&focus);
+        act(&|window, cx| window.press("enter", cx));
+        assert_eq!(next()["customInstructions"], "the API");
+        act(&|_, cx| view.update(cx, |view, _| view.compacting = false));
+
+        act(&|_, cx| {
+            view.update(cx, |view, _| {
+                view.models = ["a", "b"]
+                    .map(|id| Model {
+                        provider: "p".into(),
+                        id: id.into(),
+                        name: id.into(),
+                    })
+                    .into();
+            });
+        });
+        act(&|window, cx| window.input("/model", cx));
+        act(&|window, cx| window.press("enter", cx));
+        act(&|window, cx| window.press("down", cx));
+        act(&|window, cx| window.press("enter", cx));
+        assert_eq!(next()["modelId"], "a");
+        act(&|window, cx| window.input("/model", cx));
+        act(&|window, cx| window.press("enter", cx));
+        act(&|window, cx| window.press("escape", cx));
+        act(&|window, cx| window.input("x", cx));
+        act(&|window, cx| {
+            let input = view.read(cx).input.clone();
+            assert_eq!(input.read(cx).value(), "x");
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        });
 
         act(&|window, cx| window.click("context", cx));
         act(&|window, cx| {

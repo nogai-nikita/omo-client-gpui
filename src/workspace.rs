@@ -7,16 +7,16 @@ use std::{
 };
 
 use gpui_kit::{
-    Anchor, AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification,
-    Task, Window, actions,
+    Anchor, AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, Focusable as _,
+    FontWeight, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, SystemNotification, Task, Window, actions,
     component::{
         ActiveTheme as _, Sizable as _, Theme,
         button::Button,
         h_flex,
         input::{Input, InputEvent, InputState},
-        menu::{DropdownMenu as _, PopupMenuItem},
+        menu::PopupMenuItem,
         v_flex,
     },
     div,
@@ -27,12 +27,26 @@ use gpui_kit::{
 use crate::{
     bundle,
     engine::{self, EngineConfig, Source},
-    host, notify,
+    host,
+    menu::Menu,
+    notify,
     thread_view::{ThreadEvent, ThreadView},
     threads::{self, ThreadInfo},
 };
 
-actions!(workspace, [Search]);
+actions!(workspace, [Search, NewThread, StopTurn]);
+
+/// Keys without a context come before all others. With this one, an open menu or list
+/// gets Escape first.
+const CONTEXT: &str = "Workspace";
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-f", Search, None),
+        KeyBinding::new("cmd-n", NewThread, None),
+        KeyBinding::new("escape", StopTurn, Some(CONTEXT)),
+    ]);
+}
 
 /// A line of the thread list.
 enum Row {
@@ -58,6 +72,7 @@ pub struct Workspace {
     /// A thread from a notification that isn't in the list yet.
     wanted: Option<String>,
     projects: Vec<(String, PathBuf)>,
+    new_thread: Menu,
     list_error: Option<SharedString>,
     /// News about omo or a problem with saving, and whether it is an error.
     notice: Option<(SharedString, bool)>,
@@ -94,6 +109,7 @@ impl Workspace {
             window: window.window_handle(),
             wanted: None,
             projects: Vec::new(),
+            new_thread: Menu::default(),
             list_error: None,
             notice: None,
             _refresh: Task::ready(()),
@@ -411,11 +427,27 @@ impl Workspace {
     }
 
     fn render_new_thread(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let button = Button::new("new-thread").outline().label("New thread");
+        let toggle = cx.listener(|this, open: &bool, window, cx| {
+            if *open {
+                this.open_new_thread(window, cx);
+            } else {
+                this.new_thread.close();
+                cx.notify();
+            }
+        });
+        self.new_thread
+            .render("new-thread-menu", Anchor::TopLeft, button, toggle, cx)
+    }
+
+    fn open_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (view, projects) = (cx.entity(), self.projects.clone());
-        Button::new("new-thread")
-            .outline()
-            .label("New thread")
-            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+        let back = window.focused(cx);
+        Menu::open(
+            self,
+            |this| &mut this.new_thread,
+            back,
+            move |menu, _, _| {
                 let choose = {
                     let view = view.clone();
                     PopupMenuItem::new("Choose folder…").on_click(move |_, window, cx| {
@@ -431,7 +463,10 @@ impl Workspace {
                         }),
                     )
                 })
-            })
+            },
+            window,
+            cx,
+        );
     }
 
     fn render_done(&self, count: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -535,9 +570,19 @@ impl Render for Workspace {
         let (count, rows) = (rows.len(), Rc::new(rows));
         h_flex()
             .size_full()
+            .key_context(CONTEXT)
             .on_action(cx.listener(|this, _: &Search, window, cx| {
                 this.search
                     .update(cx, |search, cx| search.focus(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &NewThread, window, cx| {
+                this.open_new_thread(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &StopTurn, window, cx| {
+                let searching = this.search.read(cx).focus_handle(cx).is_focused(window);
+                if let Some(thread) = this.current.as_ref().filter(|_| !searching) {
+                    thread.update(cx, |thread, cx| thread.stop_if_busy(cx));
+                }
             }))
             .items_start()
             .bg(theme.background)

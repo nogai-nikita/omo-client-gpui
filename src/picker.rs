@@ -2,8 +2,21 @@
 
 use serde_json::Value;
 
-/// These only change the terminal version of omo.
-const TERMINAL_ONLY: [&str; 4] = ["tui", "redraw", "keybindings", "history"];
+/// These do something only in the terminal version of omo.
+const TERMINAL_ONLY: [&str; 6] = ["tui", "redraw", "keybindings", "history", "answer", "help"];
+
+/// The engine leaves these to its clients.
+const OWN: [(&str, &str); 3] = [
+    (
+        "/compact",
+        "Compact the thread. You can add what the summary should keep.",
+    ),
+    ("/model", "Switch the model of this thread"),
+    (
+        "/thinking",
+        "Change how much the model thinks in this thread",
+    ),
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -28,7 +41,11 @@ pub fn entries(commands: &Value) -> Vec<Entry> {
             description: description.lines().next().unwrap_or_default().into(),
         })
     };
-    let mut entries: Vec<_> = commands.filter_map(entry).collect();
+    let own = OWN.map(|(text, description)| Entry {
+        text: text.into(),
+        description: description.into(),
+    });
+    let mut entries: Vec<_> = commands.filter_map(entry).chain(own).collect();
     entries.sort_by(|a, b| a.text.cmp(&b.text));
     entries
 }
@@ -82,10 +99,13 @@ mod tests {
             let found = matches(&entries, typed).into_iter();
             found.map(|entry| entry.text).collect()
         };
-        assert_eq!(find("/"), ["/diff", "/goal"]);
+        assert_eq!(
+            find("/"),
+            ["/compact", "/diff", "/goal", "/model", "/thinking"]
+        );
         assert_eq!(find("$"), ["$git", "$github", "$ulw-plan"]);
         assert_eq!(find("use $plan"), ["$ulw-plan"]);
-        assert_eq!(find("/G"), ["/goal"]);
+        assert_eq!(find("/GO"), ["/goal"]);
         assert_eq!(find("/ulw"), Vec::<String>::new());
         for typed in [
             "$git",

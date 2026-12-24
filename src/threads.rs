@@ -218,7 +218,7 @@ pub fn auto_compaction(session_id: &str) -> Result<Option<bool>> {
 }
 
 /// Replaces the file in one step, so a crash can't leave half of it.
-fn write_json(path: &Path, value: &Value) -> Result<()> {
+pub fn write_json(path: &Path, value: &Value) -> Result<()> {
     fs::create_dir_all(path.parent().context("the file has no folder")?)?;
     let new = path.with_extension("json.new");
     fs::write(&new, serde_json::to_vec_pretty(value)?)?;

@@ -178,6 +178,8 @@ impl Phase {
 
 #[derive(Default)]
 pub struct Transcript {
+    /// Where it says that the latest reply failed.
+    failed: Option<usize>,
     items: Vec<Item>,
     todos: Vec<Phase>,
     /// Items of the message being streamed, by content index.
@@ -205,6 +207,7 @@ impl Transcript {
 
     /// Shows a sent message right away instead of waiting for the engine.
     pub fn push_sent(&mut self, text: String, images: Vec<Arc<Image>>) {
+        self.failed = None;
         self.unconfirmed.push_back(text.clone());
         self.items.push(Item::User { text, images });
     }
@@ -297,6 +300,19 @@ impl Transcript {
         }
     }
 
+    /// Where the thread says that its latest reply failed.
+    pub fn failed(&self) -> Option<usize> {
+        self.failed
+    }
+
+    /// The last message you sent.
+    pub fn last_sent(&self) -> Option<&str> {
+        self.items.iter().rev().find_map(|item| match item {
+            Item::User { text, .. } if !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
     /// The first line of the last reply.
     pub fn last_reply(&self) -> Option<&str> {
         let reply = self.items.iter().rev().find_map(|item| match item {
@@ -312,7 +328,11 @@ impl Transcript {
 
     /// Puts earlier items in place of the [`Item::Older`] at the start.
     pub fn prepend(&mut self, older: Vec<Item>) {
-        let indexes = self.streaming.values_mut().chain(self.tools.values_mut());
+        let indexes = self
+            .streaming
+            .values_mut()
+            .chain(self.tools.values_mut())
+            .chain(&mut self.failed);
         for ix in indexes {
             *ix = *ix + older.len() - 1;
         }
@@ -406,8 +426,12 @@ impl Transcript {
 
     fn start_message(&mut self, message: &Value) {
         match message["role"].as_str() {
-            Some("assistant") => self.streaming.clear(),
+            Some("assistant") => {
+                self.failed = None;
+                self.streaming.clear();
+            }
             Some("user") => {
+                self.failed = None;
                 // A message that steers a running turn doesn't start a new one.
                 if self.turn.input == 0 {
                     self.turn_started = message["timestamp"].as_i64();
@@ -454,6 +478,7 @@ impl Transcript {
     /// Reconciles streamed text with the finished message, which is authoritative.
     fn finish_assistant(&mut self, message: &Value, finished_at: i64) -> Option<Changed> {
         let streamed = std::mem::take(&mut self.streaming);
+        self.failed = None;
         let mut change = None;
         for (index, block) in message["content"]
             .as_array()
@@ -483,6 +508,7 @@ impl Transcript {
                 let reason = message["errorMessage"]
                     .as_str()
                     .unwrap_or("The model request failed.");
+                self.failed = Some(self.items.len());
                 self.push_notice(reason, true);
             }
             Some("aborted") => self.push_notice("Stopped", false),
@@ -677,6 +703,27 @@ mod tests {
         thread.apply(&json!({"type": "tool_execution_end", "toolCallId": "t",
             "result": {"content": [image]}, "isError": false}));
         assert!(matches!(&thread.items()[1], Item::Tool { images, .. } if images.len() == 1));
+    }
+
+    #[test]
+    fn knows_whether_the_latest_reply_failed() {
+        let message = |id: &str, parent: Value, message: Value| json!({"type": "message", "id": id, "parentId": parent, "message": message});
+        let failure = json!({"role": "assistant", "content": [], "stopReason": "error",
+            "errorMessage": "No network"});
+        let user = json!({"role": "user", "content": "Hi"});
+        let mut entries = vec![
+            message("a", Value::Null, user.clone()),
+            message("b", json!("a"), failure),
+        ];
+        let mut thread = Transcript::from_entries(&entries, None);
+        assert_eq!(thread.failed(), Some(1));
+        assert_eq!(thread.last_sent(), Some("Hi"));
+        thread.prepend(vec![Item::user("Before")]);
+        let shown = thread.failed().map(|ix| &thread.items()[ix]);
+        assert!(matches!(shown, Some(Item::Notice { error: true, .. })));
+
+        entries.push(message("c", json!("b"), user));
+        assert_eq!(Transcript::from_entries(&entries, None).failed(), None);
     }
 
     #[test]
