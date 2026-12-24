@@ -38,11 +38,14 @@ pub enum Item {
         images: Vec<Arc<Image>>,
     },
     Assistant(String),
+    /// What the model thought before it went on.
+    Thinking(String),
     Tool {
         name: String,
         summary: String,
         output: String,
         patch: Option<Patch>,
+        images: Vec<Arc<Image>>,
         status: ToolStatus,
     },
     Notice {
@@ -429,17 +432,19 @@ impl Transcript {
     }
 
     fn stream(&mut self, event: &Value) -> Option<Changed> {
-        if event["type"] != "text_delta" {
-            return None;
-        }
+        let item = match event["type"].as_str()? {
+            "text_delta" => Item::Assistant,
+            "thinking_delta" => Item::Thinking,
+            _ => return None,
+        };
         let delta = event["delta"].as_str().filter(|delta| !delta.is_empty())?;
         let index = event["contentIndex"].as_u64()?;
         let Some(&ix) = self.streaming.get(&index) else {
             self.streaming.insert(index, self.items.len());
-            self.items.push(Item::Assistant(delta.into()));
+            self.items.push(item(delta.into()));
             return None;
         };
-        let Item::Assistant(text) = &mut self.items[ix] else {
+        let (Item::Assistant(text) | Item::Thinking(text)) = &mut self.items[ix] else {
             return None;
         };
         text.push_str(delta);
@@ -456,17 +461,21 @@ impl Transcript {
             .flatten()
             .enumerate()
         {
-            let Some(text) = block["text"].as_str().filter(|_| block["type"] == "text") else {
-                continue;
+            let (text, item) = match block["type"].as_str() {
+                Some("text") => (&block["text"], Item::Assistant as fn(String) -> Item),
+                // Some models keep their reasoning to themselves, and then this is empty.
+                Some("thinking") => (&block["thinking"], Item::Thinking as fn(String) -> Item),
+                _ => continue,
             };
+            let text = text.as_str().unwrap_or_default();
             match streamed.get(&(index as u64)) {
-                Some(&ix) if self.items[ix] != Item::Assistant(text.into()) => {
-                    self.items[ix] = Item::Assistant(text.into());
+                Some(&ix) if self.items[ix] != item(text.into()) => {
+                    self.items[ix] = item(text.into());
                     change = Some(Changed(ix));
                 }
                 Some(_) => {}
                 None if text.trim().is_empty() => {}
-                None => self.items.push(Item::Assistant(text.into())),
+                None => self.items.push(item(text.into())),
             }
         }
         match message["stopReason"].as_str() {
@@ -494,6 +503,7 @@ impl Transcript {
             summary: summarize(args),
             output: String::new(),
             patch: None,
+            images: Vec::new(),
             status: ToolStatus::Running,
         });
     }
@@ -506,6 +516,7 @@ impl Transcript {
         let Item::Tool {
             output,
             patch,
+            images,
             status,
             ..
         } = &mut self.items[ix]
@@ -514,6 +525,9 @@ impl Transcript {
         };
         *output = tail(&text_of(result));
         *patch = result["details"]["patch"].as_str().map(Patch::new);
+        *images = blocks(result, "image")
+            .filter_map(attachments::decode)
+            .collect();
         *status = if *is_error == true {
             ToolStatus::Failed
         } else {
@@ -645,6 +659,27 @@ mod tests {
     }
 
     #[test]
+    fn shows_reasoning_and_images_from_tools() {
+        let mut thread = Transcript::default();
+        let thinking = |text: &str| {
+            json!({"type": "message_update", "assistantMessageEvent":
+                {"type": "thinking_delta", "contentIndex": 0, "delta": text}})
+        };
+        thread.apply(&thinking("Let me"));
+        assert_eq!(thread.apply(&thinking(" look")), Some(Changed(0)));
+        thread.apply(&json!({"type": "message_end", "message": {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "Let me look"}, {"type": "thinking", "thinking": ""}]}}));
+        assert_eq!(thread.items(), [Item::Thinking("Let me look".into())]);
+
+        thread.apply(&json!({"type": "tool_execution_start", "toolCallId": "t",
+            "toolName": "read", "args": {}}));
+        let image = json!({"type": "image", "data": "iVBORw==", "mimeType": "image/png"});
+        thread.apply(&json!({"type": "tool_execution_end", "toolCallId": "t",
+            "result": {"content": [image]}, "isError": false}));
+        assert!(matches!(&thread.items()[1], Item::Tool { images, .. } if images.len() == 1));
+    }
+
+    #[test]
     fn hides_internal_messages() {
         let mut thread = Transcript::default();
         thread.apply(&json!({"type": "message_start", "message":
@@ -669,6 +704,7 @@ mod tests {
             summary: "ls".into(),
             output: "denied".into(),
             patch: None,
+            images: Vec::new(),
             status: ToolStatus::Failed,
         };
         let expected = [Item::user("list"), Item::Assistant("Sure".into()), tool];

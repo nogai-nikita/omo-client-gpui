@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::{
+    bundle,
     engine::{EngineConfig, Source},
     threads,
 };
@@ -120,6 +121,7 @@ fn attach(file: &Path, id: &str, own: &Path) -> Result<Option<Connection>> {
 pub fn update(program: &Path) -> Result<Option<String>> {
     let _installing = INSTALL.lock().unwrap();
     let output = Command::new(program)
+        .envs(bundle::environment().iter().cloned())
         .arg("update")
         .stdin(Stdio::null())
         .output()
@@ -195,6 +197,7 @@ fn own_socket() -> Result<PathBuf> {
 fn start_host(program: &Path, socket: &Path) -> Result<()> {
     let _installed = INSTALL.lock().unwrap();
     let output = Command::new(program)
+        .envs(bundle::environment().iter().cloned())
         .args(["host", "ensure", "--socket"])
         .arg(socket)
         .current_dir(agent_dir()?)
@@ -235,7 +238,8 @@ fn greet(stream: UnixStream) -> Result<(Connection, Value)> {
         &mut writer,
         json!({"type": "authenticate", "client_proof": proof}),
     )?;
-    let client = json!({"type": "set_client_info", "capabilities": ["question"]});
+    let client =
+        json!({"type": "set_client_info", "capabilities": ["question", "extension_events"]});
     call(&mut reader, &mut writer, client)?;
     let connection = Connection {
         reader,

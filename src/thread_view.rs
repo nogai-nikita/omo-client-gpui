@@ -14,7 +14,7 @@ use gpui_kit::{
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
     Subscription, Task, Window,
     component::{
-        ActiveTheme as _, Disableable as _, Theme,
+        ActiveTheme as _, Disableable as _, Sizable as _, Theme,
         button::{Button, ButtonVariants as _},
         diff::{Diff, DiffFile, DiffState},
         h_flex,
@@ -34,7 +34,9 @@ use serde_json::{Value, json};
 use crate::{
     attachments,
     engine::{Engine, EngineConfig, EngineEvent, Source},
+    goal::{self, Goal},
     reveal::Reveal,
+    subagents::{self, Subagent},
     threads,
     transcript::{Changed, Item, Patch, Task as Todo, TaskStatus, ToolStatus, Transcript},
     usage::{self, Level, Usage},
@@ -59,6 +61,8 @@ enum Request {
     Stats,
     Limits,
     Compact,
+    /// A command of the engine, like `/goal pause`.
+    Command,
     AutoCompaction(bool),
     Unload,
 }
@@ -130,7 +134,7 @@ pub struct ThreadView {
     reveals: HashMap<usize, Reveal>,
     revealing: bool,
     _revealing: Task<()>,
-    expanded_tools: HashSet<usize>,
+    expanded: HashSet<usize>,
     /// Parsed patches of expanded edits. None if a patch could not be parsed.
     diffs: HashMap<usize, Option<Entity<DiffState>>>,
     attachments: Vec<Arc<Image>>,
@@ -157,6 +161,12 @@ pub struct ThreadView {
     thinking: String,
     thinking_levels: Vec<String>,
     show_todos: bool,
+    subagents: Vec<Subagent>,
+    show_subagents: bool,
+    /// The subagent to choose when the engine asks which one to stop.
+    stopping: Option<String>,
+    goal: Option<Goal>,
+    show_goal: bool,
     session: SharedString,
     phase: Phase,
     busy: bool,
@@ -216,7 +226,7 @@ impl ThreadView {
             reveals: HashMap::new(),
             revealing: false,
             _revealing: Task::ready(()),
-            expanded_tools: HashSet::new(),
+            expanded: HashSet::new(),
             diffs: HashMap::new(),
             attachments: Vec::new(),
             file: None,
@@ -241,6 +251,11 @@ impl ThreadView {
             thinking: String::new(),
             thinking_levels: Vec::new(),
             show_todos: false,
+            subagents: Vec::new(),
+            show_subagents: false,
+            stopping: None,
+            goal: None,
+            show_goal: false,
             session: "Starting…".into(),
             phase: Phase::Opening,
             busy: false,
@@ -331,7 +346,86 @@ impl ThreadView {
         }
         self.request_stats();
         self.request(json!({"type": "get_subscription_limits"}), Request::Limits);
+        self.load_subagents(cx);
         cx.notify();
+    }
+
+    fn load_subagents(&mut self, cx: &mut Context<Self>) {
+        self.subagents.clear();
+        let Some(EngineConfig {
+            source: Source::Session { id, .. },
+            ..
+        }) = self.config.clone()
+        else {
+            return;
+        };
+        let reading = cx.background_spawn(async move { subagents::stored(&id) });
+        cx.spawn(async move |this, cx| {
+            let stored = reading.await;
+            // Fails only if the window closed meanwhile.
+            let _ = this.update(cx, |this, cx| {
+                match stored {
+                    Ok(stored) => {
+                        // What the engine reported meanwhile is newer.
+                        let known = |task: &&Value| {
+                            this.subagents
+                                .iter()
+                                .any(|agent| task["task_id"] == *agent.id)
+                        };
+                        let new: Vec<_> = stored.iter().filter(|task| !known(task)).collect();
+                        subagents::update(&mut this.subagents, new);
+                    }
+                    Err(error) => this.change(cx, |this| {
+                        let text = format!("Could not list the subagents: {error:#}");
+                        this.transcript.push_notice(text, true);
+                        Vec::new()
+                    }),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn read_goal(&mut self) {
+        let (Some(file), Some(id)) = (&self.file, &self.session_id) else {
+            return;
+        };
+        match goal::read(file, id) {
+            Ok(goal) => self.goal = goal,
+            Err(error) => self
+                .transcript
+                .push_notice(format!("Could not read the goal: {error:#}"), true),
+        }
+    }
+
+    fn run_command(&mut self, command: &str, cx: &mut Context<Self>) {
+        self.request(
+            json!({"type": "prompt", "message": command}),
+            Request::Command,
+        );
+        cx.notify();
+    }
+
+    /// The answer if the engine asks which subagent to stop, and then whether to.
+    fn confirm_stop(&self, record: &Value) -> Option<Value> {
+        let id = self.stopping.as_ref()?;
+        let names = |text: &Value| text.as_str().is_some_and(|text| text.contains(id));
+        match record["method"].as_str()? {
+            "select" => {
+                let mut options = record["options"].as_array()?.iter();
+                Some(json!({"value": options.find(|option| names(option))?}))
+            }
+            "confirm" if names(&record["message"]) || names(&record["title"]) => {
+                Some(json!({"confirmed": true}))
+            }
+            _ => None,
+        }
+    }
+
+    fn stop_subagent(&mut self, id: String, cx: &mut Context<Self>) {
+        self.stopping = Some(id);
+        self.run_command("/task-kill", cx);
     }
 
     fn request_thinking_levels(&mut self) {
@@ -426,7 +520,7 @@ impl ThreadView {
             self.transcript = transcript;
             self.markdown.clear();
             self.reveals.clear();
-            self.expanded_tools.clear();
+            self.expanded.clear();
             self.diffs.clear();
             let count = self.transcript.items().len();
             self.scroller.update(cx, |scroller, cx| {
@@ -498,7 +592,7 @@ impl ThreadView {
             .drain()
             .map(|(ix, reveal)| (moved(ix), reveal))
             .collect();
-        self.expanded_tools = self.expanded_tools.drain().map(moved).collect();
+        self.expanded = self.expanded.drain().map(moved).collect();
         self.scroller.update(cx, |scroller, cx| {
             // In two steps, so the message being read stays where it is.
             scroller.prepend(count, cx);
@@ -699,6 +793,10 @@ impl ThreadView {
                 self.dialogs.retain(|dialog| *request != *dialog.request);
             }
             "subscription_limits" => self.usage.update_account(record),
+            "extension_event" if record["name"] == "omo.task.updated" => {
+                let tasks = record["data"]["tasks"].as_array().into_iter().flatten();
+                subagents::update(&mut self.subagents, tasks);
+            }
             "compaction_start" => self.compacting = true,
             "compaction_end" => self.finish_compaction(record),
             "session_parked" => self.closed = true,
@@ -764,6 +862,10 @@ impl ThreadView {
                 Request::Stats => "Could not read the statistics",
                 Request::Limits => "Could not read the subscription limits",
                 Request::Compact => "Could not compact",
+                Request::Command => {
+                    self.stopping = None;
+                    "The engine refused the command"
+                }
                 Request::AutoCompaction(_) => "Could not change automatic compaction",
                 Request::Unload => {
                     self.kept = true;
@@ -798,12 +900,14 @@ impl ThreadView {
                     }
                 }
                 self.apply_auto_compaction();
+                self.read_goal();
             }
             Request::Prompt(_) => {
                 self.unlisted = false;
                 self.events
                     .extend(self.session_id.clone().map(ThreadEvent::Used));
             }
+            Request::Command => self.stopping = None,
             Request::Stats => self.usage.set_stats(data),
             Request::Limits => self.usage.set_accounts(&data["accounts"]),
             Request::AutoCompaction(on) => self.auto_compaction = on,
@@ -916,8 +1020,21 @@ impl ThreadView {
             return;
         }
         let text = |key: &str| record[key].as_str().unwrap_or_default().to_string();
+        if let Some(answer) = self.confirm_stop(record)
+            && let Some(engine) = &self.engine
+        {
+            engine.answer(&text("id"), answer);
+            return;
+        }
         let cancel = || ("Cancel".into(), json!({"cancelled": true}));
         let choices = match record["method"].as_str() {
+            Some("setStatus") => {
+                // The engine sends this whenever the goal changes.
+                if record["statusKey"] == "goal" {
+                    self.read_goal();
+                }
+                return;
+            }
             Some("notify") => {
                 let error = record["notifyType"] == "error";
                 self.transcript.push_notice(text("message"), error);
@@ -1140,6 +1257,131 @@ impl ThreadView {
         Some(v_flex().gap_2().px_1().text_sm().child(line).children(list))
     }
 
+    fn render_subagents(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.subagents.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let running = self.subagents.iter().filter(|agent| agent.running).count();
+        let summary = match running {
+            0 => format!("{} finished", self.subagents.len()),
+            _ => format!("{running} running"),
+        };
+        let latest = self.subagents.first().filter(|agent| agent.running);
+        let line = h_flex()
+            .id("subagents")
+            .gap_2()
+            .cursor_pointer()
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(muted)
+                    .child(format!("Subagents: {summary}")),
+            )
+            .children(latest.map(|agent| div().min_w_0().truncate().child(agent.title.clone())))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_subagents = !this.show_subagents;
+                cx.notify();
+            }));
+        let ready = self.phase == Phase::Ready;
+        let list = self.show_subagents.then(|| {
+            let rows = self.subagents.iter().enumerate().map(|(ix, agent)| {
+                let id = agent.id.clone();
+                h_flex()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .child(div().truncate().child(agent.title.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if agent.failed { danger } else { muted })
+                                    .child(agent.details.clone()),
+                            ),
+                    )
+                    .children(agent.running.then(|| {
+                        Button::new(("stop-subagent", ix))
+                            .small()
+                            .outline()
+                            .label("Stop")
+                            .disabled(!ready || self.stopping.is_some())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.stop_subagent(id.clone(), cx);
+                            }))
+                    }))
+            });
+            v_flex()
+                .id("subagent-list")
+                .max_h(px(240.))
+                .overflow_y_scroll()
+                .gap_2()
+                .children(rows)
+        });
+        Some(v_flex().gap_2().px_1().text_sm().child(line).children(list))
+    }
+
+    fn render_goal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let goal = self.goal.as_ref()?;
+        let muted = cx.theme().muted_foreground;
+        let (label, command) = if goal.active {
+            ("Pause", "/goal pause")
+        } else {
+            ("Resume", "/goal resume")
+        };
+        let ready = self.phase == Phase::Ready;
+        let button = |id, label, command: &'static str, cx: &mut Context<Self>| {
+            Button::new(id)
+                .small()
+                .outline()
+                .label(label)
+                .disabled(!ready)
+                .on_click(cx.listener(move |this, _, _, cx| this.run_command(command, cx)))
+        };
+        let text = div().min_w_0().flex_1();
+        let text = if self.show_goal {
+            text.child(
+                div()
+                    .id("goal-text")
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .child(goal.objective.clone()),
+            )
+        } else {
+            let line = goal.objective.lines().next().unwrap_or_default();
+            text.truncate().child(line.to_string())
+        };
+        let row = h_flex()
+            .gap_2()
+            .px_1()
+            .text_sm()
+            .child(
+                h_flex()
+                    .id("goal")
+                    .min_w_0()
+                    .flex_1()
+                    .items_start()
+                    .gap_2()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(muted)
+                            .child(format!("Goal ({})", goal.status)),
+                    )
+                    .child(text)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_goal = !this.show_goal;
+                        cx.notify();
+                    })),
+            )
+            .child(button("goal-switch", label, command, cx))
+            .child(button("goal-clear", "Clear", "/goal clear", cx));
+        Some(row)
+    }
+
     fn render_model(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (view, models, current) = (cx.entity(), self.models.clone(), self.session.clone());
         Button::new("model")
@@ -1247,11 +1489,22 @@ impl ThreadView {
         self.revealing
     }
 
+    /// Shows or hides the details of an item.
+    fn toggle(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if !self.expanded.remove(&ix) {
+            self.expanded.insert(ix);
+        }
+        self.scroller.update(cx, |scroller, cx| {
+            scroller.remeasure_items(ix..ix + 1, cx);
+        });
+        cx.notify();
+    }
+
     fn render_item(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         if matches!(self.transcript.items()[ix], Item::Older(_)) {
             self.load_older(cx);
         }
-        if self.expanded_tools.contains(&ix)
+        if self.expanded.contains(&ix)
             && let Item::Tool {
                 patch: Some(patch), ..
             } = &self.transcript.items()[ix]
@@ -1308,11 +1561,44 @@ impl ThreadView {
                 row.child(TextView::new(state).selectable(true).stream_fade(true))
                     .into_any_element()
             }
+            Item::Thinking(text) => {
+                let expanded = self.expanded.contains(&ix);
+                let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+                // While the model thinks, its latest line says the most.
+                let line = if self.transcript.streaming().contains(&ix) {
+                    lines.next_back()
+                } else {
+                    lines.next()
+                };
+                let line = line.unwrap_or_default().to_string();
+                row.text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        h_flex()
+                            .id(("thinking-text", ix))
+                            .gap_2()
+                            .cursor_pointer()
+                            .child(div().flex_none().child(if expanded { "▾" } else { "▸" }))
+                            .child(div().flex_none().child("Thinking"))
+                            .children((!expanded).then(|| div().min_w_0().truncate().child(line)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx))),
+                    )
+                    .children(expanded.then(|| {
+                        div()
+                            .mt_1()
+                            .pl_3()
+                            .border_l_2()
+                            .border_color(theme.border)
+                            .child(text.trim().to_string())
+                    }))
+                    .into_any_element()
+            }
             Item::Tool {
                 name,
                 summary,
                 output,
                 patch,
+                images,
                 status,
             } => {
                 let mark = match status {
@@ -1320,7 +1606,7 @@ impl ThreadView {
                     ToolStatus::Done => "✓",
                     ToolStatus::Failed => "✗",
                 };
-                let expanded = self.expanded_tools.contains(&ix);
+                let expanded = self.expanded.contains(&ix);
                 let diff = self.diffs.get(&ix).cloned().flatten();
                 let show_output = expanded && diff.is_none() && !output.is_empty();
                 row.text_sm()
@@ -1343,16 +1629,22 @@ impl ThreadView {
                                     .flex_none()
                                     .child(format!("+{} −{}", patch.added, patch.removed))
                             }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.expanded_tools.remove(&ix) {
-                                    this.expanded_tools.insert(ix);
-                                }
-                                this.scroller.update(cx, |scroller, cx| {
-                                    scroller.remeasure_items(ix..ix + 1, cx);
-                                });
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx))),
                     )
+                    .children((!images.is_empty()).then(|| {
+                        // A fixed size, so nothing jumps when an image finishes decoding.
+                        let (width, height) = if expanded { (720., 540.) } else { (320., 200.) };
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .mt_2()
+                            .children(images.iter().map(|image| {
+                                img(image.clone())
+                                    .w(px(width))
+                                    .h(px(height))
+                                    .object_fit(ObjectFit::Contain)
+                            }))
+                    }))
                     .children(
                         diff.filter(|_| expanded)
                             .zip(patch.as_ref())
@@ -1660,6 +1952,8 @@ impl Render for ThreadView {
                 v_flex()
                     .p_4()
                     .gap_2()
+                    .children(self.render_goal(cx))
+                    .children(self.render_subagents(cx))
                     .children(self.render_todos(cx))
                     .children(self.show_usage.then(|| self.render_usage(cx)))
                     .children(
@@ -1895,6 +2189,35 @@ mod tests {
             receive(json!({"type": "question_resolved", "requestId": "r"}), cx);
             assert!(view.read(cx).dialogs.is_empty());
         });
+
+        act(&|_, cx| {
+            let tasks = json!([{"task_id": "st_1", "status": "running", "task_summary": "Look"}]);
+            receive(
+                json!({"type": "extension_event", "name": "omo.task.updated",
+                "data": {"tasks": tasks}}),
+                cx,
+            );
+        });
+        act(&|_, cx| view.update(cx, |view, _| view.show_subagents = true));
+        act(&|window, cx| window.click(("stop-subagent", 0_usize), cx));
+        assert_eq!(next()["message"], "/task-kill");
+        act(&|_, cx| {
+            receive(
+                json!({"type": "extension_ui_request", "id": "k", "method": "select",
+                "title": "Cancel which task?", "options": ["Other (st_2)", "Look (st_1) running"]}),
+                cx,
+            );
+            assert!(view.read(cx).dialogs.is_empty());
+        });
+        assert_eq!(next()["value"], "Look (st_1) running");
+        act(&|_, cx| {
+            receive(
+                json!({"type": "extension_ui_request", "id": "l", "method": "confirm",
+                "title": "Cancel task", "message": "Cancel st_1?"}),
+                cx,
+            );
+        });
+        assert_eq!(next()["confirmed"], true);
 
         act(&|window, cx| window.click("context", cx));
         act(&|window, cx| {

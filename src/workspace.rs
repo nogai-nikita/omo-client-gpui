@@ -7,9 +7,10 @@ use std::{
 };
 
 use gpui_kit::{
-    Anchor, AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, actions,
+    Anchor, AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification,
+    Task, Window, actions,
     component::{
         ActiveTheme as _, Sizable as _,
         button::Button,
@@ -24,6 +25,7 @@ use gpui_kit::{
 };
 
 use crate::{
+    bundle,
     engine::{self, EngineConfig, Source},
     host, notify,
     thread_view::{ThreadEvent, ThreadView},
@@ -52,6 +54,9 @@ pub struct Workspace {
     unread: HashSet<String>,
     /// The window is in front.
     active: bool,
+    window: AnyWindowHandle,
+    /// A thread from a notification that isn't in the list yet.
+    wanted: Option<String>,
     projects: Vec<(String, PathBuf)>,
     list_error: Option<SharedString>,
     /// News about omo or a problem with saving, and whether it is an error.
@@ -84,6 +89,8 @@ impl Workspace {
             search,
             unread: HashSet::new(),
             active: window.is_window_active(),
+            window: window.window_handle(),
+            wanted: None,
             projects: Vec::new(),
             list_error: None,
             notice: None,
@@ -94,13 +101,22 @@ impl Workspace {
             _activation: cx.observe_window_activation(window, |this, window, cx| {
                 this.active = window.is_window_active();
                 if this.active {
-                    if let Some(id) = &this.selected {
-                        this.unread.remove(id);
+                    if let Some(id) = this.selected.clone() {
+                        this.mark_read(&id, cx);
                     }
                     this.refresh(cx);
                 }
             }),
         };
+        let (view, handle) = (cx.weak_entity(), this.window);
+        cx.on_system_notification_response(move |response, cx| {
+            cx.activate(true);
+            // Both fail only if the window closed meanwhile.
+            let _ = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                let _ = view.update(cx, |this, cx| this.open(response.tag.into(), window, cx));
+            });
+        });
         this.refresh(cx);
         if let Some(config) = start {
             this.start(config, window, cx);
@@ -147,6 +163,15 @@ impl Workspace {
                     }
                     Err(error) => this.list_error = Some(format!("{error:#}").into()),
                 }
+                if let Some(id) = this.wanted.take() {
+                    let (view, window) = (cx.entity(), this.window);
+                    cx.defer(move |cx| {
+                        // Fails only if the window closed meanwhile.
+                        let _ = window.update(cx, |_, window, cx| {
+                            view.update(cx, |this, cx| this.open(id, window, cx));
+                        });
+                    });
+                }
                 cx.notify();
             });
         });
@@ -189,7 +214,16 @@ impl Workspace {
         let thread = self.threads.iter().find(|thread| thread.session_id == id);
         let title = thread.map_or("omo".into(), |thread| thread.title.clone());
         let text: String = text.chars().take(200).collect();
-        self.unread.insert(id);
+        self.unread.insert(id.clone());
+        if bundle::is_app() {
+            cx.show_system_notification(SystemNotification {
+                tag: id.into(),
+                title: title.into(),
+                body: text.into(),
+                actions: Vec::new(),
+            });
+            return;
+        }
         let showing = cx.background_spawn(async move { notify::show(&title, &text) });
         cx.spawn(async move |this, cx| {
             if let Err(error) = showing.await {
@@ -202,6 +236,22 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    /// Shows the thread of a notification.
+    fn open(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        match self.threads.iter().find(|thread| thread.session_id == id) {
+            Some(thread) => self.select(thread.clone(), window, cx),
+            // The notification started the app, and the list isn't read yet.
+            None if self.threads.is_empty() => self.wanted = Some(id),
+            None => {}
+        }
+    }
+
+    fn mark_read(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.unread.remove(id) && bundle::is_app() {
+            cx.dismiss_system_notification(id).detach();
+        }
     }
 
     fn set_done(&mut self, session_id: &str, done: bool, cx: &mut Context<Self>) {
@@ -342,7 +392,7 @@ impl Workspace {
             }
         };
         self.selected = Some(thread.session_id.clone());
-        self.unread.remove(&thread.session_id);
+        self.mark_read(&thread.session_id, cx);
         let config = EngineConfig {
             program: engine::default_program(),
             cwd: thread.cwd,

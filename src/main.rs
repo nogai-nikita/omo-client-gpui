@@ -1,8 +1,11 @@
 mod attachments;
+mod bundle;
 mod engine;
+mod goal;
 mod host;
 mod notify;
 mod reveal;
+mod subagents;
 mod thread_view;
 mod threads;
 mod transcript;

@@ -1,4 +1,4 @@
-//! Notifications in macOS.
+//! Notifications in macOS when this runs from a terminal.
 
 use std::process::{Command, Stdio};
 

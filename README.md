@@ -10,7 +10,19 @@ A small native client for the [omo](https://github.com/code-yeongyu/oh-my-openag
 
 If you've used the OmO app, the client takes thread titles, approval modes, and archived threads from its data in `~/.omo/desktop`.
 
-## Run
+## Install
+
+To install the client as a Mac app, run this command:
+
+```sh
+./install.sh
+```
+
+The script builds the client, puts **omo client** in `/Applications`, and opens it. To update the app, run `git pull && ./install.sh`. The app restarts, but your threads keep working in the engine. A message that you typed but didn't send is lost.
+
+The first time, the script creates a certificate that signs the app on this Mac only. The certificate stays the same, so macOS keeps the app's permissions after an update. It's in a keychain of its own, in `~/Library/Application Support/omo-client-gpui/signing`.
+
+## Run without installing
 
 ```sh
 cargo run --release
@@ -39,15 +51,23 @@ To see how full the context is, look next to the model name. Select it to compac
 
 To change how much the model thinks, select **Thinking** next to the model name. This changes only the current thread.
 
-While the agent has open to-dos, its progress appears above the message box. Select it to see the whole list.
+If a thread finishes or needs an answer while you're in another thread or app, the client shows a notification, and the thread's title turns bold. After you quit the client, you don't get notifications. To open the thread, select its notification. The first time, macOS asks you to allow notifications from **omo client**.
 
-If a thread finishes or needs an answer while you're in another thread or app, the client shows a notification, and the thread's title turns bold. After you quit the client, you don't get notifications. The first time, macOS might ask you to allow notifications from **Script Editor**, because the client uses its `osascript` tool to show them.
+If you run the client with `cargo run`, selecting a notification doesn't open the thread, and macOS might list the notifications under **Script Editor**.
 
 To mark a thread as done, hold the pointer over it in the list, and then select **Done**. Done threads move to the end of the list. To bring one back, send it a message or select **Reopen**. Threads that you marked as done in the OmO app, or that it marked after a few days without activity, are done here too. The OmO app doesn't see what you mark here.
 
 To search, press Command+F. The search covers titles, projects, and messages, including those of done threads, but not tool output.
 
 To start a new thread, select **New thread**, and then select a project or folder. The thread joins the list when you send its first message.
+
+To read what the model thought, select **Thinking** in the thread. To enlarge an image from a tool, select the tool.
+
+Above the message box, you see what the agent works on:
+
+- **Goal**: what the agent works toward on its own. You can pause, resume, or clear it. To set a goal, send `/goal` and the goal.
+- **Subagents**: the agents that this agent started. Select the line to see each one and to stop it.
+- **To-do**: the agent's open tasks. Select the line to see the whole list.
 
 To attach images, paste them, drop them on the window, or select **Attach**. A message can hold up to 11 MB of PNG, JPEG, GIF, and WebP images.
 
