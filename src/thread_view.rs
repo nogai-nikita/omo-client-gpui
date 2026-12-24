@@ -28,7 +28,7 @@ use gpui_kit::{
     },
     div, img,
     prelude::FluentBuilder as _,
-    px, relative,
+    px,
 };
 use serde_json::{Value, json};
 
@@ -37,6 +37,7 @@ use crate::{
     attachments::{self, Attachment},
     background::{self, Job, Kind},
     engine::{Engine, EngineConfig, EngineEvent, Source},
+    folder::{self, Git},
     goal::{self, Goal},
     menu::Menu,
     picker::{self, Entry},
@@ -47,6 +48,13 @@ use crate::{
     transcript::{Changed, Item, Patch, Task as Todo, TaskStatus, ToolStatus, Transcript},
     usage::{self, Level, Usage},
 };
+
+mod panel;
+
+pub use panel::load as load_panel;
+
+/// The width of the messages and the message box, so that lines stay easy to read.
+const READING_WIDTH: Pixels = px(860.);
 
 /// Often enough to look continuous, because each bit also fades in.
 const REVEAL_INTERVAL: Duration = Duration::from_millis(30);
@@ -165,7 +173,11 @@ pub struct ThreadView {
     dialogs: VecDeque<Dialog>,
     input: Entity<TextareaState>,
     usage: Usage,
-    show_usage: bool,
+    /// Shows the panel over the thread, because the window is too narrow for both.
+    peeking: bool,
+    /// What git says about the thread's folder.
+    git: Option<Git>,
+    _git: Task<()>,
     /// What a summary should keep.
     compact_input: Entity<TextareaState>,
     compacting: bool,
@@ -185,7 +197,6 @@ pub struct ThreadView {
     goal: Option<Goal>,
     show_goal: bool,
     jobs: Vec<Job>,
-    show_jobs: bool,
     problems: Vec<Problem>,
     /// The accounts that made the latest reply fail.
     failure: Vec<Problem>,
@@ -278,11 +289,13 @@ impl ThreadView {
             dialogs: VecDeque::new(),
             input,
             usage: Usage::default(),
-            show_usage: false,
+            peeking: false,
+            git: None,
+            _git: Task::ready(()),
             compact_input: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(1, 4)
-                    .placeholder("What should the summary keep? (optional)")
+                    .placeholder("What to keep (optional)")
             }),
             compacting: false,
             auto_compaction: true,
@@ -298,7 +311,6 @@ impl ThreadView {
             goal: None,
             show_goal: false,
             jobs: Vec::new(),
-            show_jobs: false,
             problems: Vec::new(),
             failure: Vec::new(),
             signing_in: None,
@@ -399,6 +411,7 @@ impl ThreadView {
         self.request(json!({"type": "get_commands"}), Request::Commands);
         self.request_accounts();
         self.load_subagents(cx);
+        self.read_git(cx);
         cx.notify();
     }
 
@@ -899,8 +912,12 @@ impl ThreadView {
         cx.notify();
     }
 
-    pub fn stop_if_busy(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+    /// What Escape does if no menu or list is open.
+    pub fn escape(&mut self, cx: &mut Context<Self>) {
+        if self.peeking {
+            self.peeking = false;
+            cx.notify();
+        } else if self.busy {
             self.stop(cx);
         }
     }
@@ -1065,6 +1082,10 @@ impl ThreadView {
     }
 
     fn receive(&mut self, batch: Vec<EngineEvent>, cx: &mut Context<Self>) {
+        let turned = |event: &EngineEvent| matches!(event, EngineEvent::Record(record) if record["type"] == "turn_end");
+        if batch.iter().any(turned) {
+            self.read_git(cx);
+        }
         let mut events = Vec::new();
         for event in batch {
             if let EngineEvent::Record(record) = &event
@@ -1624,183 +1645,6 @@ impl ThreadView {
         );
     }
 
-    /// The agent's to-do list, while something on it is open.
-    fn render_todos(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let phases = self.transcript.todos();
-        let tasks = || phases.iter().flat_map(|phase| &phase.tasks);
-        let count = |status| tasks().filter(|task| task.status == status).count();
-        let find = |status| tasks().find(|task| task.status == status);
-        let next = find(TaskStatus::Current).or_else(|| find(TaskStatus::Pending))?;
-        let (done, total) = (
-            count(TaskStatus::Done),
-            tasks().count() - count(TaskStatus::Dropped),
-        );
-        let theme = cx.theme();
-        let (muted, foreground) = (theme.muted_foreground, theme.foreground);
-        let row = |task: &Todo| {
-            let (mark, color) = match task.status {
-                TaskStatus::Done => ("✓", muted),
-                TaskStatus::Current => ("→", foreground),
-                TaskStatus::Pending => ("○", muted),
-                TaskStatus::Dropped => ("–", muted),
-            };
-            h_flex()
-                .gap_2()
-                .text_color(color)
-                .child(div().w(px(14.)).flex_none().child(mark))
-                .child(div().min_w_0().flex_1().child(task.text.clone()))
-        };
-        let list = self.show_todos.then(|| {
-            v_flex()
-                .id("todo-list")
-                .max_h(px(240.))
-                .overflow_y_scroll()
-                .gap_1()
-                .children(phases.iter().map(|phase| {
-                    v_flex()
-                        .gap_1()
-                        .pb_1()
-                        .child(div().text_xs().text_color(muted).child(phase.name.clone()))
-                        .children(phase.tasks.iter().map(row))
-                }))
-        });
-        let line = h_flex()
-            .id("todos")
-            .gap_2()
-            .cursor_pointer()
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(muted)
-                    .child(format!("To-do {done}/{total}")),
-            )
-            .child(div().min_w_0().truncate().child(next.text.clone()))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.show_todos = !this.show_todos;
-                cx.notify();
-            }));
-        Some(v_flex().gap_2().px_1().text_sm().child(line).children(list))
-    }
-
-    fn render_subagents(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        if self.subagents.is_empty() {
-            return None;
-        }
-        let theme = cx.theme();
-        let (muted, danger) = (theme.muted_foreground, theme.danger);
-        let running = self.subagents.iter().filter(|agent| agent.running).count();
-        let summary = match running {
-            0 => format!("{} finished", self.subagents.len()),
-            _ => format!("{running} running"),
-        };
-        let latest = self.subagents.first().filter(|agent| agent.running);
-        let line = h_flex()
-            .id("subagents")
-            .gap_2()
-            .cursor_pointer()
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(muted)
-                    .child(format!("Subagents: {summary}")),
-            )
-            .children(latest.map(|agent| div().min_w_0().truncate().child(agent.title.clone())))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.show_subagents = !this.show_subagents;
-                cx.notify();
-            }));
-        let ready = self.phase == Phase::Ready;
-        let list = self.show_subagents.then(|| {
-            let rows = self.subagents.iter().enumerate().map(|(ix, agent)| {
-                let id = agent.id.clone();
-                h_flex()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .child(div().truncate().child(agent.title.clone()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if agent.failed { danger } else { muted })
-                                    .child(agent.details.clone()),
-                            ),
-                    )
-                    .children(agent.running.then(|| {
-                        Button::new(("stop-subagent", ix))
-                            .small()
-                            .outline()
-                            .label("Stop")
-                            .disabled(!ready || self.stopping.is_some())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.stop_subagent(id.clone(), cx);
-                            }))
-                    }))
-            });
-            v_flex()
-                .id("subagent-list")
-                .max_h(px(240.))
-                .overflow_y_scroll()
-                .gap_2()
-                .children(rows)
-        });
-        Some(v_flex().gap_2().px_1().text_sm().child(line).children(list))
-    }
-
-    fn render_jobs(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let first = self.jobs.first()?;
-        let muted = cx.theme().muted_foreground;
-        let line = h_flex()
-            .id("jobs")
-            .gap_2()
-            .cursor_pointer()
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(muted)
-                    .child(format!("In the background: {}", self.jobs.len())),
-            )
-            .child(div().min_w_0().truncate().child(first.title.clone()))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.show_jobs = !this.show_jobs;
-                cx.notify();
-            }));
-        let ready = self.phase == Phase::Ready;
-        let list = self.show_jobs.then(|| {
-            let rows = self.jobs.iter().enumerate().map(|(ix, job)| {
-                let alone = self.stops_alone(job);
-                let stopped = job.clone();
-                h_flex()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .child(div().truncate().child(job.title.clone()))
-                            .child(div().text_xs().text_color(muted).child(job.details())),
-                    )
-                    .child(
-                        Button::new(("stop-job", ix))
-                            .small()
-                            .outline()
-                            .label(if alone { "Stop" } else { "Ask to stop" })
-                            .disabled(!ready)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.stop_job(&stopped, cx);
-                            })),
-                    )
-            });
-            v_flex()
-                .id("job-list")
-                .max_h(px(240.))
-                .overflow_y_scroll()
-                .gap_2()
-                .children(rows)
-        });
-        Some(v_flex().gap_2().px_1().text_sm().child(line).children(list))
-    }
-
     /// The sign-in that runs, or the accounts that keep this thread's model from answering.
     fn render_accounts(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let ready = self.phase == Phase::Ready;
@@ -1895,65 +1739,6 @@ impl ThreadView {
                 .text_sm()
                 .children(rows.collect::<Vec<_>>()),
         )
-    }
-
-    fn render_goal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let goal = self.goal.as_ref()?;
-        let muted = cx.theme().muted_foreground;
-        let (label, command) = if goal.active {
-            ("Pause", "/goal pause")
-        } else {
-            ("Resume", "/goal resume")
-        };
-        let ready = self.phase == Phase::Ready;
-        let button = |id, label, command: &'static str, cx: &mut Context<Self>| {
-            Button::new(id)
-                .small()
-                .outline()
-                .label(label)
-                .disabled(!ready)
-                .on_click(cx.listener(move |this, _, _, cx| this.run_command(command, cx)))
-        };
-        let text = div().min_w_0().flex_1();
-        let text = if self.show_goal {
-            text.child(
-                div()
-                    .id("goal-text")
-                    .max_h(px(240.))
-                    .overflow_y_scroll()
-                    .child(goal.objective.clone()),
-            )
-        } else {
-            let line = goal.objective.lines().next().unwrap_or_default();
-            text.truncate().child(line.to_string())
-        };
-        let row = h_flex()
-            .gap_2()
-            .px_1()
-            .text_sm()
-            .child(
-                h_flex()
-                    .id("goal")
-                    .min_w_0()
-                    .flex_1()
-                    .items_start()
-                    .gap_2()
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(muted)
-                            .child(format!("Goal ({})", goal.status)),
-                    )
-                    .child(text)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_goal = !this.show_goal;
-                        cx.notify();
-                    })),
-            )
-            .child(button("goal-switch", label, command, cx))
-            .child(button("goal-clear", "Clear", "/goal clear", cx));
-        Some(row)
     }
 
     fn render_model(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2115,7 +1900,7 @@ impl ThreadView {
             });
         }
         let theme = cx.theme();
-        let row = div().w_full().px_5().py_2();
+        let row = div().w_full().px_5().py_1();
         match &self.transcript.items()[ix] {
             Item::Older(_) => row
                 .text_sm()
@@ -2123,6 +1908,8 @@ impl ThreadView {
                 .child("Loading older messages…")
                 .into_any_element(),
             Item::User { text, images } => row
+                .pt_4()
+                .pb_2()
                 .flex()
                 .flex_col()
                 .items_end()
@@ -2166,7 +1953,9 @@ impl ThreadView {
                     .tooltip("Copy the reply")
                     .value(text.clone());
                 row.group("reply")
-                    .pb_0()
+                    .relative()
+                    // Leaves room for the button, so it never covers text.
+                    .pr(px(48.))
                     .child(
                         TextView::new(state)
                             .selectable(true)
@@ -2176,13 +1965,7 @@ impl ThreadView {
                                 hidden(copy.value(code.code()))
                             }),
                     )
-                    // It keeps its space, so nothing moves when it appears.
-                    .child(
-                        h_flex()
-                            .h(px(20.))
-                            .justify_end()
-                            .children(done.then(|| hidden(copy))),
-                    )
+                    .children(done.then(|| div().absolute().top_0().right_4().child(hidden(copy))))
                     .into_any_element()
             }
             Item::Thinking(text) => {
@@ -2387,111 +2170,6 @@ impl ThreadView {
             )
     }
 
-    fn render_context(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let color = match self.usage.level() {
-            Level::Normal => theme.muted_foreground,
-            Level::High => theme.warning,
-            Level::Critical => theme.danger,
-        };
-        Button::new("context")
-            .ghost()
-            .child(div().text_color(color).child(self.usage.context()))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.show_usage = !this.show_usage;
-                cx.notify();
-            }))
-    }
-
-    fn render_usage(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let color = match self.usage.level() {
-            Level::Normal => theme.primary,
-            Level::High => theme.warning,
-            Level::Critical => theme.danger,
-        };
-        let filled = (self.usage.percent().unwrap_or_default() / 100.).clamp(0., 1.);
-        let ready = self.phase == Phase::Ready;
-        v_flex()
-            .gap_3()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(theme.border)
-            .text_sm()
-            .child(format!("Context: {}", self.usage.context()))
-            .child(
-                div()
-                    .h(px(6.))
-                    .w_full()
-                    .rounded_full()
-                    .bg(theme.muted)
-                    .child(
-                        div()
-                            .h_full()
-                            .rounded_full()
-                            .bg(color)
-                            .w(relative(filled as f32)),
-                    ),
-            )
-            .child(Textarea::new(&self.compact_input))
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(
-                        Button::new("compact")
-                            .primary()
-                            .label("Compact now")
-                            .disabled(!ready || self.busy || self.compacting)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let keep = this.compact_input.read(cx).value().to_string();
-                                this.compact(keep.trim(), cx);
-                                this.show_usage = false;
-                                this.compact_input
-                                    .update(cx, |input, cx| input.set_value("", window, cx));
-                            })),
-                    )
-                    .child(
-                        Switch::new("auto-compaction")
-                            .checked(self.auto_compaction)
-                            .label("Compact automatically in this thread")
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                this.set_auto_compaction(*on, cx)
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .children(
-                        accounts::PROVIDERS
-                            .iter()
-                            .enumerate()
-                            .map(|(ix, provider)| {
-                                Button::new(("sign-in", ix))
-                                    .small()
-                                    .outline()
-                                    .label(format!("Sign in to {}", usage::provider_name(provider)))
-                                    .disabled(!ready || self.signing_in.is_some())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.sign_in(provider, cx);
-                                    }))
-                            }),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .text_color(theme.muted_foreground)
-                    .children(
-                        self.usage
-                            .totals()
-                            .map(|totals| format!("This thread: {totals}")),
-                    )
-                    .children(self.usage.limits()),
-            )
-    }
-
     fn render_dialog(&self, dialog: &Dialog, cx: &mut Context<Self>) -> impl IntoElement {
         let typed = dialog.typed.is_some() || !dialog.questions.is_empty();
         v_flex()
@@ -2587,11 +2265,12 @@ impl Render for ThreadView {
         };
 
         let paste = view.clone();
+        let open = self.panel_open(window, cx);
 
-        v_flex()
-            .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+        let thread = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 let files = paths.paths().iter();
                 let files = files.map(|path| Ok(attachments::read(path))).collect();
@@ -2601,21 +2280,24 @@ impl Render for ThreadView {
             .child(
                 div().flex_1().min_h_0().child(
                     MessageScroller::new("thread", self.scroller.clone(), move |ix, _, cx| {
-                        view.update(cx, |this, cx| this.render_item(ix, cx))
+                        let item = view.update(cx, |this, cx| this.render_item(ix, cx));
+                        div().w_full().max_w(READING_WIDTH).mx_auto().child(item)
                     })
+                    // Each item has the space that suits it.
+                    .with_row_style(StyleRefinement::default().p_0())
                     .size_full(),
                 ),
             )
             .child(
                 v_flex()
-                    .p_4()
+                    .w_full()
+                    .max_w(READING_WIDTH)
+                    .mx_auto()
+                    .px_5()
+                    .pt_1()
+                    .pb_3()
                     .gap_2()
-                    .children(self.render_goal(cx))
-                    .children(self.render_subagents(cx))
-                    .children(self.render_jobs(cx))
-                    .children(self.render_todos(cx))
                     .children(self.render_accounts(cx))
-                    .children(self.show_usage.then(|| self.render_usage(cx)))
                     .children(
                         self.dialogs
                             .front()
@@ -2663,6 +2345,10 @@ impl Render for ThreadView {
                                     this.unpicked = Some(this.input.read(cx).value().to_string());
                                     cx.stop_propagation();
                                     cx.notify();
+                                } else if this.peeking {
+                                    cx.stop_propagation();
+                                    this.peeking = false;
+                                    cx.notify();
                                 } else if this.busy {
                                     cx.stop_propagation();
                                     this.stop(cx);
@@ -2682,8 +2368,8 @@ impl Render for ThreadView {
                     )
                     .child(
                         h_flex()
-                            .justify_between()
-                            .text_sm()
+                            .flex_wrap()
+                            .gap_y_1()
                             .text_color(cx.theme().muted_foreground)
                             .child(
                                 h_flex()
@@ -2694,11 +2380,13 @@ impl Render for ThreadView {
                                         (self.thinking_levels.len() > 1)
                                             .then(|| self.render_thinking(cx)),
                                     )
-                                    .child(self.render_context(cx))
+                                    // The open panel shows it.
+                                    .children((!open).then(|| self.render_context(cx)))
                                     .child(status),
                             )
                             .child(
                                 h_flex()
+                                    .ml_auto()
                                     .gap_2()
                                     .when(self.busy, |row| {
                                         row.child(
@@ -2724,7 +2412,17 @@ impl Render for ThreadView {
                                     ),
                             ),
                     ),
-            )
+            );
+
+        h_flex()
+            .size_full()
+            .relative()
+            .items_start()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .text_sm()
+            .child(thread)
+            .children(open.then(|| self.render_panel(cx)))
     }
 }
 
@@ -2898,7 +2596,6 @@ mod tests {
                 cx,
             );
         });
-        act(&|_, cx| view.update(cx, |view, _| view.show_subagents = true));
         act(&|window, cx| window.click(("stop-subagent", 0_usize), cx));
         assert_eq!(next()["message"], "/task-kill");
         act(&|_, cx| {
@@ -2929,7 +2626,7 @@ mod tests {
                 cx,
             );
             view.update(cx, |view, _| {
-                (view.show_jobs, view.busy) = (true, false);
+                view.busy = false;
                 assert_eq!(view.status(), Some("Waiting"));
             });
         });
@@ -3077,7 +2774,6 @@ mod tests {
             input.update(cx, |input, cx| input.set_value("", window, cx));
         });
 
-        act(&|window, cx| window.click("context", cx));
         act(&|window, cx| {
             let input = view.read(cx).compact_input.clone();
             input.update(cx, |input, cx| input.focus(window, cx));
@@ -3085,6 +2781,24 @@ mod tests {
         act(&|window, cx| window.input("the plan", cx));
         act(&|window, cx| window.click("compact", cx));
         assert_eq!(next()["customInstructions"], "the plan");
+        cx.simulate_window_resize(window.into(), gpui_kit::size(px(800.), px(600.)));
+        let mut act = |action: &dyn Fn(&mut Window, &mut App)| {
+            let result = cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                action(window, cx);
+            });
+            result.unwrap();
+        };
+        act(&|window, cx| {
+            assert!(window.try_find("compact").is_none());
+            window.click("context", cx);
+        });
+        act(&|window, cx| {
+            assert!(window.try_find("compact").is_some());
+            view.update(cx, |view, cx| view.escape(cx));
+        });
+        act(&|window, _| assert!(window.try_find("compact").is_none()));
+
         act(&|_, cx| view.update(cx, |view, cx| view.release(cx)));
         let unload = next();
         assert_eq!(unload["type"], "unload_session");

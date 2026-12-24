@@ -1,0 +1,524 @@
+//! The panel beside the thread: where it works, what it does, and what omo has left.
+
+use anyhow::Result;
+use gpui_kit::{
+    Div, Global, Hsla,
+    base::StyledExt as _,
+    component::{TitleBar, progress::Progress},
+};
+
+use super::*;
+
+/// A narrower window has no room for the panel beside the thread.
+const ROOMY: Pixels = px(960.);
+
+const FILE: &str = "panel.json";
+
+/// Whether roomy windows show the panel. You choose it for all threads.
+struct Shown(bool);
+
+impl Global for Shown {}
+
+/// Reads whether you hid the panel.
+pub fn load(cx: &mut App) -> Result<()> {
+    cx.set_global(Shown(true));
+    let path = threads::data_folder()?.join(FILE);
+    if path.exists() {
+        let stored: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        cx.set_global(Shown(stored["shown"] != false));
+    }
+    Ok(())
+}
+
+fn save(shown: bool) -> Result<()> {
+    threads::write_json(
+        &threads::data_folder()?.join(FILE),
+        &json!({"shown": shown}),
+    )
+}
+
+fn section(title: &'static str, aside: Option<AnyElement>) -> Div {
+    v_flex().gap_1().child(
+        h_flex()
+            .justify_between()
+            .gap_2()
+            .child(div().font_semibold().child(title))
+            .children(aside),
+    )
+}
+
+/// The color of a meter, and of its text if that needs attention.
+fn colors(level: Level, cx: &App) -> (Hsla, Hsla) {
+    let theme = cx.theme();
+    match level {
+        Level::Normal => (theme.progress_bar, theme.muted_foreground),
+        Level::High => (theme.warning, theme.warning),
+        Level::Critical => (theme.danger, theme.danger),
+    }
+}
+
+impl ThreadView {
+    pub(super) fn panel_open(&mut self, window: &Window, cx: &App) -> bool {
+        if window.viewport_size().width < ROOMY {
+            return self.peeking;
+        }
+        self.peeking = false;
+        cx.try_global::<Shown>().is_none_or(|shown| shown.0)
+    }
+
+    pub fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.panel_open(window, cx);
+        if window.viewport_size().width < ROOMY {
+            self.peeking = !open;
+        } else {
+            cx.set_global(Shown(!open));
+            if let Err(error) = save(!open) {
+                self.notice(format!("Could not save the panel: {error:#}"), true, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Asks git about the thread's folder, which the agent may have changed.
+    pub(super) fn read_git(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = self.config.as_ref().map(|config| config.cwd.clone()) else {
+            return;
+        };
+        let reading = cx.background_spawn(async move { folder::git(&folder) });
+        self._git = cx.spawn(async move |this, cx| {
+            let git = reading.await;
+            // Fails only if the window closed meanwhile.
+            let _ = this.update(cx, |this, cx| {
+                this.git = git;
+                cx.notify();
+            });
+        });
+    }
+
+    pub(super) fn render_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (background, border) = (theme.sidebar, theme.border);
+        let part = || v_flex().px_4().py_3();
+        v_flex()
+            .w(px(300.))
+            .h_full()
+            .flex_none()
+            .bg(background)
+            .border_l_1()
+            .border_color(border)
+            .when(self.peeking, |panel| {
+                panel.absolute().top_0().right_0().occlude().shadow_lg()
+            })
+            .child(self.render_folder(cx))
+            .child(
+                part()
+                    .id("panel")
+                    .pt_2()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap_5()
+                    .child(self.render_usage(cx))
+                    .children(self.render_goal(cx))
+                    .children(self.render_todos(cx))
+                    .children(self.render_subagents(cx))
+                    .children(self.render_jobs(cx)),
+            )
+            .child(
+                part()
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(border)
+                    .child(self.render_limits(cx)),
+            )
+    }
+
+    fn render_folder(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let name = self.config.as_ref().and_then(|config| {
+            let name = config.cwd.file_name()?;
+            Some(name.to_string_lossy().into_owned())
+        });
+        let git = self.git.as_ref().map(|git| match git.changed {
+            0 => format!("{} · no changes", git.branch),
+            1 => format!("{} · 1 changed file", git.branch),
+            changed => format!("{} · {changed} changed files", git.branch),
+        });
+        TitleBar::new()
+            .h(px(52.))
+            .pl_4()
+            .pr_2()
+            .border_0()
+            .bg(cx.theme().sidebar)
+            .child(
+                v_flex()
+                    .w(px(210.))
+                    .child(
+                        div()
+                            .font_semibold()
+                            .truncate()
+                            .child(name.unwrap_or("Thread".into())),
+                    )
+                    .children(git.map(|git| {
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(git)
+                    })),
+            )
+            .child(
+                Button::new("hide-panel")
+                    .ghost()
+                    .small()
+                    .label("Hide")
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_panel(window, cx))),
+            )
+    }
+
+    /// Stands for the panel while it's hidden, and opens it.
+    pub(super) fn render_context(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (_, color) = colors(self.usage.level(), cx);
+        let todos = self.todo_count().map(|(done, total)| {
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .child(format!("To-do {done}/{total}"))
+        });
+        Button::new("context")
+            .ghost()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(div().text_color(color).child(self.usage.context()))
+                    .children(todos),
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_panel(window, cx)))
+    }
+
+    fn render_usage(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (bar, color) = colors(self.usage.level(), cx);
+        let ready = self.phase == Phase::Ready;
+        let size = div().text_color(color).child(self.usage.context());
+        section("Context", Some(size.into_any_element()))
+            .gap_2()
+            .child(
+                Progress::new("context-bar")
+                    .value(self.usage.percent().unwrap_or_default() as f32)
+                    .color(bar),
+            )
+            .children(self.usage.totals().map(|totals| {
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(totals)
+            }))
+            .child(Textarea::new(&self.compact_input))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(
+                        Button::new("compact")
+                            .small()
+                            .outline()
+                            .label("Compact now")
+                            .disabled(!ready || self.busy || self.compacting)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let keep = this.compact_input.read(cx).value().to_string();
+                                this.compact(keep.trim(), cx);
+                                this.compact_input
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                            })),
+                    )
+                    .child(
+                        Switch::new("auto-compaction")
+                            .small()
+                            .checked(self.auto_compaction)
+                            .label("Automatic")
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.set_auto_compaction(*on, cx)
+                            })),
+                    ),
+            )
+    }
+
+    fn render_goal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let goal = self.goal.as_ref()?;
+        let (label, command) = if goal.active {
+            ("Pause", "/goal pause")
+        } else {
+            ("Resume", "/goal resume")
+        };
+        let ready = self.phase == Phase::Ready;
+        let button = |id, label, command: &'static str, cx: &mut Context<Self>| {
+            Button::new(id)
+                .small()
+                .outline()
+                .label(label)
+                .disabled(!ready)
+                .on_click(cx.listener(move |this, _, _, cx| this.run_command(command, cx)))
+        };
+        let status = div()
+            .text_color(cx.theme().muted_foreground)
+            .child(goal.status.clone());
+        let text = div()
+            .id("goal")
+            .cursor_pointer()
+            .when(!self.show_goal, |text| text.line_clamp(3))
+            .child(goal.objective.clone())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_goal = !this.show_goal;
+                cx.notify();
+            }));
+        Some(
+            section("Goal", Some(status.into_any_element()))
+                .child(text)
+                .child(
+                    h_flex()
+                        .pt_1()
+                        .gap_2()
+                        .child(button("goal-switch", label, command, cx))
+                        .child(button("goal-clear", "Clear", "/goal clear", cx)),
+                ),
+        )
+    }
+
+    /// How many tasks are done, and how many there are. None if no task is open.
+    fn todo_count(&self) -> Option<(usize, usize)> {
+        let tasks = || {
+            self.transcript
+                .todos()
+                .iter()
+                .flat_map(|phase| &phase.tasks)
+        };
+        let count = |status| tasks().filter(|task| task.status == status).count();
+        let open = count(TaskStatus::Current) + count(TaskStatus::Pending);
+        let done = count(TaskStatus::Done);
+        (open > 0).then_some((done, done + open))
+    }
+
+    /// The agent's to-do list, while something on it is open.
+    fn render_todos(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (done, total) = self.todo_count()?;
+        let theme = cx.theme();
+        let (muted, foreground, current) = (theme.muted_foreground, theme.foreground, theme.link);
+        let row = |task: &Todo| {
+            let (mark, mark_color, color) = match task.status {
+                TaskStatus::Done => ("✓", muted, muted),
+                TaskStatus::Current => ("→", current, foreground),
+                TaskStatus::Pending => ("○", muted, foreground),
+                TaskStatus::Dropped => ("–", muted, muted),
+            };
+            h_flex()
+                .items_start()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(14.))
+                        .flex_none()
+                        .text_color(mark_color)
+                        .child(mark),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_color(color)
+                        .when(task.status == TaskStatus::Current, |text| {
+                            text.font_medium()
+                        })
+                        .child(task.text.clone()),
+                )
+        };
+        let open = |task: &&Todo| matches!(task.status, TaskStatus::Current | TaskStatus::Pending);
+        let phases = self.transcript.todos().iter().filter_map(|phase| {
+            let tasks = phase.tasks.iter();
+            let rows: Vec<_> = tasks
+                .filter(|task| self.show_todos || open(task))
+                .map(row)
+                .collect();
+            let name = div().text_xs().text_color(muted).child(phase.name.clone());
+            (!rows.is_empty()).then(|| v_flex().gap_1().child(name).children(rows))
+        });
+        let list = v_flex().gap_2().children(phases);
+        let count = div().text_color(muted).child(format!("{done}/{total}"));
+        let section = section("To-do", Some(count.into_any_element())).child(list);
+        let toggle = (done > 0).then(|| {
+            let label = if self.show_todos {
+                "Hide done tasks"
+            } else {
+                "Show done tasks"
+            };
+            self.more("todos", label.into(), cx, |this| {
+                this.show_todos = !this.show_todos;
+            })
+        });
+        Some(section.children(toggle))
+    }
+
+    /// Shows or hides the part of a section that rarely matters.
+    fn more(
+        &self,
+        id: &'static str,
+        label: SharedString,
+        cx: &Context<Self>,
+        toggle: fn(&mut Self),
+    ) -> impl IntoElement + use<> {
+        div()
+            .id(id)
+            .cursor_pointer()
+            .text_xs()
+            .py_1()
+            .text_color(cx.theme().link)
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                toggle(this);
+                cx.notify();
+            }))
+    }
+
+    /// The running agents, and the finished ones if you want to see them.
+    fn render_subagents(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.subagents.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let ready = self.phase == Phase::Ready;
+        let running = self.subagents.iter().filter(|agent| agent.running).count();
+        let finished = self.subagents.len() - running;
+        let agents = self.subagents.iter().enumerate();
+        let rows = agents
+            .filter(|(_, agent)| agent.running || self.show_subagents)
+            .map(|(ix, agent)| {
+                let id = agent.id.clone();
+                let details = div()
+                    .text_xs()
+                    .text_color(if agent.failed { danger } else { muted })
+                    .child(agent.details.clone());
+                let stop = agent.running.then(|| {
+                    Button::new(("stop-subagent", ix))
+                        .small()
+                        .outline()
+                        .label("Stop")
+                        .disabled(!ready || self.stopping.is_some())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.stop_subagent(id.clone(), cx);
+                        }))
+                });
+                entry(agent.title.clone(), details).children(stop)
+            });
+        let rows = v_flex().gap_2().children(rows);
+        let count = div()
+            .text_color(muted)
+            .child(match running {
+                0 => "none running".into(),
+                _ => format!("{running} running"),
+            })
+            .into_any_element();
+        let toggle = (finished > 0).then(|| {
+            let verb = if self.show_subagents { "Hide" } else { "Show" };
+            let label = format!("{verb} {finished} finished");
+            self.more("subagents", label.into(), cx, |this| {
+                this.show_subagents = !this.show_subagents;
+            })
+        });
+        Some(
+            section("Subagents", Some(count))
+                .child(rows)
+                .children(toggle),
+        )
+    }
+
+    fn render_jobs(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.jobs.is_empty() {
+            return None;
+        }
+        let muted = cx.theme().muted_foreground;
+        let ready = self.phase == Phase::Ready;
+        let rows = self.jobs.iter().enumerate().map(|(ix, job)| {
+            let alone = self.stops_alone(job);
+            let stopped = job.clone();
+            let details = div().text_xs().text_color(muted).child(job.details());
+            entry(job.title.clone(), details).child(
+                Button::new(("stop-job", ix))
+                    .small()
+                    .outline()
+                    .label(if alone { "Stop" } else { "Ask to stop" })
+                    .disabled(!ready)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.stop_job(&stopped, cx);
+                    })),
+            )
+        });
+        Some(section("In the background", None).child(v_flex().gap_2().children(rows)))
+    }
+
+    /// What is used of the subscriptions. It counts for all threads.
+    fn render_limits(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        let view = cx.entity();
+        let sign_in = Button::new("sign-in")
+            .ghost()
+            .small()
+            .label("Sign in")
+            .disabled(self.phase != Phase::Ready || self.signing_in.is_some())
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                accounts::PROVIDERS.iter().fold(menu, |menu, provider| {
+                    let view = view.clone();
+                    let item = PopupMenuItem::new(usage::provider_name(provider).to_string());
+                    menu.item(item.on_click(move |_, _, cx| {
+                        view.update(cx, |view, cx| view.sign_in(provider, cx));
+                    }))
+                })
+            });
+        let limits = accounts::PROVIDERS.iter().flat_map(|provider| {
+            let limits = self.usage.limits(provider).into_iter();
+            limits.map(move |limit| (usage::provider_name(provider), limit))
+        });
+        let rows: Vec<_> = limits
+            .enumerate()
+            .map(|(ix, (name, limit))| {
+                let (bar, color) = colors(Level::of(limit.percent), cx);
+                let bar = Progress::new(("limit", ix))
+                    .value(limit.percent as f32)
+                    .color(bar);
+                h_flex()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(
+                        div()
+                            .w(px(70.))
+                            .flex_none()
+                            .truncate()
+                            .child(format!("{name} {}", limit.label)),
+                    )
+                    .child(div().flex_1().min_w_0().child(bar))
+                    .child(
+                        div()
+                            .w(px(32.))
+                            .flex_none()
+                            .text_right()
+                            .text_color(color)
+                            .child(format!("{:.0}%", limit.percent)),
+                    )
+                    .children(
+                        limit
+                            .resets
+                            .map(|time| div().flex_none().child(format!("until {time}"))),
+                    )
+            })
+            .collect();
+        section("Limits used", Some(sign_in.into_any_element())).children(rows)
+    }
+}
+
+/// A subagent or a job: what it does, and details below.
+fn entry(title: String, details: Div) -> Div {
+    h_flex().items_start().gap_2().child(
+        v_flex()
+            .min_w_0()
+            .flex_1()
+            .child(div().line_clamp(2).child(title))
+            .child(details),
+    )
+}

@@ -47,7 +47,17 @@ Select a thread to continue it. You can keep the OmO app open:
 
 When you select another thread or quit the client, running turns, background commands, and open questions continue in the engine. If a thread has none of these, the engine closes it when you select another thread. A thread that's idle for 30 minutes closes by itself.
 
-To see how full the context is, look next to the model name. Select it to compact the thread, to turn automatic compaction on or off for that thread, and to see statistics and subscription limits. After a compaction, the client warns you if the summary failed.
+The panel on the right shows the state of the thread and of omo:
+
+- The folder that the thread works in, its git branch, and how many files changed since the last commit.
+- **Context**: how full the context is, and what the thread used so far. You can compact the thread, say what the summary should keep, and turn automatic compaction on or off for that thread. After a compaction, the client warns you if the summary failed.
+- **Goal**: what the agent works toward on its own. You can pause, resume, or clear it. To set a goal, send `/goal` and the goal.
+- **To-do**: the agent's open tasks.
+- **Subagents**: the running agents that this agent started. You can stop each one.
+- **In the background**: commands, code, and watches that go on after the agent's turn. Until they end, the list shows the thread as **Waiting**. **Stop** ends only that one. If the engine can't do that, you see **Ask to stop**, which sends the agent a message.
+- **Limits used**: what you used of your subscriptions, in all threads. To sign in to an account, select **Sign in**.
+
+To hide the panel, press Command+I or select **Hide**. The context size then moves next to the model name. To show the panel again, select the context size or press Command+I. In a window too narrow for the panel, it opens over the thread.
 
 To change how much the model thinks, select **Thinking** next to the model name. This changes only the current thread.
 
@@ -59,18 +69,13 @@ To mark a thread as done, hold the pointer over it in the list, and then select 
 
 To search, press Command+F. The search covers titles, projects, and messages, including those of done threads, but not tool output.
 
+The window has no title bar. To move it, drag the empty space next to **New thread** or the top of the panel on the right.
+
 To start a new thread, select **New thread**, and then select a project or folder. The thread joins the list when you send its first message.
 
 To read what the model thought, select **Thinking** in the thread. To enlarge an image from a tool, select the tool.
 
-Above the message box, you see what the agent works on:
-
-- **Goal**: what the agent works toward on its own. You can pause, resume, or clear it. To set a goal, send `/goal` and the goal.
-- **Subagents**: the agents that this agent started. Select the line to see each one and to stop it.
-- **In the background**: commands, code, and watches that go on after the agent's turn. Until they end, the list shows the thread as **Waiting**. Select the line to see each one. **Stop** ends only that one. If the engine can't do that, you see **Ask to stop**, which sends the agent a message.
-- **To-do**: the agent's open tasks. Select the line to see the whole list.
-
-To use a skill, type `$`. To use a command, type `/` at the start of a message. Then select one from the list, or press Tab or Enter. These commands do the same as the buttons below the message box:
+To use a skill, type `$`. To use a command, type `/` at the start of a message. Then select one from the list, or press Tab or Enter. These commands do the same as the buttons in the window:
 
 - `/compact`: compacts the thread. To say what the summary should keep, add it after the command, for example `/compact keep the API decisions`.
 - `/model`: opens the list of models.
@@ -86,13 +91,14 @@ These keys work in the whole window:
 | --- | --- |
 | Command+N | Opens the **New thread** menu |
 | Command+F | Searches the threads |
+| Command+I | Shows or hides the panel |
 | Escape | Closes an open list or menu. If none is open, stops the agent |
 
 In an empty message box, press the Up arrow key to get your last message back.
 
 To attach images, paste them, drop them on the window, or select **Attach**. A message can hold up to 11 MB of PNG, JPEG, GIF, and WebP images. For other files and folders, the client adds the path to your message, and the agent reads them from there.
 
-If an account reaches its limit or its sign-in is rejected, the client tells you above the message box. If you reset the limit, select **Unblock**, and then send your message again. To renew the sign-in, select **Sign in**, and then continue in your browser. To sign in at any other time, select the context size next to the model name.
+If an account reaches its limit or its sign-in is rejected, the client tells you above the message box. If you reset the limit, select **Unblock**, and then send your message again. To renew the sign-in, select **Sign in**, and then continue in your browser. To sign in at any other time, select **Sign in** in the panel.
 
 To see what an edit changed, select it in the thread. To load older messages, scroll up.
 

@@ -12,7 +12,7 @@ use gpui_kit::{
     PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, SystemNotification, Task, Window, actions,
     component::{
-        ActiveTheme as _, Sizable as _, Theme,
+        ActiveTheme as _, Sizable as _, TitleBar,
         button::Button,
         h_flex,
         input::{Input, InputEvent, InputState},
@@ -29,12 +29,12 @@ use crate::{
     engine::{self, EngineConfig, Source},
     host,
     menu::Menu,
-    notify,
-    thread_view::{ThreadEvent, ThreadView},
+    notify, theme,
+    thread_view::{self, ThreadEvent, ThreadView},
     threads::{self, ThreadInfo},
 };
 
-actions!(workspace, [Search, NewThread, StopTurn]);
+actions!(workspace, [Search, NewThread, StopTurn, TogglePanel]);
 
 /// Keys without a context come before all others. With this one, an open menu or list
 /// gets Escape first.
@@ -44,6 +44,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-f", Search, None),
         KeyBinding::new("cmd-n", NewThread, None),
+        KeyBinding::new("cmd-i", TogglePanel, None),
         KeyBinding::new("escape", StopTurn, Some(CONTEXT)),
     ]);
 }
@@ -88,7 +89,8 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(start: Option<EngineConfig>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Theme::sync_system_appearance(Some(window), cx);
+        theme::follow_system(window, cx);
+        let panel = thread_view::load_panel(cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         if start.is_none() {
             search.update(cx, |search, cx| search.focus(window, cx));
@@ -111,7 +113,10 @@ impl Workspace {
             projects: Vec::new(),
             new_thread: Menu::default(),
             list_error: None,
-            notice: None,
+            notice: panel.err().map(|error| {
+                let text = format!("Could not read the panel's state: {error:#}");
+                (text.into(), true)
+            }),
             _refresh: Task::ready(()),
             views: HashMap::new(),
             selected: None,
@@ -126,7 +131,7 @@ impl Workspace {
                 }
             }),
             _appearance: cx.observe_window_appearance(window, |_, window, cx| {
-                Theme::sync_system_appearance(Some(window), cx);
+                theme::follow_system(window, cx);
             }),
         };
         let (view, handle) = (cx.weak_entity(), this.window);
@@ -427,7 +432,10 @@ impl Workspace {
     }
 
     fn render_new_thread(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let button = Button::new("new-thread").outline().label("New thread");
+        let button = Button::new("new-thread")
+            .small()
+            .outline()
+            .label("New thread");
         let toggle = cx.listener(|this, open: &bool, window, cx| {
             if *open {
                 this.open_new_thread(window, cx);
@@ -437,7 +445,7 @@ impl Workspace {
             }
         });
         self.new_thread
-            .render("new-thread-menu", Anchor::TopLeft, button, toggle, cx)
+            .render("new-thread-menu", Anchor::TopRight, button, toggle, cx)
     }
 
     fn open_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -474,7 +482,7 @@ impl Workspace {
         h_flex()
             .id("done")
             .w_full()
-            .h(px(48.))
+            .h(px(44.))
             .px_3()
             .cursor_pointer()
             .text_sm()
@@ -501,9 +509,12 @@ impl Workspace {
         let status = view
             .and_then(|view| view.read(cx).status())
             .or(unread.then_some("Finished"));
+        let color = match status {
+            Some("Needs an answer") => theme.warning,
+            _ => theme.link,
+        };
         // The list is narrow, so found text takes the place of the project.
-        let details = [Some(found.as_deref().unwrap_or(&thread.project)), status];
-        let details: Vec<_> = details.into_iter().flatten().collect();
+        let details = found.as_deref().unwrap_or(&thread.project).to_string();
         let (id, done) = (thread.session_id.clone(), thread.done);
         let mark = Button::new(("mark", ix))
             .xsmall()
@@ -517,16 +528,16 @@ impl Workspace {
         let mark = div()
             .absolute()
             .right_2()
-            .top(px(12.))
+            .top(px(10.))
             .rounded_md()
-            .bg(theme.background)
+            .bg(theme.sidebar)
             .child(mark);
         v_flex()
             .id(("thread", ix))
             .group("thread")
             .relative()
             .w_full()
-            .h(px(48.))
+            .h(px(44.))
             .px_3()
             .justify_center()
             .cursor_pointer()
@@ -539,11 +550,14 @@ impl Workspace {
                     .child(thread.title.clone()),
             )
             .child(
-                div()
+                h_flex()
+                    .gap_2()
                     .text_xs()
-                    .truncate()
                     .text_color(theme.muted_foreground)
-                    .child(details.join(" · ")),
+                    .child(div().min_w_0().truncate().child(details))
+                    .children(
+                        status.map(|status| div().flex_none().text_color(color).child(status)),
+                    ),
             )
             .child(
                 mark.invisible()
@@ -581,7 +595,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &StopTurn, window, cx| {
                 let searching = this.search.read(cx).focus_handle(cx).is_focused(window);
                 if let Some(thread) = this.current.as_ref().filter(|_| !searching) {
-                    thread.update(cx, |thread, cx| thread.stop_if_busy(cx));
+                    thread.update(cx, |thread, cx| thread.escape(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TogglePanel, window, cx| {
+                if let Some(thread) = &this.current {
+                    thread.update(cx, |thread, cx| thread.toggle_panel(window, cx));
                 }
             }))
             .items_start()
@@ -592,13 +611,22 @@ impl Render for Workspace {
                     .w(px(260.))
                     .h_full()
                     .flex_none()
+                    .bg(theme.sidebar)
                     .border_r_1()
                     .border_color(theme.border)
                     .child(
-                        v_flex()
-                            .p_2()
-                            .gap_2()
-                            .child(self.render_new_thread(cx))
+                        TitleBar::new()
+                            .h(px(40.))
+                            .pr_2()
+                            .border_0()
+                            .bg(theme.sidebar)
+                            .child(div())
+                            .child(self.render_new_thread(cx)),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .pb_2()
                             .child(Input::new(&self.search).cleanable(true)),
                     )
                     .children(

@@ -12,12 +12,22 @@ pub struct Usage {
     accounts: Vec<Value>,
 }
 
-/// How urgent it is to compact.
+/// How close a limit or the end of the context is.
 #[derive(Debug, PartialEq)]
 pub enum Level {
     Normal,
     High,
     Critical,
+}
+
+impl Level {
+    pub fn of(percent: f64) -> Self {
+        match percent {
+            85.0.. => Self::Critical,
+            65.0.. => Self::High,
+            _ => Self::Normal,
+        }
+    }
 }
 
 impl Usage {
@@ -42,11 +52,7 @@ impl Usage {
     }
 
     pub fn level(&self) -> Level {
-        match self.percent() {
-            Some(percent) if percent >= 85. => Level::Critical,
-            Some(percent) if percent >= 65. => Level::High,
-            _ => Level::Normal,
-        }
+        Level::of(self.percent().unwrap_or_default())
     }
 
     /// The context size, such as `553K / 1M (55%)`. The size is unknown between a
@@ -92,26 +98,34 @@ impl Usage {
         Some(parts.join(" · "))
     }
 
-    /// One line for each limit of each account.
-    pub fn limits(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        for account in &self.accounts {
-            let provider = account["provider"].as_str().unwrap_or_default();
-            let name = provider_name(provider);
-            for window in account["windows"].as_array().into_iter().flatten() {
-                let label = window["label"].as_str().unwrap_or_default();
-                let used = window["usedPercent"].as_f64().unwrap_or_default();
-                let mut line = format!("{name} {label}: {used:.0}% used");
+    /// The limits of a provider's accounts.
+    pub fn limits(&self, provider: &str) -> Vec<Limit> {
+        let accounts = self.accounts.iter();
+        let mut limits: Vec<_> = accounts
+            .filter(|account| account["provider"] == provider)
+            .flat_map(|account| account["windows"].as_array().into_iter().flatten())
+            .map(|window| {
                 let resets = window["resetsAt"].as_str();
-                if let Some(time) = resets.and_then(|time| time.parse::<DateTime<Local>>().ok()) {
-                    line.push_str(&time.format(", resets %a %H:%M").to_string());
+                let resets = resets.and_then(|time| time.parse::<DateTime<Local>>().ok());
+                Limit {
+                    label: window["label"].as_str().unwrap_or_default().into(),
+                    percent: window["usedPercent"].as_f64().unwrap_or_default(),
+                    resets: resets.map(|time| time.format("%a %H:%M").to_string()),
                 }
-                lines.push(line);
-            }
-        }
-        lines.sort();
-        lines
+            })
+            .collect();
+        limits.sort_by(|a, b| a.label.cmp(&b.label));
+        limits
     }
+}
+
+/// How much of a subscription is used.
+#[derive(Debug, PartialEq)]
+pub struct Limit {
+    /// The time that the limit covers, such as `5h`.
+    pub label: String,
+    pub percent: f64,
+    pub resets: Option<String>,
 }
 
 pub fn provider_name(provider: &str) -> &str {
@@ -221,9 +235,12 @@ mod tests {
             report("chatgpt-subscription", 13)
         ]));
         usage.update_account(&report("anthropic-subscription", 8));
-        assert_eq!(
-            usage.limits(),
-            ["ChatGPT 5h: 13% used", "Claude 5h: 8% used"]
-        );
+        let limit = |percent: f64| Limit {
+            label: "5h".into(),
+            percent,
+            resets: None,
+        };
+        assert_eq!(usage.limits("anthropic-subscription"), [limit(8.)]);
+        assert_eq!(usage.limits("chatgpt-subscription"), [limit(13.)]);
     }
 }
