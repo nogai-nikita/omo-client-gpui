@@ -31,6 +31,59 @@ fn step_item(item: &Item) -> bool {
     matches!(item, Item::Tool { .. } | Item::Thinking(_))
 }
 
+fn successful_images(item: &Item) -> bool {
+    matches!(item, Item::Tool { status: ToolStatus::Done, images, .. } if !images.is_empty())
+}
+
+fn grouped(steps: &[Item]) -> bool {
+    !steps.iter().all(pinned)
+        || steps
+            .iter()
+            .filter(|item| successful_images(item))
+            .nth(1)
+            .is_some()
+}
+
+pub(super) fn group_start(items: &[Item], ix: usize) -> usize {
+    items[..ix]
+        .iter()
+        .rposition(|item| !step_item(item))
+        .map_or(0, |i| i + 1)
+}
+
+pub(super) fn gallery(items: &[Item], ix: usize, open: &HashSet<usize>) -> Option<Vec<Arc<Image>>> {
+    if !successful_images(&items[ix]) {
+        return None;
+    }
+    let start = group_start(items, ix);
+    if open.contains(&start) {
+        return None;
+    }
+    let end = ix
+        + items[ix..]
+            .iter()
+            .take_while(|item| step_item(item))
+            .count();
+    let steps = &items[start..end];
+    if !grouped(steps) {
+        return None;
+    }
+    Some(
+        steps
+            .iter()
+            .filter_map(|item| match item {
+                Item::Tool {
+                    images,
+                    status: ToolStatus::Done,
+                    ..
+                } => Some(images.iter().cloned()),
+                _ => None,
+            })
+            .flatten()
+            .collect(),
+    )
+}
+
 pub(super) fn pinned(item: &Item) -> bool {
     matches!(item, Item::Tool { status, images, .. }
         if *status == ToolStatus::Failed || !images.is_empty())
@@ -50,13 +103,21 @@ pub(super) fn rows(items: &[Item], open: &HashSet<usize>) -> Vec<Row> {
                 .iter()
                 .take_while(|item| step_item(item))
                 .count();
-        if !items[start..end].iter().all(pinned) {
+        let steps = &items[start..end];
+        let grouped = grouped(steps);
+        if grouped {
             rows.push(Row::Group(start));
         }
-        let expanded = open.contains(&start);
+        let expanded = !grouped || open.contains(&start);
+        let mut shown_images = false;
         rows.extend(
             (start..end)
-                .filter(|&ix| expanded || pinned(&items[ix]))
+                .filter(|&ix| {
+                    if !expanded && successful_images(&items[ix]) {
+                        return !std::mem::replace(&mut shown_images, true);
+                    }
+                    expanded || pinned(&items[ix])
+                })
                 .map(Row::Item),
         );
         start = end;
@@ -183,6 +244,9 @@ impl ThreadView {
         let open = self.open_groups.contains(&start);
         let arrow = if open { "▾" } else { "▸" };
         let unit = if count == 1 { "step" } else { "steps" };
+        let elapsed: u64 = (start..start + count)
+            .filter_map(|ix| self.transcript.details(ix)?.elapsed)
+            .sum();
         let theme = cx.theme();
         let (muted, link, danger) = (theme.muted_foreground, theme.link, theme.danger);
         let row = h_flex()
@@ -229,11 +293,31 @@ impl ThreadView {
                     .text_color(danger)
                     .child(format!("{failed} failed"))
             }))
+            .children(
+                (elapsed > 0
+                    && !active
+                    && !self.composer_layout.is_some_and(|layout| layout.tight))
+                .then(|| {
+                    div()
+                        .flex_none()
+                        .font_family(theme.mono_font_family.clone())
+                        .child(format!("{:.1}s total", elapsed as f64 / 1000.))
+                }),
+            )
             .on_click(cx.listener(move |view, _, _, cx| {
                 if !view.open_groups.remove(&start) {
+                    view.scroller.update(cx, |scroller, cx| {
+                        scroller.scroll_to_offset(scroller.logical_scroll_top(), cx);
+                    });
                     view.open_groups.insert(start);
                 }
                 view.sync_rows(None, cx);
+                let row = view.rows.partition_point(|r| match r {
+                    Row::Group(i) | Row::Item(i) => *i < start,
+                });
+                view.scroller.update(cx, |scroller, cx| {
+                    scroller.remeasure_items(row..(row + count + 1).min(view.rows.len()), cx);
+                });
                 cx.notify();
             }));
         div().px_5().child(row.test_support()).into_any_element()
@@ -254,6 +338,24 @@ mod tests {
             images: Vec::new(),
             status,
         }
+    }
+
+    #[test]
+    fn collapsed_screenshots_share_one_gallery() {
+        let mut image = tool(ToolStatus::Done);
+        if let Item::Tool { images, .. } = &mut image {
+            images.push(Arc::new(Image::from_bytes(
+                gpui_kit::ImageFormat::Png,
+                include_bytes!("../../assets/logo.png").to_vec(),
+            )));
+        }
+        let items = [image.clone(), image, tool(ToolStatus::Failed)];
+        assert_eq!(
+            rows(&items, &HashSet::new()),
+            [Row::Group(0), Row::Item(0), Row::Item(2)]
+        );
+        assert_eq!(gallery(&items, 0, &HashSet::new()).unwrap().len(), 2);
+        assert_eq!(rows(&items, &HashSet::from([0])).len(), 4);
     }
 
     #[test]

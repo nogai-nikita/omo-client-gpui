@@ -1,5 +1,8 @@
 //! The window content: the thread list and the selected thread.
 
+mod groups;
+mod thread_menu;
+
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -13,13 +16,15 @@ use gpui_kit::{
     ParentElement as _, PathPromptOptions, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification, Task,
     UniformListScrollHandle, Window, actions,
+    assets::IconName,
     base::StyledExt as _,
     component::{
         ActiveTheme as _, Sizable as _, TitleBar,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp},
-        menu::PopupMenuItem,
+        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
+        tooltip::Tooltip,
         v_flex,
     },
     div, img,
@@ -42,6 +47,7 @@ actions!(
     workspace,
     [
         Search,
+        FindInThread,
         NewThread,
         StopTurn,
         TogglePanel,
@@ -53,7 +59,7 @@ actions!(
     ]
 );
 
-static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+pub(crate) static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
     let png = include_bytes!("../assets/logo.png").to_vec();
     Arc::new(Image::from_bytes(ImageFormat::Png, png))
 });
@@ -65,6 +71,7 @@ const CONTEXT: &str = "Workspace";
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(bundle::shortcut!("f"), Search, None),
+        KeyBinding::new(bundle::shortcut!("shift-f"), FindInThread, None),
         KeyBinding::new(bundle::shortcut!("n"), NewThread, None),
         KeyBinding::new(bundle::shortcut!("i"), TogglePanel, None),
         KeyBinding::new(bundle::shortcut!("b"), ToggleList, None),
@@ -80,6 +87,7 @@ pub fn bind_keys(cx: &mut App) {
 
 /// A line of the thread list.
 enum Row {
+    Heading(String),
     /// A thread, and the text in it that was searched for.
     Thread(ThreadInfo, Option<String>),
     /// Shows or hides that many done threads.
@@ -101,10 +109,11 @@ impl Row {
         }
     }
 
-    fn target(&self) -> Target {
+    fn target(&self) -> Option<Target> {
         match self {
-            Self::Thread(thread, _) => Target::Thread(thread.session_id.clone()),
-            Self::Done(_) => Target::Done,
+            Self::Thread(thread, _) => Some(Target::Thread(thread.session_id.clone())),
+            Self::Done(_) => Some(Target::Done),
+            Self::Heading(_) => None,
         }
     }
 }
@@ -112,6 +121,7 @@ impl Row {
 pub struct Workspace {
     threads: Vec<ThreadInfo>,
     show_done: bool,
+    by_project: bool,
     search: Entity<InputState>,
     highlighted: Option<Target>,
     list_scroll: UniformListScrollHandle,
@@ -132,6 +142,7 @@ pub struct Workspace {
     /// News about omo or a problem with saving, and whether it is an error.
     notice: Option<(SharedString, bool)>,
     _refresh: Task<()>,
+    _clock: Task<()>,
     /// Every thread opened in this window by session id, so returning to one shows it at once.
     views: HashMap<String, Entity<ThreadView>>,
     /// The selected thread's session id. None until a new thread has its first message.
@@ -148,13 +159,14 @@ impl Workspace {
         cx.set_global(layout);
         theme::set_size(layout.size, cx);
         theme::follow_system(window, cx);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads"));
         if start.is_none() {
             search.update(cx, |search, cx| search.focus(window, cx));
         }
         let mut this = Self {
             threads: Vec::new(),
             show_done: false,
+            by_project: false,
             found: None,
             _search: Task::ready(()),
             highlighted: None,
@@ -179,6 +191,16 @@ impl Workspace {
                 (text.into(), true)
             }),
             _refresh: Task::ready(()),
+            _clock: cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(60))
+                        .await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }),
             views: HashMap::new(),
             selected: None,
             current: None,
@@ -290,6 +312,11 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 match read {
                     Ok((threads, projects)) => {
+                        if let (Some(view), Some(id)) = (&this.current, &this.selected)
+                            && let Some(thread) = threads.iter().find(|t| &t.session_id == id)
+                        {
+                            view.update(cx, |view, cx| view.set_title(thread.title.clone(), cx));
+                        }
                         (this.threads, this.projects, this.list_error) = (threads, projects, None);
                     }
                     Err(error) => this.list_error = Some(format!("{error:#}").into()),
@@ -422,20 +449,18 @@ impl Workspace {
     fn move_highlight(&mut self, down: bool, cx: &mut Context<Self>) {
         cx.stop_propagation();
         let rows = self.rows(cx);
-        let Some(last) = rows.len().checked_sub(1) else {
-            return;
-        };
         let current = self
             .highlighted
             .as_ref()
             .and_then(|target| rows.iter().position(|row| row.matches_target(target)));
-        let ix = match (current, down) {
-            (None, true) => 0,
-            (None, false) => last,
-            (Some(ix), true) => (ix + 1).min(last),
-            (Some(ix), false) => ix.saturating_sub(1),
+        let selectable = |&ix: &usize| !matches!(rows[ix], Row::Heading(_));
+        let next = if down {
+            (current.map_or(0, |ix| ix + 1)..rows.len()).find(selectable)
+        } else {
+            (0..current.unwrap_or(rows.len())).rfind(selectable)
         };
-        self.highlighted = Some(rows[ix].target());
+        let Some(ix) = next else { return };
+        self.highlighted = rows[ix].target();
         self.list_scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
         cx.notify();
     }
@@ -444,21 +469,18 @@ impl Workspace {
         let mut rows = self.rows(cx).into_iter();
         let row = match &self.highlighted {
             Some(target) => rows.find(|row| row.matches_target(target)),
-            None => rows.next(),
+            None => rows.find(|row| !matches!(row, Row::Heading(_))),
         };
         match row {
             Some(Row::Thread(thread, _)) => {
                 self.highlighted = None;
                 self.select(thread, window, cx);
-                if let Some(view) = &self.current {
-                    view.update(cx, |view, cx| view.focus(window, cx));
-                }
             }
             Some(Row::Done(_)) => {
                 self.show_done = !self.show_done;
                 cx.notify();
             }
-            None => {}
+            Some(Row::Heading(_)) | None => {}
         }
     }
 
@@ -466,18 +488,7 @@ impl Workspace {
     fn rows(&self, cx: &App) -> Vec<Row> {
         let words = threads::words(&self.search.read(cx).value());
         if words.is_empty() {
-            let (done, open): (Vec<_>, Vec<_>) =
-                self.threads.iter().cloned().partition(|thread| thread.done);
-            let count = done.len();
-            let thread = |thread| Row::Thread(thread, None);
-            let mut rows: Vec<_> = open.into_iter().map(thread).collect();
-            if count > 0 {
-                rows.push(Row::Done(count));
-            }
-            if self.show_done {
-                rows.extend(done.into_iter().map(thread));
-            }
-            return rows;
+            return groups::rows(&self.threads, self.by_project, self.show_done);
         }
         let (named, others): (Vec<_>, Vec<_>) = self.threads.iter().partition(|thread| {
             let name = format!("{} {}", thread.title, thread.project).to_lowercase();
@@ -557,6 +568,10 @@ impl Workspace {
 
     fn select(&mut self, thread: ThreadInfo, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected.as_ref() == Some(&thread.session_id) {
+            if let Some(view) = &self.current {
+                view.update(cx, |view, cx| view.focus(window, cx));
+            }
+            cx.notify();
             return;
         }
         let view = match self.views.get(&thread.session_id) {
@@ -578,14 +593,21 @@ impl Workspace {
             },
             permission: thread.permission,
         };
-        self.show(view, config, window, cx);
+        self.show(view.clone(), config, window, cx);
+        view.update(cx, |view, cx| view.set_title(thread.title.clone(), cx));
     }
 
     fn render_new_thread(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let button = Button::new("new-thread")
-            .small()
+            .w_full()
             .outline()
-            .label("New thread");
+            .icon(IconName::Plus)
+            .label("New thread")
+            .tooltip(if cfg!(target_os = "macos") {
+                "⌘ N"
+            } else {
+                "Ctrl N"
+            });
         let toggle = cx.listener(|this, open: &bool, window, cx| {
             if *open {
                 this.open_new_thread(window, cx);
@@ -635,16 +657,19 @@ impl Workspace {
             .id("done")
             .role(Role::Button)
             .aria_expanded(self.show_done)
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
             .hover(move |row| row.bg(hover))
-            .when(highlighted, |row| row.border_1().border_color(ring))
+            .when(highlighted, |row| row.border_color(ring))
             .w_full()
-            .h(rems(2.75))
+            .h(rems(3.25))
             .px_3()
             .cursor_pointer()
             .text_sm()
             .text_color(cx.theme().muted_foreground)
             .child(format!("{arrow} Done ({count})"))
             .on_click(cx.listener(|this, _, _, cx| {
+                this.highlighted = None;
                 this.show_done = !this.show_done;
                 cx.notify();
             }))
@@ -653,7 +678,6 @@ impl Workspace {
 
     fn render_row(
         &self,
-        ix: usize,
         thread: ThreadInfo,
         found: Option<String>,
         highlighted: bool,
@@ -677,39 +701,84 @@ impl Workspace {
         };
         // The list is narrow, so found text takes the place of the project.
         let details = found.as_deref().unwrap_or(&thread.project).to_string();
-        let (id, done) = (thread.session_id.clone(), thread.done);
-        let space = rems(if done { 4.75 } else { 3.75 });
-        let mark = Button::new(("mark", ix))
+        let time = groups::relative_time(thread.active, chrono::Utc::now().timestamp());
+        let title = thread.title.clone();
+        let actions = thread_menu::builder(&thread, cx);
+        let more = Button::new(SharedString::from(format!("actions-{}", thread.session_id)))
             .xsmall()
-            .outline()
-            .label(if done { "Reopen" } else { "Done" })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                // The click must not select the thread too.
-                cx.stop_propagation();
-                this.set_done(&id, !done, cx);
-            }));
-        let mark = div()
-            .absolute()
-            .right_2()
-            .top(rems(0.625))
-            .rounded_md()
-            .bg(theme.sidebar)
-            .child(mark);
-        v_flex()
-            .id(("thread", ix))
-            .group("thread")
-            .relative()
-            .w_full()
-            .h(rems(2.75))
-            .px_3()
+            .ghost()
+            .icon(IconName::Ellipsis)
+            .accessibility_label("Thread actions")
+            .tooltip("Thread actions")
+            .dropdown_menu_with_anchor(Anchor::TopRight, actions.clone());
+        let body = v_flex()
+            .id("open")
+            .min_w_0()
+            .flex_1()
+            .h_full()
             .justify_center()
+            .gap_1()
             .cursor_pointer()
             .role(Role::Button)
-            .aria_label(thread.title.clone())
-            .hover(move |row| row.pr(space).bg(hover))
-            .when(highlighted, |row| {
-                row.pr(space).border_1().border_color(theme.ring)
-            })
+            .aria_label(title.clone())
+            .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .children(
+                        unread.then(|| div().flex_none().size(rems(0.38)).rounded_full().bg(color)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_sm()
+                            .truncate()
+                            .when(selected, |title| title.font_semibold())
+                            .when(unread, |title| title.font_weight(FontWeight::BOLD))
+                            .child(thread.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(theme.muted_foreground)
+                            .child(time),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .when(found.is_none(), |text| {
+                                text.font_family(theme.mono_font_family.clone())
+                            })
+                            .child(details),
+                    )
+                    .children(
+                        status.map(|status| div().flex_none().text_color(color).child(status)),
+                    ),
+            );
+        h_flex()
+            .id(SharedString::from(format!("thread-{}", thread.session_id)))
+            .relative()
+            .w_full()
+            .h(rems(3.25))
+            .pl_3()
+            .pr_1()
+            .gap_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
+            .hover(move |row| row.bg(hover))
+            .when(highlighted, |row| row.border_color(theme.ring))
             .when(selected, |row| {
                 row.bg(theme.secondary).child(
                     div()
@@ -721,39 +790,12 @@ impl Workspace {
                         .bg(theme.foreground),
                 )
             })
-            .child(
-                div()
-                    .text_sm()
-                    .truncate()
-                    .when(selected, |title| title.font_semibold())
-                    .when(unread, |title| title.font_weight(FontWeight::BOLD))
-                    .child(thread.title.clone()),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .when(found.is_none(), |text| {
-                                text.font_family(theme.mono_font_family.clone())
-                            })
-                            .child(details),
-                    )
-                    .children(
-                        status.map(|status| div().flex_none().text_color(color).child(status)),
-                    ),
-            )
-            .child(mark.when(!highlighted, |mark| {
-                mark.invisible()
-                    .group_hover("thread", |mark| mark.visible())
-            }))
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .child(body.on_click(cx.listener(move |this, _, window, cx| {
+                this.highlighted = None;
                 this.select(thread.clone(), window, cx);
-            }))
+            })))
+            .child(more)
+            .context_menu(actions)
             .into_any_element()
     }
 }
@@ -782,6 +824,11 @@ impl Render for Workspace {
         h_flex()
             .size_full()
             .key_context(CONTEXT)
+            .on_action(cx.listener(|this, _: &FindInThread, window, cx| {
+                if let Some(thread) = &this.current {
+                    thread.update(cx, |thread, cx| thread.open_find(window, cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &Search, window, cx| {
                 this.set_list(true, window, cx);
                 this.search
@@ -830,7 +877,8 @@ impl Render for Workspace {
                     .child(
                         Button::new("show-list")
                             .ghost()
-                            .label("›")
+                            .icon(IconName::PanelLeftOpen)
+                            .accessibility_label("Show threads")
                             .tooltip("Show threads")
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.set_list(true, window, cx)),
@@ -847,18 +895,43 @@ impl Render for Workspace {
                     .child(
                         TitleBar::new()
                             .window_controls(false)
-                            .h(rems(2.5))
+                            .h(rems(3.25))
                             .pr_2()
                             .border_0()
                             .bg(theme.sidebar)
                             // On macOS, the window buttons take this place.
                             .child(h_flex().gap_2().when(cfg!(windows), |brand| {
                                 brand
-                                    .child(img(LOGO.clone()).size(rems(1.25)))
-                                    .child(div().font_semibold().child("Vellkite"))
+                                    .child(img(LOGO.clone()).size(rems(1.8)))
+                                    .child(div().text_lg().font_semibold().child("Vellkite"))
                             }))
-                            .child(self.render_new_thread(cx)),
+                            .child(h_flex().when(self.current.is_some(), |actions| {
+                                actions
+                                    .child(
+                                        Button::new("focus-mode")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Maximize)
+                                            .accessibility_label("Focus mode")
+                                            .tooltip("Hide both sidebars")
+                                            .on_click(|_, window, cx| {
+                                                window.dispatch_action(Box::new(FocusMode), cx)
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("hide-list")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::PanelLeftClose)
+                                            .accessibility_label("Hide threads")
+                                            .tooltip("Hide threads")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_list(false, window, cx)
+                                            })),
+                                    )
+                            })),
                     )
+                    .child(div().px_2().pb_2().child(self.render_new_thread(cx)))
                     .child(
                         h_flex()
                             .px_2()
@@ -879,6 +952,8 @@ impl Render for Workspace {
                                             this.search.update(cx, |search, cx| {
                                                 search.set_value("", window, cx)
                                             });
+                                            // set_value suppresses InputEvent::Change.
+                                            this.search(cx);
                                             cx.stop_propagation();
                                         } else if let Some(thread) = &this.current {
                                             this.highlighted = None;
@@ -888,26 +963,31 @@ impl Render for Workspace {
                                             cx.notify();
                                         }
                                     }))
-                                    .child(Input::new(&self.search).cleanable(true)),
+                                    .child(
+                                        Input::new(&self.search)
+                                            .prefix(IconName::Search)
+                                            .cleanable(true),
+                                    ),
                             )
-                            .children(self.current.is_some().then(|| {
-                                Button::new("focus-mode")
+                            .children((!searching).then(|| {
+                                Button::new("thread-grouping")
                                     .ghost()
                                     .small()
-                                    .label("Focus")
-                                    .tooltip("Hide both sidebars")
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(Box::new(FocusMode), cx)
+                                    .icon(if self.by_project {
+                                        IconName::Calendar
+                                    } else {
+                                        IconName::Folder
                                     })
-                            }))
-                            .children(self.current.is_some().then(|| {
-                                Button::new("hide-list")
-                                    .ghost()
-                                    .small()
-                                    .label("‹")
-                                    .tooltip("Hide threads")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_list(false, window, cx)
+                                    .tooltip(if self.by_project {
+                                        "Group by date"
+                                    } else {
+                                        "Group by project"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.by_project = !this.by_project;
+                                        this.highlighted = None;
+                                        this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                                        cx.notify();
                                     }))
                             })),
                     )
@@ -937,8 +1017,20 @@ impl Render for Workspace {
                                             .as_ref()
                                             .is_some_and(|target| rows[ix].matches_target(target));
                                     match &rows[ix] {
+                                        Row::Heading(text) => h_flex()
+                                            .h(rems(3.25))
+                                            .px_3()
+                                            .text_xs()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_color(muted)
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(text.to_uppercase()),
+                                            )
+                                            .into_any_element(),
                                         Row::Thread(thread, found) => this.render_row(
-                                            ix,
                                             thread.clone(),
                                             found.clone(),
                                             highlighted,
@@ -976,6 +1068,82 @@ mod tests {
     use super::*;
     use gpui_kit::{TestAppContext, base::Root, test::TestWindowExt as _};
 
+    fn thread(id: &str) -> ThreadInfo {
+        ThreadInfo {
+            session_id: id.into(),
+            title: id.into(),
+            project: "test".into(),
+            file: PathBuf::new(),
+            cwd: PathBuf::new(),
+            permission: None,
+            active: 0,
+            done: false,
+            pinned: false,
+            renamed: false,
+        }
+    }
+
+    #[test]
+    fn project_groups_keep_recency_and_separate_pinned_and_done() {
+        let mut threads = ["a", "b", "c", "d", "e"].map(thread);
+        threads[1].project = "other".into();
+        threads[3].pinned = true;
+        threads[4].pinned = true;
+        threads[4].done = true;
+        let labels = |show_done| {
+            groups::rows(&threads, true, show_done)
+                .into_iter()
+                .map(|row| match row {
+                    Row::Heading(label) => label,
+                    Row::Thread(thread, _) => thread.session_id,
+                    Row::Done(count) => format!("Done {count}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut expected = vec!["Pinned", "d", "test", "a", "c", "other", "b", "Done 1"];
+        assert_eq!(labels(false), expected);
+        expected.push("e");
+        assert_eq!(labels(true), expected);
+    }
+
+    #[gpui_kit::test]
+    fn escape_clears_search_results_and_keyboard_target(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_keys(cx);
+        });
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let workspace = cx.new(|cx| {
+                let mut workspace = Workspace::new(None, window, cx);
+                workspace._refresh = Task::ready(());
+                workspace.threads = ["one", "two"].map(thread).into();
+                workspace.search.update(cx, |input, cx| {
+                    input.set_value("match", window, cx);
+                });
+                workspace.found = Some(HashMap::from([("two".into(), "match".into())]));
+                workspace
+            });
+            view = Some(workspace.clone());
+            Root::new(workspace, window, cx)
+        });
+        let view = view.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("down", cx);
+            assert!(view.read(cx).highlighted == Some(Target::Thread("two".into())));
+            window.press("escape", cx);
+            let workspace = view.read(cx);
+            assert!(workspace.search.read(cx).value().is_empty());
+            assert!(workspace.search.focus_handle(cx).is_focused(window));
+            assert!(workspace.highlighted.is_none());
+            assert!(workspace.found.is_none());
+            window.press("down", cx);
+            assert!(view.read(cx).highlighted == Some(Target::Thread("one".into())));
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn search_arrows_follow_the_thread_when_results_move(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -984,18 +1152,7 @@ mod tests {
             let workspace = cx.new(|cx| {
                 let mut workspace = Workspace::new(None, window, cx);
                 workspace._refresh = Task::ready(());
-                workspace.threads = ["one", "two"]
-                    .map(|id| ThreadInfo {
-                        session_id: id.into(),
-                        title: id.into(),
-                        project: "test".into(),
-                        file: PathBuf::new(),
-                        cwd: PathBuf::new(),
-                        permission: None,
-                        active: 0,
-                        done: false,
-                    })
-                    .into();
+                workspace.threads = ["one", "two"].map(thread).into();
                 workspace.selected = Some("two".into());
                 workspace
             });

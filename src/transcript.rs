@@ -177,10 +177,37 @@ impl Phase {
 }
 
 #[derive(Default)]
+pub struct Details {
+    pub at: Option<i64>,
+    pub model: Option<String>,
+    pub command: Option<String>,
+    pub full_output: Option<Arc<str>>,
+    pub elapsed: Option<u64>,
+    pub exit: Option<i64>,
+    pub progress: bool,
+}
+
+#[derive(Default)]
+pub struct History {
+    pub items: Vec<Item>,
+    details: HashMap<usize, Details>,
+}
+
+impl From<Vec<Item>> for History {
+    fn from(items: Vec<Item>) -> Self {
+        Self {
+            items,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct Transcript {
     /// Where it says that the latest reply failed.
     failed: Option<usize>,
     items: Vec<Item>,
+    details: HashMap<usize, Details>,
     todos: Vec<Phase>,
     /// Items of the message being streamed, by content index.
     streaming: HashMap<u64, usize>,
@@ -205,10 +232,15 @@ impl Transcript {
         &self.items
     }
 
+    pub fn details(&self, ix: usize) -> Option<&Details> {
+        self.details.get(&ix)
+    }
+
     /// Shows a sent message right away instead of waiting for the engine.
     pub fn push_sent(&mut self, text: String, images: Vec<Arc<Image>>) {
         self.failed = None;
         self.unconfirmed.push_back(text.clone());
+        self.details.entry(self.items.len()).or_default().at = Some(Utc::now().timestamp_millis());
         self.items.push(Item::User { text, images });
     }
 
@@ -322,12 +354,25 @@ impl Transcript {
         reply.lines().find(|line| !line.trim().is_empty())
     }
 
-    pub fn into_items(self) -> Vec<Item> {
-        self.items
+    pub fn into_items(self) -> History {
+        History {
+            items: self.items,
+            details: self.details,
+        }
     }
 
     /// Puts earlier items in place of the [`Item::Older`] at the start.
-    pub fn prepend(&mut self, older: Vec<Item>) {
+    pub fn prepend(&mut self, older: impl Into<History>) {
+        let History {
+            items: older,
+            mut details,
+        } = older.into();
+        details.extend(
+            self.details
+                .drain()
+                .map(|(ix, data)| (ix + older.len() - 1, data)),
+        );
+        self.details = details;
         let indexes = self
             .streaming
             .values_mut()
@@ -345,13 +390,18 @@ impl Transcript {
             Some("assistant") => {
                 self.finish_assistant(message, stored_at);
                 for block in blocks(message, "toolCall") {
-                    self.start_tool(&block["id"], &block["name"], &block["arguments"]);
+                    self.start_tool(&block["id"], &block["name"], &block["arguments"], stored_at);
                 }
             }
             Some("toolResult") => {
-                self.finish_tool(&message["toolCallId"], message, &message["isError"]);
+                self.finish_tool(
+                    &message["toolCallId"],
+                    message,
+                    &message["isError"],
+                    stored_at,
+                );
             }
-            _ => self.start_message(message),
+            _ => self.start_message(message, stored_at),
         }
     }
 
@@ -398,7 +448,7 @@ impl Transcript {
     pub fn apply(&mut self, record: &Value) -> Option<Changed> {
         match record["type"].as_str()? {
             "message_start" => {
-                self.start_message(&record["message"]);
+                self.start_message(&record["message"], Utc::now().timestamp_millis());
                 None
             }
             "message_update" => self.stream(&record["assistantMessageEvent"]),
@@ -406,7 +456,12 @@ impl Transcript {
                 self.finish_assistant(&record["message"], Utc::now().timestamp_millis())
             }
             "tool_execution_start" => {
-                self.start_tool(&record["toolCallId"], &record["toolName"], &record["args"]);
+                self.start_tool(
+                    &record["toolCallId"],
+                    &record["toolName"],
+                    &record["args"],
+                    Utc::now().timestamp_millis(),
+                );
                 None
             }
             "tool_execution_update" => {
@@ -417,14 +472,17 @@ impl Transcript {
                 *output = tail(&text_of(&record["partialResult"]));
                 Some(Changed(ix))
             }
-            "tool_execution_end" => {
-                self.finish_tool(&record["toolCallId"], &record["result"], &record["isError"])
-            }
+            "tool_execution_end" => self.finish_tool(
+                &record["toolCallId"],
+                &record["result"],
+                &record["isError"],
+                Utc::now().timestamp_millis(),
+            ),
             _ => None,
         }
     }
 
-    fn start_message(&mut self, message: &Value) {
+    fn start_message(&mut self, message: &Value, at: i64) {
         match message["role"].as_str() {
             Some("assistant") => {
                 self.failed = None;
@@ -442,6 +500,8 @@ impl Transcript {
                     .collect();
                 let empty = text.is_empty() && images.is_empty();
                 if !self.take_unconfirmed(&text) && !empty {
+                    self.details.entry(self.items.len()).or_default().at =
+                        message["timestamp"].as_i64().or((at > 0).then_some(at));
                     self.items.push(Item::User { text, images });
                 }
             }
@@ -493,6 +553,21 @@ impl Transcript {
                 _ => continue,
             };
             let text = text.as_str().unwrap_or_default();
+            if !text.trim().is_empty() {
+                let ix = streamed
+                    .get(&(index as u64))
+                    .copied()
+                    .unwrap_or(self.items.len());
+                let info = self.details.entry(ix).or_default();
+                info.at = message["timestamp"]
+                    .as_i64()
+                    .or((finished_at > 0).then_some(finished_at));
+                info.model = message["model"].as_str().map(str::to_owned);
+                info.progress = block["type"] == "text" && message["stopReason"] == "toolUse";
+                if info.progress && streamed.contains_key(&(index as u64)) {
+                    change = Some(Changed(ix));
+                }
+            }
             match streamed.get(&(index as u64)) {
                 Some(&ix) if self.items[ix] != item(text.into()) => {
                     self.items[ix] = item(text.into());
@@ -518,12 +593,18 @@ impl Transcript {
         change
     }
 
-    fn start_tool(&mut self, id: &Value, name: &Value, args: &Value) {
+    fn start_tool(&mut self, id: &Value, name: &Value, args: &Value, at: i64) {
         let Some(id) = id.as_str() else { return };
         if self.tools.contains_key(id) {
             return;
         }
         self.tools.insert(id.into(), self.items.len());
+        let info = self.details.entry(self.items.len()).or_default();
+        info.at = (at > 0).then_some(at);
+        info.command = args["command"]
+            .as_str()
+            .filter(|_| name == "bash")
+            .map(str::to_owned);
         self.items.push(Item::Tool {
             name: name.as_str().unwrap_or("tool").into(),
             summary: summarize(args),
@@ -534,11 +615,26 @@ impl Transcript {
         });
     }
 
-    fn finish_tool(&mut self, id: &Value, result: &Value, is_error: &Value) -> Option<Changed> {
+    fn finish_tool(
+        &mut self,
+        id: &Value,
+        result: &Value,
+        is_error: &Value,
+        at: i64,
+    ) -> Option<Changed> {
         let ix = *self.tools.get(id.as_str()?)?;
         if matches!(&self.items[ix], Item::Tool { name, .. } if name == "todo") {
             self.set_todos(&result["details"]);
         }
+        let info = self.details.entry(ix).or_default();
+        info.elapsed = result["details"]["durationMs"].as_u64().or_else(|| {
+            info.at
+                .filter(|&start| at >= start)
+                .map(|start| (at - start) as u64)
+        });
+        info.exit = result["details"]["exitCode"]
+            .as_i64()
+            .or(result["exitCode"].as_i64());
         let Item::Tool {
             output,
             patch,
@@ -549,7 +645,9 @@ impl Transcript {
         else {
             return None;
         };
-        *output = tail(&text_of(result));
+        let text = text_of(result);
+        *output = tail(&text);
+        info.full_output = (*output != text).then(|| text.into());
         *patch = result["details"]["patch"].as_str().map(Patch::new);
         *images = blocks(result, "image")
             .filter_map(attachments::decode)
@@ -689,6 +787,31 @@ mod tests {
         thread.apply(&json!({"type": "tool_execution_end", "toolCallId": "t",
             "result": {"content": [], "details": list("completed")}, "isError": false}));
         assert_eq!(status(&thread), TaskStatus::Done);
+    }
+
+    #[test]
+    fn tool_metadata_and_full_text_survive_history_loading() {
+        let mut history = Transcript::default();
+        history.load(
+            &json!({"role":"assistant","stopReason":"toolUse","model":"test","content":[
+                {"type":"text","text":"Checking"},
+                {"type":"toolCall","id":"call","name":"bash","arguments":{"command":"echo test"}}
+            ]}),
+            10,
+        );
+        let output = "a".repeat(MAX_OUTPUT_CHARS + 1);
+        history.load(&json!({"role":"toolResult","toolCallId":"call","details":{"exitCode":0},"content":output}), 125);
+        let mut thread = Transcript::default();
+        thread.items.push(Item::Older("before".into()));
+        thread.load(&json!({"role":"user","content":"next"}), 200);
+        thread.prepend(history.into_items());
+        assert!(thread.details(0).unwrap().progress);
+        let details = thread.details(1).unwrap();
+        assert_eq!(details.command.as_deref(), Some("echo test"));
+        assert_eq!(details.exit, Some(0));
+        assert_eq!(details.elapsed, Some(115));
+        assert_eq!(details.full_output.as_deref(), Some(output.as_str()));
+        assert_eq!(thread.details(2).unwrap().at, Some(200));
     }
 
     #[test]

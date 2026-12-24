@@ -53,7 +53,11 @@ use crate::{
 };
 
 mod activity;
+mod find;
+mod inspector;
+mod models;
 mod panel;
+mod turns;
 
 pub use panel::window_bar;
 
@@ -152,7 +156,37 @@ enum Preview {
     Unavailable,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct ComposerLayout {
+    rows: usize,
+    tight: bool,
+    suggestions: f32,
+}
+
+impl ComposerLayout {
+    fn fit(width: f32, height: f32, picking: bool) -> Self {
+        let tight = width < 23.;
+        let chrome = if tight { 5.5 } else { 4.5 };
+        let available = (height * 0.4 - chrome).max(1.5);
+        let suggestions = if picking {
+            (available - 1.5).clamp(2.25, 10.)
+        } else {
+            0.
+        };
+        let rows = ((available - suggestions) / 1.5).clamp(1., 10.) as usize;
+        Self {
+            rows,
+            tight,
+            suggestions,
+        }
+    }
+}
+
 pub struct ThreadView {
+    title: String,
+    inspector: Option<inspector::Inspector>,
+    find: Option<find::Find>,
+    composer_layout: Option<ComposerLayout>,
     /// None until the engine opens, and after it stops or lets go of the thread.
     engine: Option<Engine>,
     /// The model that the stored thread last used, until the engine opened it.
@@ -225,7 +259,7 @@ pub struct ThreadView {
     /// The text for which you closed the list of commands.
     unpicked: Option<String>,
     picker_scroll: ScrollHandle,
-    model_menu: Menu,
+    model_picker: Option<Entity<models::ModelPicker>>,
     thinking_menu: Menu,
     session: SharedString,
     phase: Phase,
@@ -246,6 +280,13 @@ pub struct ThreadView {
 }
 
 impl ThreadView {
+    pub fn set_title(&mut self, title: String, cx: &mut Context<Self>) {
+        if self.title != title {
+            self.title = title;
+            cx.notify();
+        }
+    }
+
     pub fn layout_changed(&mut self, cx: &mut Context<Self>) {
         self.peeking = false;
         self.scroller
@@ -287,6 +328,10 @@ impl ThreadView {
             });
 
         Self {
+            title: "New thread".into(),
+            inspector: None,
+            find: None,
+            composer_layout: None,
             engine: None,
             last_model: None,
             model_id: None,
@@ -345,7 +390,7 @@ impl ThreadView {
             picked: 0,
             unpicked: None,
             picker_scroll: ScrollHandle::new(),
-            model_menu: Menu::default(),
+            model_picker: None,
             thinking_menu: Menu::default(),
             session: "Starting…".into(),
             phase: Phase::Opening,
@@ -767,6 +812,7 @@ impl ThreadView {
                 scroller.reset(count, cx);
                 scroller.scroll_to_end(cx);
             });
+            self.refresh_find(cx);
         } else {
             self.transcript.update_todos(transcript);
         }
@@ -797,7 +843,12 @@ impl ThreadView {
         .detach();
     }
 
-    fn show_older(&mut self, leaf: &str, older: Result<Vec<Item>>, cx: &mut Context<Self>) {
+    fn show_older(
+        &mut self,
+        leaf: &str,
+        older: Result<impl Into<crate::transcript::History>>,
+        cx: &mut Context<Self>,
+    ) {
         self.loading_older = false;
         // The thread may have been replaced while the file was being read.
         if !matches!(self.transcript.items().first(), Some(Item::Older(id)) if id == leaf) {
@@ -805,16 +856,16 @@ impl ThreadView {
         }
         let problem = |text: String| Item::Notice { text, error: true };
         let missing = || problem("Older messages are missing from the thread's file.".into());
-        let mut older = older.unwrap_or_else(|error| {
-            vec![problem(format!("Could not read older messages: {error:#}"))]
+        let mut older = older.map(Into::into).unwrap_or_else(|error| {
+            vec![problem(format!("Could not read older messages: {error:#}"))].into()
         });
-        match older.first_mut() {
+        match older.items.first_mut() {
             Some(first @ Item::Older(_)) => *first = missing(),
             Some(_) => {}
-            None => older.push(missing()),
+            None => older.items.push(missing()),
         }
 
-        let count = older.len();
+        let count = older.items.len();
         self.transcript.prepend(older);
         let moved = |ix: usize| ix + count - 1;
         self.markdown = self
@@ -835,6 +886,7 @@ impl ThreadView {
         self.expanded = self.expanded.drain().map(moved).collect();
         self.open_groups = self.open_groups.drain().map(moved).collect();
         self.sync_rows(Some(count), cx);
+        self.refresh_find(cx);
         cx.notify();
     }
 
@@ -889,12 +941,17 @@ impl ThreadView {
         }
     }
 
+    fn can_send(&self, cx: &App) -> bool {
+        self.phase == Phase::Ready
+            && self.reading_file.is_none()
+            && (!self.attachments.is_empty() || !self.input.read(cx).value().trim().is_empty())
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value().trim().to_string();
-        let empty = text.is_empty() && self.attachments.is_empty();
-        if empty || self.phase != Phase::Ready || self.reading_file.is_some() {
+        if !self.can_send(cx) {
             return;
         }
+        let text = self.input.read(cx).value().trim().to_string();
         if self.busy && text.split_whitespace().next() == Some("/compact") {
             self.notice(
                 "You can compact the thread after the agent finishes.",
@@ -1185,7 +1242,8 @@ impl ThreadView {
                     this.disconnect();
                     this.phase = Phase::Stopped;
                     this.session = "Not running".into();
-                    let text = format!("Lost the engine ({reason}). Select another thread and come back to reconnect.");
+                    let text =
+                        format!("Lost the engine ({reason}). Select Reconnect to try again.");
                     this.transcript.push_notice(text, true);
                     None
                 }
@@ -1668,14 +1726,23 @@ impl ThreadView {
     }
 
     fn render_thinking(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let label = models::thinking_label(&self.thinking);
         let button = Button::new("thinking")
             .ghost()
-            .label(if compact {
-                self.thinking.clone()
-            } else {
-                format!("Thinking: {}", self.thinking)
+            .dropdown_caret(!self.composer_layout.is_some_and(|l| l.tight))
+            .tooltip(format!("Thinking level: {label}"))
+            .when(compact, |button| button.small())
+            .map(|button| {
+                if self.composer_layout.is_some_and(|l| l.tight) {
+                    button
+                        .icon(IconName::Brain)
+                        .accessibility_label(format!("Thinking: {label}"))
+                } else if compact {
+                    button.label(label)
+                } else {
+                    button.label(format!("Thinking: {label}"))
+                }
             })
-            .when(compact, |button| button.small().tooltip("Thinking level"))
             .disabled(self.phase != Phase::Ready);
         let toggle = cx.listener(|this, open: &bool, window, cx| {
             if *open {
@@ -1703,7 +1770,7 @@ impl ThreadView {
             move |menu, _, _| {
                 levels.iter().fold(menu, |menu, level| {
                     let (view, level) = (view.clone(), level.clone());
-                    let item = PopupMenuItem::new(level.clone())
+                    let item = PopupMenuItem::new(models::thinking_label(&level))
                         .checked(level == current)
                         .on_click(move |_, _, cx| {
                             view.update(cx, |view, cx| view.set_thinking(&level, cx));
@@ -1767,8 +1834,12 @@ impl ThreadView {
         Some(v_flex().gap_2().children(rows))
     }
 
-    fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let suggestions = self.suggestions(cx);
+    fn render_suggestions(
+        &self,
+        suggestions: Vec<Entry>,
+        layout: ComposerLayout,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
         if suggestions.is_empty() {
             return None;
         }
@@ -1784,14 +1855,14 @@ impl ThreadView {
                 .rounded_md()
                 .cursor_pointer()
                 .when(ix == self.picked, |row| row.bg(accent))
-                .child(div().flex_none().child(entry.text))
-                .child(
+                .child(div().min_w_0().truncate().child(entry.text))
+                .children((!layout.tight).then(|| {
                     div()
                         .min_w_0()
                         .truncate()
                         .text_color(muted)
-                        .child(entry.description),
-                )
+                        .child(entry.description)
+                }))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.picked = ix;
                     this.pick(window, cx);
@@ -1801,7 +1872,7 @@ impl ThreadView {
             v_flex()
                 .id("suggestions")
                 .track_scroll(&self.picker_scroll)
-                .max_h(px(240.))
+                .max_h(rems(layout.suggestions))
                 .overflow_y_scroll()
                 .p_1()
                 .rounded_lg()
@@ -1815,6 +1886,9 @@ impl ThreadView {
     fn render_model(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let button = Button::new("model")
             .ghost()
+            .dropdown_caret(true)
+            .max_w(rems(if compact { 10. } else { 17. }))
+            .tooltip(self.session.clone())
             .when(compact, |button| button.small())
             .label(self.session.clone())
             .disabled(self.phase != Phase::Ready || self.models.is_empty());
@@ -1822,39 +1896,38 @@ impl ThreadView {
             if *open {
                 this.open_models(window, cx);
             } else {
-                this.model_menu.close();
+                this.model_picker = None;
+                this.focus(window, cx);
                 cx.notify();
             }
         });
-        self.model_menu
-            .render("model-menu", Anchor::BottomLeft, button, toggle, cx)
+        let picker = self.model_picker.clone();
+        gpui_kit::component::popover::Popover::new("model-menu")
+            .anchor(Anchor::BottomLeft)
+            .trigger(button)
+            .open(picker.is_some())
+            .on_open_change(toggle)
+            .when_some(picker.as_ref(), |popover, picker| {
+                popover.track_focus(&picker.read(cx).search.focus_handle(cx))
+            })
+            .content(move |_, window, _| {
+                let width = rems(21.)
+                    .to_pixels(window.rem_size())
+                    .min(window.viewport_size().width - px(32.));
+                div().w(width).children(picker.clone())
+            })
     }
 
     fn open_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.models.is_empty() {
             return self.notice("The engine offers no other model.", false, cx);
         }
-        let (view, models, current) = (cx.entity(), self.models.clone(), self.session.clone());
-        let back = self.input.focus_handle(cx);
-        Menu::open(
-            self,
-            |this| &mut this.model_menu,
-            Some(back),
-            move |menu, _, _| {
-                let menu = menu.scrollable(true).max_h(px(400.));
-                models.iter().fold(menu, |menu, model| {
-                    let (view, model) = (view.clone(), model.clone());
-                    let item = PopupMenuItem::new(format!("{} ({})", model.name, model.provider))
-                        .checked(model.name == current)
-                        .on_click(move |_, _, cx| {
-                            view.update(cx, |view, cx| view.set_model(&model, cx));
-                        });
-                    menu.item(item)
-                })
-            },
-            window,
-            cx,
-        );
+        let view = cx.weak_entity();
+        let picker = cx.new(|cx| models::ModelPicker::new(self, view, window, cx));
+        let search = picker.read(cx).search.focus_handle(cx);
+        self.model_picker = Some(picker);
+        cx.notify();
+        window.defer(cx, move |window, cx| search.focus(window, cx));
     }
 
     fn answer(&mut self, choice: usize, cx: &mut Context<Self>) {
@@ -1959,6 +2032,10 @@ impl ThreadView {
         }
         if let Some(row) = activity::position(&self.rows, ix) {
             self.scroller.update(cx, |scroller, cx| {
+                let top = scroller.logical_scroll_top();
+                if self.expanded.contains(&ix) && top.item_ix <= row {
+                    scroller.scroll_to_offset(top, cx);
+                }
                 scroller.remeasure_items(row..row + 1, cx);
             });
         }
@@ -2014,6 +2091,13 @@ impl ThreadView {
         if matches!(self.transcript.items()[ix], Item::Older(_)) {
             self.load_older(cx);
         }
+        if let Some(images) = activity::gallery(self.transcript.items(), ix, &self.open_groups) {
+            return div()
+                .px_5()
+                .py_1()
+                .child(self.thumbnails(ix, &images, cx))
+                .into_any_element();
+        }
         self.prepare_diff(ix, cx);
         let theme = cx.theme();
         let item = &self.transcript.items()[ix];
@@ -2035,38 +2119,14 @@ impl ThreadView {
                 .text_color(theme.muted_foreground)
                 .child("Loading older messages…")
                 .into_any_element(),
-            Item::User { text, images } => row
-                .pt_4()
-                .pb_2()
-                .flex()
-                .flex_col()
-                .items_end()
-                .gap_2()
-                .children((!images.is_empty()).then(|| {
-                    // A fixed size, so nothing jumps when an image finishes decoding.
-                    h_flex()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap_2()
-                        .children(images.iter().map(|image| {
-                            img(image.clone())
-                                .w(px(240.))
-                                .h(px(160.))
-                                .object_fit(ObjectFit::Contain)
-                        }))
-                }))
-                .children((!text.is_empty()).then(|| {
-                    div()
-                        .max_w(relative(0.85))
-                        .pl_4()
-                        .py_1()
-                        .border_l_2()
-                        .border_color(theme.muted_foreground)
-                        .text_size(rems(1.))
-                        .child(text.clone())
-                }))
+            Item::User { .. } => row
+                .child(self.user_message(ix, keyboard, cx))
                 .into_any_element(),
             Item::Assistant(text) => {
+                let progress = self
+                    .transcript
+                    .details(ix)
+                    .is_some_and(|info| info.progress);
                 let shown = self.reveals.get(&ix).map_or(text.as_str(), Reveal::shown);
                 let state = self
                     .markdown
@@ -2084,14 +2144,17 @@ impl ThreadView {
                     .tooltip("Copy the reply")
                     .value(text.clone());
                 row.group("reply")
-                    .py_3()
+                    .when(progress, |row| {
+                        row.py_1().text_sm().text_color(cx.theme().muted_foreground)
+                    })
+                    .when(!progress, |row| row.py_3().text_size(rems(1.)))
                     .relative()
                     // Leaves room for the button, so it never covers text.
                     .pr(rems(3.))
                     .child(
                         TextView::new(state)
                             .selectable(true)
-                            .stream_fade(true)
+                            .stream_fade(!cx.reduce_motion())
                             .code_block_actions(move |code, _, _| {
                                 let copy = Clipboard::new("copy-code").tooltip("Copy the code");
                                 copy_control(copy.value(code.code()))
@@ -2143,78 +2206,106 @@ impl ThreadView {
                 images,
                 status,
             } => {
-                let status = match status {
-                    ToolStatus::Running => Some(("running…", theme.link)),
-                    ToolStatus::Done => None,
-                    ToolStatus::Failed => Some(("failed", theme.danger)),
+                let info = self.transcript.details(ix);
+                let (mark, color) = match status {
+                    ToolStatus::Running => ("Running", theme.link),
+                    ToolStatus::Done => ("✓", theme.muted_foreground),
+                    ToolStatus::Failed => ("Failed", theme.danger),
                 };
                 let (icon, name) = tools::look(name);
                 let expanded = self.expanded.contains(&ix);
                 let preview = self.diffs.get(&ix).filter(|_| expanded);
-                let show_output = expanded
-                    && matches!(preview, None | Some(Preview::Unavailable))
-                    && !output.is_empty();
+                let command = info.and_then(|info| info.command.as_deref());
+                let full = info.and_then(|info| info.full_output.clone());
                 row.py(px(3.))
                     .child(
                         step(("tool", ix), icon, name, expanded, cx)
-                            .child(div().min_w_0().truncate().child(summary.clone()))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .when(!expanded, |text| text.truncate())
+                                    .child(summary.clone()),
+                            )
                             .children(patch.as_ref().map(|patch| {
                                 div()
                                     .flex_none()
                                     .child(format!("+{} −{}", patch.added, patch.removed))
                             }))
-                            .children(status.map(|(text, color)| {
-                                div().flex_none().text_color(color).child(text)
+                            .children(info.and_then(|i| i.elapsed).map(|ms| {
+                                div()
+                                    .flex_none()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .child(if ms < 1000 {
+                                        format!("{ms}ms")
+                                    } else {
+                                        format!("{:.1}s", ms as f64 / 1000.)
+                                    })
                             }))
+                            .child(div().flex_none().text_color(color).child(mark))
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
                             .test_support(),
                     )
-                    .children((!images.is_empty()).then(|| {
-                        // A fixed size, so nothing jumps when an image finishes decoding.
-                        let (width, height) = if expanded { (720., 540.) } else { (320., 200.) };
-                        h_flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .mt_2()
-                            .children(images.iter().map(|image| {
-                                img(image.clone())
-                                    .w(px(width))
-                                    .h(px(height))
-                                    .object_fit(ObjectFit::Contain)
-                            }))
-                    }))
-                    .children(preview.and_then(|preview| {
+                    .children((!images.is_empty()).then(|| self.thumbnails(ix, images, cx)))
+                    .children(
+                        command
+                            .filter(|_| expanded)
+                            .map(|command| self.output_block(ix, "Command", command, None, cx)),
+                    )
+                    .children(
+                        patch
+                            .as_ref()
+                            .filter(|_| expanded)
+                            .map(|patch| self.output_bar(ix, "Patch", patch.text.clone(), cx)),
+                    )
+                    .children(preview.map(|preview| {
                         match preview {
-                            Preview::Parsing(_) => {
-                                Some(div().mt_1().text_xs().child("Preparing diff…"))
-                            }
-                            Preview::Unavailable => None,
-                            Preview::Ready(diff, height) => Some(
-                                div()
-                                    .mt_1()
-                                    .h(*height)
-                                    .rounded_md()
-                                    .overflow_hidden()
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .child(
-                                        Diff::new(diff).header_visible(false).size_full().text_xs(),
-                                    ),
-                            ),
+                            Preview::Parsing(_) => div().mt_1().text_xs().child("Preparing diff…"),
+                            Preview::Unavailable => div()
+                                .text_xs()
+                                .child("Preview unavailable. Open the patch to see the raw diff."),
+                            Preview::Ready(diff, height) => div()
+                                .mt_1()
+                                .h(*height)
+                                .rounded_md()
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(theme.border)
+                                .child(Diff::new(diff).header_visible(false).size_full().text_xs()),
                         }
                     }))
-                    .when(show_output, |row| {
-                        row.child(
-                            div()
-                                .mt_1()
-                                .p_2()
-                                .rounded_md()
-                                .bg(theme.muted)
-                                .font_family(theme.mono_font_family.clone())
-                                .text_xs()
-                                .child(output.clone()),
+                    .children((expanded && !output.is_empty()).then(|| {
+                        self.output_block(
+                            ix,
+                            if *status == ToolStatus::Failed {
+                                "Error"
+                            } else {
+                                "Output"
+                            },
+                            output,
+                            full,
+                            cx,
                         )
-                    })
+                    }))
+                    .children(
+                        (expanded && output.is_empty() && patch.is_none() && images.is_empty())
+                            .then(|| {
+                                div()
+                                    .py_1()
+                                    .text_xs()
+                                    .child(if *status == ToolStatus::Running {
+                                        "Waiting for output…"
+                                    } else {
+                                        "No output returned."
+                                    })
+                            }),
+                    )
+                    .children(info.and_then(|i| i.exit).filter(|_| expanded).map(|code| {
+                        div()
+                            .text_xs()
+                            .text_color(color)
+                            .child(format!("Exit {code}"))
+                    }))
                     .into_any_element()
             }
             Item::Compaction(compaction) => row
@@ -2229,7 +2320,7 @@ impl ThreadView {
             Item::Stats(stats) => row
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(usage::turn_line(stats))
+                .child(self.turn_stats(ix, stats, cx))
                 .into_any_element(),
             Item::Notice { text, error } => row
                 .text_sm()
@@ -2394,6 +2485,7 @@ fn step(
         .map(|row| activity::disclosure(row, expanded, cx))
         .gap_2()
         .text_xs()
+        .child(div().flex_none().child(if expanded { "▾" } else { "▸" }))
         .child(Icon::new(icon).size(rems(0.75)).flex_none())
         .child(div().flex_none().font_medium().child(name))
 }
@@ -2412,7 +2504,8 @@ impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prepare_answer(window, cx);
         let view = cx.entity();
-        let ready = self.phase == Phase::Ready;
+        let can_send = self.can_send(cx);
+        let send_label = if self.busy { "Steer" } else { "Send" };
         let status = match (self.compacting, self.busy) {
             (true, _) => "Compacting…",
             (_, true) => "Working…",
@@ -2423,7 +2516,32 @@ impl Render for ThreadView {
         let open = self.panel_open(window, cx);
         let layout = crate::layout::Layout::get(cx);
         let width = layout.width(window);
-        let compact = width - layout.left(width) < 32.;
+        let chat_width = width
+            - layout.left(width)
+            - if open && !self.peeking {
+                layout.panel
+            } else {
+                0.
+            };
+        let compact = chat_width < 40.;
+        let suggestions = self.suggestions(cx);
+        let height = f32::from(window.viewport_size().height) / f32::from(layout.size);
+        let fit = ComposerLayout::fit(chat_width, height, !suggestions.is_empty());
+        if self.composer_layout != Some(fit) {
+            self.composer_layout = Some(fit);
+            self.input.update(cx, |input, cx| {
+                input.set_auto_grow(1, fit.rows, cx);
+                input.set_placeholder(
+                    if fit.tight {
+                        "Message…"
+                    } else {
+                        "Message · $ skills · / commands"
+                    },
+                    window,
+                    cx,
+                );
+            });
+        }
         let mac_inset = cfg!(target_os = "macos") && !layout.list_open(width);
 
         let thread = v_flex()
@@ -2439,26 +2557,42 @@ impl Render for ThreadView {
                 this.queue_files(files, window, cx);
                 this.focus(window, cx);
             }))
+            .child(self.conversation_bar(
+                chat_width,
+                !open || self.peeking || mac_inset,
+                layout.focus,
+                cx,
+            ))
+            .children(self.find_bar(cx))
             .children(
-                (!open || self.peeking || mac_inset)
-                    .then(|| window_bar(window, cx))
-                    .flatten(),
+                (self.rows.is_empty() && self.phase == Phase::Ready).then(|| {
+                    v_flex()
+                        .px_5()
+                        .pt_4()
+                        .gap_1()
+                        .child(div().font_semibold().child("Start a conversation"))
+                        .child(
+                            div().text_color(cx.theme().muted_foreground).child(
+                                "Ask about this project, drop a file, or type / for commands.",
+                            ),
+                        )
+                }),
             )
             .child(
                 div().flex_1().min_h_0().child(
                     MessageScroller::new("thread", self.scroller.clone(), move |ix, window, cx| {
-                        let item = view.update(cx, |this, cx| match this.rows[ix] {
-                            activity::Row::Group(start) => this.render_group(start, cx),
-                            activity::Row::Item(item) => {
-                                let keyboard = window.last_input_was_keyboard()
-                                    && !this.input.focus_handle(cx).is_focused(window);
-                                this.render_item(item, keyboard, cx)
-                            }
+                        let item = view.update(cx, |this, cx| {
+                            let keyboard = window.last_input_was_keyboard()
+                                && !this.input.focus_handle(cx).is_focused(window);
+                            let body = this.render_turn_row(ix, keyboard, cx);
+                            this.highlight_match(ix, body, cx)
                         });
                         div().w_full().max_w(READING_WIDTH).mx_auto().child(item)
                     })
                     // Each item has the space that suits it.
                     .with_row_style(StyleRefinement::default().p_0())
+                    .with_jump_button_renderer(|button| button.small().label("Jump to latest"))
+                    .with_jump_button_transition(Duration::from_millis(140))
                     .size_full(),
                 ),
             )
@@ -2471,6 +2605,18 @@ impl Render for ThreadView {
                     .pt_1()
                     .pb_3()
                     .gap_2()
+                    .when(fit.tight, |row| row.px_2().pb_1().gap_1())
+                    .children(
+                        (self.phase == Phase::Stopped && self.config.is_some()).then(|| {
+                            h_flex().justify_between().child("Disconnected").child(
+                                Button::new("reconnect")
+                                    .small()
+                                    .outline()
+                                    .label("Reconnect")
+                                    .on_click(cx.listener(|this, _, _, cx| this.reopen(cx))),
+                            )
+                        }),
+                    )
                     .children(self.render_accounts(cx))
                     .children(
                         self.dialogs
@@ -2497,9 +2643,13 @@ impl Render for ThreadView {
                             )
                     }))
                     .children((!self.attachments.is_empty()).then(|| {
-                        h_flex().flex_wrap().gap_2().children(
-                            self.attachments.iter().enumerate().map(|(ix, image)| {
+                        h_flex()
+                            .id("attachment-strip")
+                            .overflow_x_scroll()
+                            .gap_2()
+                            .children(self.attachments.iter().enumerate().map(|(ix, image)| {
                                 h_flex()
+                                    .flex_none()
                                     .gap_1()
                                     .child(
                                         img(image.clone())
@@ -2515,10 +2665,9 @@ impl Render for ThreadView {
                                                 cx.notify();
                                             })),
                                     )
-                            }),
-                        )
+                            }))
                     }))
-                    .children(self.render_suggestions(cx))
+                    .children(self.render_suggestions(suggestions, fit, cx))
                     .child(
                         div()
                             .bg(cx.theme().muted)
@@ -2535,6 +2684,7 @@ impl Render for ThreadView {
                                 div()
                                     .px_1()
                                     .py_3()
+                                    .when(compact, |row| row.py_1())
                                     .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
                                         this.move_pick(true, cx)
                                     }))
@@ -2604,7 +2754,8 @@ impl Render for ThreadView {
                                             )
                                             // The open panel shows it.
                                             .children(
-                                                (!open).then(|| self.render_context(compact, cx)),
+                                                (!open && !fit.tight)
+                                                    .then(|| self.render_context(compact, cx)),
                                             )
                                             .when(!compact || self.compacting, |row| {
                                                 row.child(status)
@@ -2616,6 +2767,10 @@ impl Render for ThreadView {
                                             .flex_wrap()
                                             .gap_2()
                                             .when(compact, |row| row.gap_1())
+                                            .children(
+                                                (!open && fit.tight)
+                                                    .then(|| self.render_context(true, cx)),
+                                            )
                                             .when(self.busy, |row| {
                                                 row.child(
                                                     Button::new("stop")
@@ -2641,20 +2796,25 @@ impl Render for ThreadView {
                                                         },
                                                     )),
                                             )
-                                            .child(
+                                            .children((!self.busy || can_send).then(|| {
                                                 Button::new("send")
                                                     .primary()
                                                     .when(compact, |button| button.small())
                                                     .icon(IconName::ArrowUp)
-                                                    .tooltip("Send (Enter)")
-                                                    .accessibility_label("Send")
-                                                    .disabled(!ready || self.reading_file.is_some())
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.submit(window, cx)
-                                                        },
-                                                    )),
-                                            ),
+                                                    .tooltip(if self.busy {
+                                                        "Steer the running agent (Enter)"
+                                                    } else {
+                                                        "Send (Enter)"
+                                                    })
+                                                    .accessibility_label(send_label)
+                                                    .when(self.busy && !compact, |button| {
+                                                        button.label("Steer")
+                                                    })
+                                                    .disabled(!can_send)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.submit(window, cx)
+                                                    }))
+                                            })),
                                     ),
                             ),
                     ),
@@ -2669,6 +2829,7 @@ impl Render for ThreadView {
             .text_sm()
             .child(thread)
             .children(open.then(|| self.render_panel(cx)))
+            .children(self.render_inspector(cx))
     }
 }
 
@@ -2677,6 +2838,17 @@ mod tests {
     use gpui_kit::{App, TestAppContext, base::Root, test::TestWindowExt as _};
 
     use super::*;
+
+    #[test]
+    fn short_windows_reserve_space_for_conversation() {
+        let short = ComposerLayout::fit(16., 555. / 24., false);
+        assert!(short.tight);
+        assert_eq!(short.rows, 2);
+        let picking = ComposerLayout::fit(16., 555. / 24., true);
+        assert_eq!(picking.rows, 1);
+        assert!(picking.suggestions < 3.);
+        assert_eq!(ComposerLayout::fit(44., 100., false).rows, 10);
+    }
 
     #[gpui_kit::test]
     fn queued_paths_keep_order_and_block_early_send(cx: &mut TestAppContext) {
@@ -2800,7 +2972,15 @@ mod tests {
             });
         };
 
-        act(&|window, cx| window.input("hello", cx));
+        act(&|window, cx| {
+            assert_eq!(window.find("send").disabled(), Some(true));
+            window.input("hello", cx);
+        });
+        act(&|window, cx| {
+            assert_eq!(window.find("send").disabled(), None);
+            assert!(view.read(cx).can_send(cx));
+            assert_eq!(window.find("send").label(), Some("Send"));
+        });
         act(&|window, cx| window.press("enter", cx));
         let prompt = next();
         assert_eq!(prompt["type"], "prompt");
@@ -2813,7 +2993,11 @@ mod tests {
             receive(json!({"type": "agent_start"}), cx);
         });
 
-        act(&|window, cx| window.input("wait", cx));
+        act(&|window, cx| {
+            assert!(window.try_find("send").is_none());
+            window.input("wait", cx);
+        });
+        act(&|window, _| assert_eq!(window.find("send").label(), Some("Steer")));
         act(&|window, cx| window.click("send", cx));
         assert_eq!(next()["streamingBehavior"], "steer");
         act(&|window, cx| window.click("stop", cx));
@@ -3089,8 +3273,14 @@ mod tests {
         });
         act(&|window, cx| window.input("/model", cx));
         act(&|window, cx| window.press("enter", cx));
-        act(&|window, cx| window.press("down", cx));
-        act(&|window, cx| window.press("enter", cx));
+        act(&|window, cx| {
+            assert!(window.try_find(("model-choice", 0_usize)).is_some());
+            window.press("down", cx)
+        });
+        act(&|window, cx| {
+            assert!(window.try_find(("model-choice", 0_usize)).is_some());
+            window.press("enter", cx)
+        });
         assert_eq!(next()["modelId"], "a");
         act(&|window, cx| window.input("/model", cx));
         act(&|window, cx| window.press("enter", cx));
@@ -3102,6 +3292,10 @@ mod tests {
             input.update(cx, |input, cx| input.set_value("", window, cx));
         });
 
+        act(&|window, cx| {
+            assert!(window.try_find("compact").is_none());
+            window.click("toggle-compaction", cx);
+        });
         act(&|window, cx| {
             let input = view.read(cx).compact_input.clone();
             input.update(cx, |input, cx| input.focus(window, cx));

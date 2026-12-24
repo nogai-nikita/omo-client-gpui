@@ -66,20 +66,24 @@ The Graphite interface keeps the conversation in the center, threads on the left
 ### Find and organize threads
 
 - **Search** matches titles, projects, and messages, including those in done threads. It skips tool output. Use ↑ and ↓ to highlight a result and Enter to open it. Escape clears the query; press it again to return to the composer.
-- **Done** appears when you hover over a thread. To bring a thread back, select **Reopen** or send it a message. Vellkite reads archived status from OmO, but marking a thread done in Vellkite doesn’t change it in OmO.
+- **Find in messages** (the magnifying glass in the conversation header) searches this thread’s messages rather than the thread list. Use ↑ and ↓ to move between matches. Escape returns to the composer.
+- **Group by project** with the folder button beside Search. The calendar button switches back to date groups. Pinned threads stay at the top.
+- Right-click a thread or select **…** to **Pin**, **Rename**, or mark it **Done**. **Reset title** restores the source title. Pins and custom titles are local to Vellkite.
+- To bring a done thread back, select **Reopen** or send it a message. Vellkite reads archived status from OmO, but marking a thread done in Vellkite doesn’t change it in OmO.
 - **Notifications** tell you when another thread finishes or needs an answer. Select a notification to open the thread, or look for a bold title in the list. Notifications stop when you quit Vellkite.
 
 On macOS, allow notifications when prompted. When running from Cargo rather than the installed app, notifications may appear under **Script Editor** and won’t open the thread when clicked.
 
 ### Write a message
 
-Select the model and thinking level in the composer. The thinking level applies to the current thread. In a narrow window, the level appears without the **Thinking** label.
+Open the model picker to search by model or provider. Star a model to keep it in **Favorites**. Vellkite remembers the last four selections and lists favorites only once. Use the thinking menu to adjust the level for this thread. In very narrow layouts, look for the brain icon.
 
 | Control | What it does |
 | --- | --- |
 | Bookmark · **Prompts** | Save the current message as a reusable prompt, or insert a saved prompt at the cursor. |
 | Paperclip · **Attach files** | Choose files. You can also paste images or drop files onto the window. |
-| Up arrow · **Send** | Send the message once pending attachments finish loading. |
+| Up arrow · **Send** | Send a message. During a running turn, **Steer** sends your follow-up to the working agent. |
+| **Stop** | Interrupt the current turn. Closing a preview or search with Escape does not interrupt the agent. |
 
 Images can total up to **11 MiB per message** across PNG, JPEG, GIF, and WebP files. For other files and folders, Vellkite inserts a local path for the agent to read. You can keep typing while files load. **Cancel** stops pending reads and keeps completed attachments.
 
@@ -94,9 +98,13 @@ Type `$` to choose a skill or `/` at the start of a message to choose a command.
 
 ### Review the agent’s work
 
-Select a **step count** to expand the activity between replies. The summary shows the current operation. Failed steps and image previews stay visible even when the group is collapsed. Open an edit to inspect its diff, or select an image to enlarge it.
+Each assistant turn starts with the kite logo. Progress updates use quieter text than final answers. Expand the timing line below a reply to see token usage, caching and speed when available. **Jump to latest** returns to live output after you scroll back.
 
-Hover over a reply or code block to copy it. If a reply fails, choose **Retry** to continue without resending your message. Scroll up to load older messages.
+Select a **step count** to expand the activity between replies. Failed steps and a compact image gallery stay visible when the group is closed. Select a step for its command, output or diff. **Open** shows the available text in a full-window viewer.
+
+Select a thumbnail to inspect an image. Use ← and → to browse, scroll to zoom, drag to pan, and press `0` to fit. The viewer also has **Copy** and **Save as…** controls. Press Escape to close it.
+
+Hover over your message to copy it, edit it as a new draft, or **Resend** it. These actions never rewrite the original conversation. Finish or clear an existing draft before editing another message. Hover over a reply or code block to copy it. If a reply fails, **Retry** continues without resending your message.
 
 ### Monitor a project
 
@@ -104,22 +112,22 @@ The right panel shows the working folder, Git branch, and changed file count. Th
 
 | Section | What you can do |
 | --- | --- |
-| **Context** | Check token usage, compact the thread, specify what to keep, or toggle automatic compaction. Vellkite warns you if a summary fails. |
+| **Context** | Compare the current context with cumulative token totals. The API equivalent is an estimate, not a bill. Expand **Compact context** to specify what to keep or change automatic compaction. |
 | **Goal** | Pause, resume, or clear the current goal. |
 | **To-do** | Follow open tasks and reveal completed ones. |
 | **Subagents** | Inspect or stop individual agents started by the main agent. |
 | **In the background** | Track commands and watches that keep a thread in **Waiting**. **Stop** ends one job. **Ask to stop** sends the agent a request instead. |
 | **Limits used** | Check subscription usage across threads or choose **Sign in** to connect an account. |
 
-**Signed in, limits not available** means the engine hasn’t supplied usage figures. It doesn’t mean your quota is exhausted. If a sign-in is rejected, select **Sign in** and continue in your browser. After a blocked account’s limit resets, select **Unblock** and resend your message.
+**Connected** with **Limits unavailable** means the engine hasn’t supplied usage figures. It doesn’t mean your quota is exhausted. If a sign-in is rejected, select **Sign in** and continue in your browser. After a blocked account’s limit resets, select **Unblock** and resend your message.
 
 ### Adjust the layout
 
 Drag either sidebar’s inner edge to resize it, or double-click to reset its width. Vellkite remembers sidebar widths, visibility, and text size. **Focus** hides both sidebars temporarily; **Exit focus** restores the previous layout.
 
-In small windows, the thread list collapses to a strip. Select **›** to expand it. Select the context percentage in the composer to open the right panel over the conversation.
+In small windows, the thread list collapses to a strip. Select the sidebar icon to expand it. Select the context percentage in the composer to open the right panel over the conversation.
 
-To move the window, drag the space beside **New thread** or the top of the right panel. On Windows, you can also drag the top of the conversation when the panel is hidden.
+To move the window, drag the conversation header or an empty area at the top of either sidebar.
 
 ## Keyboard shortcuts
 
@@ -127,6 +135,7 @@ To move the window, drag the space beside **New thread** or the top of the right
 | --- | --- | --- |
 | New thread | `Ctrl+N` | `⌘N` |
 | Search threads | `Ctrl+F` | `⌘F` |
+| Find in the current conversation | `Ctrl+Shift+F` | `⌘⇧F` |
 | Toggle thread list | `Ctrl+B` | `⌘B` |
 | Toggle right panel | `Ctrl+I` | `⌘I` |
 | Toggle focus mode | `Ctrl+Shift+J` | `⌘⇧J` |

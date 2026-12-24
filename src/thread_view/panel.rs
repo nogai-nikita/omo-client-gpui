@@ -31,10 +31,11 @@ pub fn window_bar(window: &Window, cx: &App) -> Option<impl IntoElement + use<>>
 }
 
 fn section(title: &'static str, aside: Option<AnyElement>, cx: &App) -> Div {
-    v_flex().gap_2().child(
+    v_flex().flex_none().gap_2().child(
         h_flex()
             .justify_between()
             .gap_2()
+            .text_color(cx.theme().foreground)
             .font_family(cx.theme().mono_font_family.clone())
             .text_xs()
             .child(div().font_semibold().child(title.to_uppercase()))
@@ -57,6 +58,20 @@ fn meter(progress: Progress, cx: &App) -> Div {
                 .w(px(2.))
                 .bg(background)
         }))
+}
+
+fn metric(label: &'static str, value: String, cx: &App) -> Div {
+    h_flex()
+        .justify_between()
+        .gap_2()
+        .text_xs()
+        .child(div().text_color(cx.theme().muted_foreground).child(label))
+        .child(
+            div()
+                .flex_none()
+                .font_family(cx.theme().mono_font_family.clone())
+                .child(value),
+        )
 }
 
 /// The color of a meter, and of its text if that needs attention.
@@ -140,7 +155,10 @@ impl ThreadView {
             )
             .child(
                 part()
+                    .id("account-limits")
                     .flex_none()
+                    .max_h(relative(0.45))
+                    .overflow_y_scroll()
                     .border_t_1()
                     .border_color(border)
                     .child(self.render_limits(cx)),
@@ -194,7 +212,9 @@ impl ThreadView {
                 Button::new("hide-panel")
                     .ghost()
                     .small()
-                    .label("Hide")
+                    .icon(IconName::PanelRightClose)
+                    .tooltip("Hide panel")
+                    .accessibility_label("Hide panel")
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_panel(window, cx))),
             )
     }
@@ -209,7 +229,7 @@ impl ThreadView {
         let context = if compact {
             self.usage
                 .percent()
-                .map_or_else(|| "Context".into(), |n| format!("{n:.0}%"))
+                .map_or_else(|| "Context".into(), usage::percentage)
         } else {
             self.usage.context()
         };
@@ -234,49 +254,111 @@ impl ThreadView {
 
     fn render_usage(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (bar, color) = colors(self.usage.level(), cx);
-        let ready = self.phase == Phase::Ready;
-        let size = div().text_color(color).child(self.usage.context());
-        section("Context", Some(size.into_any_element()), cx)
-            .gap_2()
-            .child(meter(
-                Progress::new("context-bar")
-                    .accessibility_label("Context used")
-                    .value(self.usage.percent().unwrap_or_default() as f32)
-                    .color(bar),
-                cx,
-            ))
-            .children(self.usage.totals().map(|totals| {
+        let percent = self.usage.percent();
+        let size = percent.map(|value| {
+            div()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_color(color)
+                .child(usage::percentage(value))
+                .into_any_element()
+        });
+        let failed = self.usage.failed_requests();
+        section("Context", size, cx)
+            .children(percent.map(|value| {
+                meter(
+                    Progress::new("context-bar")
+                        .small()
+                        .accessibility_label("Context used")
+                        .value(value as f32)
+                        .color(bar),
+                    cx,
+                )
+            }))
+            .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(totals)
+                    .child(
+                        self.usage
+                            .context_tokens()
+                            .unwrap_or_else(|| "Usage unavailable".into()),
+                    ),
+            )
+            .children(self.usage.totals().map(|tokens| {
+                let input = match tokens.cached {
+                    Some(cached) => format!("{} · {cached}", tokens.input),
+                    None => tokens.input,
+                };
+                v_flex()
+                    .gap_1()
+                    .child(metric("Total input", input, cx))
+                    .child(metric("Total output", tokens.output, cx))
             }))
+            .children(self.usage.api_estimate().map(|estimate| {
+                v_flex()
+                    .child(metric("Est. API equivalent", estimate, cx))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("At API rates, not a bill"),
+                    )
+            }))
+            .children((failed > 0).then(|| {
+                metric("Failed requests", failed.to_string(), cx).text_color(cx.theme().warning)
+            }))
+            .child(
+                Button::new("toggle-compaction")
+                    .small()
+                    .outline()
+                    .icon(if self.usage.show_compaction {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .label(if self.compacting {
+                        "Compacting…"
+                    } else {
+                        "Compact context"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.usage.show_compaction = !this.usage.show_compaction;
+                        cx.notify();
+                    })),
+            )
+            .children(
+                self.usage
+                    .show_compaction
+                    .then(|| self.render_compaction(cx)),
+            )
+    }
+
+    fn render_compaction(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let ready = self.phase == Phase::Ready;
+        v_flex()
+            .gap_2()
+            .child(
+                Switch::new("auto-compaction")
+                    .small()
+                    .checked(self.auto_compaction)
+                    .label("Automatic compaction")
+                    .on_click(
+                        cx.listener(|this, on: &bool, _, cx| this.set_auto_compaction(*on, cx)),
+                    ),
+            )
             .child(Textarea::new(&self.compact_input))
             .child(
-                h_flex()
-                    .justify_between()
-                    .child(
-                        Button::new("compact")
-                            .small()
-                            .outline()
-                            .label("Compact now")
-                            .disabled(!ready || self.busy || self.compacting)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let keep = this.compact_input.read(cx).value().to_string();
-                                this.compact(keep.trim(), cx);
-                                this.compact_input
-                                    .update(cx, |input, cx| input.set_value("", window, cx));
-                            })),
-                    )
-                    .child(
-                        Switch::new("auto-compaction")
-                            .small()
-                            .checked(self.auto_compaction)
-                            .label("Automatic")
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                this.set_auto_compaction(*on, cx)
-                            })),
-                    ),
+                Button::new("compact")
+                    .small()
+                    .outline()
+                    .label("Compact now")
+                    .disabled(!ready || self.busy || self.compacting)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let keep = this.compact_input.read(cx).value().to_string();
+                        this.compact(keep.trim(), cx);
+                        this.compact_input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                    })),
             )
     }
 
@@ -301,6 +383,10 @@ impl ThreadView {
             .child(goal.status.clone());
         let text = div()
             .id("goal")
+            .tab_index(0)
+            .role(Role::Button)
+            .aria_expanded(self.show_goal)
+            .focus_visible(|style| style.bg(cx.theme().muted))
             .cursor_pointer()
             .when(!self.show_goal, |text| text.line_clamp(3))
             .child(goal.objective.clone())
@@ -316,7 +402,21 @@ impl ThreadView {
                         .pt_1()
                         .gap_2()
                         .child(button("goal-switch", label, command, cx))
-                        .child(button("goal-clear", "Clear", "/goal clear", cx)),
+                        .child(button("goal-clear", "Clear", "/goal clear", cx))
+                        .children(
+                            (goal.objective.chars().count() > 70
+                                || goal.objective.lines().count() > 3)
+                                .then(|| {
+                                    Button::new("goal-details")
+                                        .ghost()
+                                        .small()
+                                        .label(if self.show_goal { "Less" } else { "More" })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_goal = !this.show_goal;
+                                            cx.notify();
+                                        }))
+                                }),
+                        ),
                 ),
         )
     }
@@ -342,20 +442,20 @@ impl ThreadView {
         let (muted, foreground, current) = (theme.muted_foreground, theme.foreground, theme.link);
         let row = |task: &Todo| {
             let (mark, mark_color, color) = match task.status {
-                TaskStatus::Done => ("✓", muted, muted),
-                TaskStatus::Current => ("→", current, foreground),
-                TaskStatus::Pending => ("○", muted, foreground),
-                TaskStatus::Dropped => ("–", muted, muted),
+                TaskStatus::Done => (IconName::CircleCheck, muted, muted),
+                TaskStatus::Current => (IconName::ArrowRight, current, foreground),
+                TaskStatus::Pending => (IconName::Square, muted, foreground),
+                TaskStatus::Dropped => (IconName::Minus, muted, muted),
             };
             h_flex()
                 .items_start()
                 .gap_2()
                 .child(
-                    div()
-                        .w(rems(0.875))
+                    Icon::new(mark)
+                        .size(rems(0.875))
+                        .mt(rems(0.125))
                         .flex_none()
-                        .text_color(mark_color)
-                        .child(mark),
+                        .text_color(mark_color),
                 )
                 .child(
                     div()
@@ -379,8 +479,19 @@ impl ThreadView {
             (!rows.is_empty()).then(|| v_flex().gap_1().child(name).children(rows))
         });
         let list = v_flex().gap_2().children(phases);
-        let count = div().text_color(muted).child(format!("{done}/{total}"));
-        let section = section("To-do", Some(count.into_any_element()), cx).child(list);
+        let count = div()
+            .text_xs()
+            .font_family(theme.mono_font_family.clone())
+            .text_color(muted)
+            .child(format!("{done} / {total}"));
+        let section = section("To-do", Some(count.into_any_element()), cx)
+            .child(
+                Progress::new("todo-progress")
+                    .small()
+                    .accessibility_label("Tasks completed")
+                    .value(100. * done as f32 / total as f32),
+            )
+            .child(list);
         let toggle = (done > 0).then(|| {
             let label = if self.show_todos {
                 "Hide done tasks"
@@ -510,56 +621,76 @@ impl ThreadView {
                     }))
                 })
             });
-        let limits = accounts::PROVIDERS.iter().flat_map(|provider| {
-            let limits = self.usage.limits(provider).into_iter();
-            limits.map(move |limit| (usage::provider_name(provider), limit))
-        });
-        let rows: Vec<_> =
-            limits
-                .enumerate()
-                .map(|(ix, (name, limit))| {
-                    let (bar, color) = colors(Level::of(limit.percent), cx);
-                    let label = format!("{name} {}", limit.label);
-                    let bar = Progress::new(("limit", ix))
-                        .accessibility_label(label.clone())
-                        .value(limit.percent as f32)
-                        .color(bar);
-                    v_flex()
-                        .gap_1()
-                        .text_xs()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(div().min_w_0().truncate().child(label))
-                                .children(limit.resets.map(|time| {
-                                    div().text_color(muted).child(format!("until {time}"))
-                                }))
-                                .child(
-                                    div()
-                                        .ml_auto()
-                                        .flex_none()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_color(color)
-                                        .child(format!("{:.0}%", limit.percent)),
-                                ),
-                        )
-                        .child(meter(bar, cx))
-                })
-                .collect();
-        // The engine can't read the limits of every kind of account.
-        let unknown = accounts::PROVIDERS.iter().filter(|provider| {
-            self.signed_in.contains(**provider) && self.usage.limits(provider).is_empty()
-        });
-        let unknown = unknown.map(|provider| {
+        let mut rows = Vec::new();
+        for provider in accounts::PROVIDERS {
             let name = usage::provider_name(provider);
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child(format!("{name}: signed in, limits not available"))
-        });
+            let limits = self.usage.limits(provider);
+            let connected = self.signed_in.contains(provider);
+            if !connected && limits.is_empty() {
+                continue;
+            }
+            let mut account = v_flex().gap_2().child(
+                h_flex()
+                    .justify_between()
+                    .child(div().font_medium().child(name))
+                    .children(connected.then(|| {
+                        h_flex()
+                            .text_xs()
+                            .gap_1()
+                            .text_color(muted)
+                            .child(Icon::new(IconName::Check).size(rems(0.75)))
+                            .child("Connected")
+                    })),
+            );
+            if limits.is_empty() {
+                account = account.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Limits unavailable"),
+                );
+            }
+            for (ix, limit) in limits.into_iter().enumerate() {
+                let (bar, color) = colors(Level::of(limit.percent), cx);
+                let progress = Progress::new((provider, ix))
+                    .small()
+                    .accessibility_label(format!("{name} {} used", limit.label))
+                    .value(limit.percent as f32)
+                    .color(bar);
+                account =
+                    account.child(
+                        v_flex()
+                            .gap_1()
+                            .text_xs()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(div().min_w_0().truncate().child(limit.label))
+                                    .child(
+                                        div()
+                                            .ml_auto()
+                                            .flex_none()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_color(color)
+                                            .child(usage::percentage(limit.percent)),
+                                    ),
+                            )
+                            .child(meter(progress, cx))
+                            .children(limit.resets.map(|time| {
+                                div().text_color(muted).child(format!("Resets {time}"))
+                            })),
+                    );
+            }
+            rows.push(account);
+        }
         section("Limits used", Some(sign_in.into_any_element()), cx)
+            .children(rows.is_empty().then(|| {
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Limits unavailable")
+            }))
             .children(rows)
-            .children(unknown)
     }
 }
 

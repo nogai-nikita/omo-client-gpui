@@ -7,6 +7,8 @@ use crate::transcript::{Compaction, Stats};
 
 #[derive(Default)]
 pub struct Usage {
+    /// Keep the disclosure open across stats refreshes for this thread only.
+    pub show_compaction: bool,
     stats: Value,
     /// The latest report of each subscription account.
     accounts: Vec<Value>,
@@ -23,11 +25,27 @@ pub enum Level {
 impl Level {
     pub fn of(percent: f64) -> Self {
         match percent {
-            85.0.. => Self::Critical,
+            100.0.. => Self::Critical,
             65.0.. => Self::High,
             _ => Self::Normal,
         }
     }
+}
+
+/// Rounding must not suggest exhaustion while capacity remains.
+pub fn percentage(percent: f64) -> String {
+    if (99.5..100.).contains(&percent) {
+        ">99%".into()
+    } else {
+        format!("{percent:.0}%")
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Tokens {
+    pub input: String,
+    pub cached: Option<String>,
+    pub output: String,
 }
 
 impl Usage {
@@ -55,6 +73,15 @@ impl Usage {
         Level::of(self.percent().unwrap_or_default())
     }
 
+    pub fn context_tokens(&self) -> Option<String> {
+        let context = &self.stats["contextUsage"];
+        let window = count(context["contextWindow"].as_u64()?);
+        Some(match context["tokens"].as_u64() {
+            Some(tokens) => format!("{} of {window} tokens", count(tokens)),
+            None => format!("{window} token window · usage unknown"),
+        })
+    }
+
     /// The context size, such as `553K / 1M (55%)`. The size is unknown between a
     /// compaction and the next reply.
     pub fn context(&self) -> String {
@@ -64,38 +91,41 @@ impl Usage {
         };
         match (context["tokens"].as_u64(), self.percent()) {
             (Some(tokens), Some(percent)) => {
-                format!("{} / {} ({percent:.0}%)", count(tokens), count(window))
+                format!(
+                    "{} / {} ({})",
+                    count(tokens),
+                    count(window),
+                    percentage(percent)
+                )
             }
             _ => format!("? / {}", count(window)),
         }
     }
 
-    /// Totals of the thread.
-    pub fn totals(&self) -> Option<String> {
+    /// Cumulative tokens, distinct from the current context window.
+    pub fn totals(&self) -> Option<Tokens> {
         let tokens = |key: &str| self.stats["tokens"][key].as_u64().unwrap_or_default();
         let input = tokens("input") + tokens("cacheRead") + tokens("cacheWrite");
-        if input == 0 {
+        let output = tokens("output");
+        if input == 0 && output == 0 {
             return None;
         }
-        let failed = self.stats["failures"]["erroredRequests"]
+        Some(Tokens {
+            input: count(input),
+            cached: (input > 0).then(|| format!("{}% cached", tokens("cacheRead") * 100 / input)),
+            output: count(output),
+        })
+    }
+
+    pub fn api_estimate(&self) -> Option<String> {
+        let cost = self.stats["cost"].as_f64()?;
+        Some(format!("${cost:.2}"))
+    }
+
+    pub fn failed_requests(&self) -> u64 {
+        self.stats["failures"]["erroredRequests"]
             .as_u64()
-            .unwrap_or_default();
-        let mut parts = vec![
-            format!(
-                "{} in ({}% cached)",
-                count(input),
-                tokens("cacheRead") * 100 / input
-            ),
-            format!("{} out", count(tokens("output"))),
-            format!(
-                "${:.2} at API prices",
-                self.stats["cost"].as_f64().unwrap_or_default()
-            ),
-        ];
-        if failed > 0 {
-            parts.push(format!("{failed} failed requests"));
-        }
-        Some(parts.join(" · "))
+            .unwrap_or_default()
     }
 
     /// The limits of a provider's accounts.
@@ -104,14 +134,14 @@ impl Usage {
         let mut limits: Vec<_> = accounts
             .filter(|account| account["provider"] == provider)
             .flat_map(|account| account["windows"].as_array().into_iter().flatten())
-            .map(|window| {
+            .filter_map(|window| {
                 let resets = window["resetsAt"].as_str();
                 let resets = resets.and_then(|time| time.parse::<DateTime<Local>>().ok());
-                Limit {
+                Some(Limit {
                     label: window["label"].as_str().unwrap_or_default().into(),
-                    percent: window["usedPercent"].as_f64().unwrap_or_default(),
+                    percent: window["usedPercent"].as_f64()?,
                     resets: resets.map(|time| time.format("%a %H:%M").to_string()),
-                }
+                })
             })
             .collect();
         limits.sort_by(|a, b| a.label.cmp(&b.label));
@@ -221,6 +251,52 @@ mod tests {
             (usage.context(), usage.level()),
             ("? / 1M".into(), Level::Normal)
         );
+    }
+
+    #[test]
+    fn only_exhausted_limits_are_critical() {
+        assert_eq!(Level::of(60.), Level::Normal);
+        assert_eq!(Level::of(85.), Level::High);
+        assert_eq!(Level::of(99.9), Level::High);
+        assert_eq!(percentage(99.9), ">99%");
+        assert_eq!(Level::of(100.), Level::Critical);
+        assert_eq!(Level::of(101.), Level::Critical);
+    }
+
+    #[test]
+    fn shows_failures_without_tokens_or_an_estimate() {
+        let mut usage = Usage::default();
+        usage.set_stats(&json!({"failures": {"erroredRequests": 2}}));
+        assert_eq!(usage.failed_requests(), 2);
+        assert_eq!(usage.totals(), None);
+        assert_eq!(usage.api_estimate(), None);
+    }
+
+    #[test]
+    fn distinguishes_context_from_cumulative_counts_and_api_estimate() {
+        let mut usage = Usage::default();
+        usage.set_stats(&json!({
+            "contextUsage": {"tokens": 500, "contextWindow": 1000},
+            "tokens": {"input": 1000, "cacheRead": 2000, "cacheWrite": 1000, "output": 200},
+            "cost": 1.234
+        }));
+        assert_eq!(usage.context_tokens().as_deref(), Some("500 of 1K tokens"));
+        assert_eq!(usage.api_estimate().as_deref(), Some("$1.23"));
+        assert_eq!(
+            usage.totals(),
+            Some(Tokens {
+                input: "4K".into(),
+                cached: Some("50% cached".into()),
+                output: "200".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn missing_limits_are_not_zero_usage() {
+        let mut usage = Usage::default();
+        usage.set_accounts(&json!([{"provider":"p", "windows":[{"usedPercent":null}]}]));
+        assert!(usage.limits("p").is_empty());
     }
 
     #[test]

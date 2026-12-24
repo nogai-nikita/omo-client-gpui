@@ -32,6 +32,21 @@ pub struct ThreadInfo {
     /// When the thread was last used, in seconds since 1970.
     pub active: i64,
     pub done: bool,
+    pub pinned: bool,
+    pub renamed: bool,
+}
+
+impl ThreadInfo {
+    /// Apply local preferences to a fresh title from OmO or the session file.
+    fn apply_notes(&mut self, note: &Value, done_in_app: i64) {
+        self.active = self.active.max(note["used"].as_i64().unwrap_or_default());
+        self.done = is_done(self.active, done_in_app, note);
+        self.pinned = note["pinned"] == true;
+        if let Some(title) = note["title"].as_str().filter(|s| !s.trim().is_empty()) {
+            self.title = title.to_owned();
+            self.renamed = true;
+        }
+    }
 }
 
 /// The threads in omo's session files. If the OmO app was used here, its titles and
@@ -64,6 +79,8 @@ pub fn list() -> Result<Vec<ThreadInfo>> {
                 permission: Some(permission(&row.get::<_, String>(5)?)),
                 active: row.get(6)?,
                 done: false,
+                pinned: false,
+                renamed: false,
             };
             Ok((thread, row.get::<_, bool>(7)?, row.get::<_, i64>(8)?))
         })?;
@@ -81,9 +98,8 @@ pub fn list() -> Result<Vec<ThreadInfo>> {
     let notes = read_notes(&notes_file()?)?;
     for thread in &mut threads {
         let note = &notes[&thread.session_id];
-        thread.active = thread.active.max(note["used"].as_i64().unwrap_or_default());
         let done_at = done_in_app.get(&thread.session_id).copied();
-        thread.done = is_done(thread.active, done_at.unwrap_or_default(), note);
+        thread.apply_notes(note, done_at.unwrap_or_default());
     }
     threads.sort_by_key(|thread| std::cmp::Reverse(thread.active));
     Ok(threads)
@@ -180,8 +196,7 @@ pub fn data_folder() -> Result<PathBuf> {
     Ok(home.join("Library/Application Support/omo-client-gpui"))
 }
 
-/// Notes on any thread by session id: when it was last used, done, or reopened here,
-/// and whether it compacts automatically.
+/// Per-session activity, compaction preferences, pins and local title overrides.
 fn notes_file() -> Result<PathBuf> {
     Ok(data_folder()?.join("notes.json"))
 }
@@ -203,6 +218,15 @@ fn note(path: &Path, session_id: &str, key: &str, value: Value) -> Result<()> {
 pub fn mark_used(session_id: &str) -> Result<()> {
     let now = Utc::now().timestamp();
     note(&notes_file()?, session_id, "used", json!(now))
+}
+
+pub fn set_pinned(session_id: &str, pinned: bool) -> Result<()> {
+    note(&notes_file()?, session_id, "pinned", json!(pinned))
+}
+
+/// Resetting the title lets the next refresh pick up even a changed source title.
+pub fn set_title(session_id: &str, title: Option<&str>) -> Result<()> {
+    note(&notes_file()?, session_id, "title", json!(title))
 }
 
 pub fn set_done(session_id: &str, done: bool) -> Result<()> {
@@ -360,6 +384,8 @@ fn sessions(folder: &Path, known: &HashSet<String>) -> Result<Vec<ThreadInfo>> {
                 permission: None,
                 active: session.used,
                 done: false,
+                pinned: false,
+                renamed: false,
             });
         }
     }
@@ -625,6 +651,39 @@ mod tests {
         let closed: Result<i64> = read();
         fs::remove_dir_all(&folder).unwrap();
         assert_eq!((open.unwrap(), closed.unwrap()), (7, 7));
+    }
+
+    #[test]
+    fn local_titles_and_pins_round_trip_without_changing_the_session() {
+        let root = std::env::temp_dir().join(format!("vellkite-pins-{}", std::process::id()));
+        let notes = root.join("notes.json");
+        let folder = root.join("project");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("2026_a.jsonl");
+        let source = concat!(
+            "{\"type\":\"session\",\"id\":\"a\",\"cwd\":\"/project\"}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Original\"}}\n"
+        );
+        fs::write(&file, source).unwrap();
+        let load = || {
+            let mut thread = sessions(&root, &HashSet::new()).unwrap().pop().unwrap();
+            thread.apply_notes(&read_notes(&notes).unwrap()["a"], 0);
+            thread
+        };
+        note(&notes, "a", "used", json!(7)).unwrap();
+        note(&notes, "a", "pinned", json!(true)).unwrap();
+        note(&notes, "a", "title", json!("Personal")).unwrap();
+        let custom = load();
+        assert!(custom.pinned && custom.renamed);
+        assert_eq!(custom.title, "Personal");
+        note(&notes, "a", "pinned", json!(false)).unwrap();
+        note(&notes, "a", "title", Value::Null).unwrap();
+        let restored = load();
+        assert!(!restored.pinned && !restored.renamed);
+        assert_eq!(restored.title, "Original");
+        assert_eq!(restored.active, 7);
+        assert_eq!(fs::read_to_string(file).unwrap(), source);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
