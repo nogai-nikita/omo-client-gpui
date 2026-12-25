@@ -57,13 +57,17 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 pub fn open(config: &EngineConfig) -> Result<Connection> {
-    let own = own_socket()?;
+    open_in(&agent_dir()?, &own_socket()?, config)
+}
+
+/// `dir` is the folder of the engine's files, and `own` the socket of this app's host.
+fn open_in(dir: &Path, own: &Path, config: &EngineConfig) -> Result<Connection> {
     let mut open = json!({"cwd": config.cwd, "kind": "interactive"});
     match &config.source {
         Source::New => {}
         Source::Fork(source) => open["forkFrom"] = json!(source),
         Source::Session { file, id } => {
-            if let Some(connection) = attach(file, id, &own)? {
+            if let Some(connection) = attach(dir, own, file, id)? {
                 return Ok(connection);
             }
             open["sessionPath"] = json!(file);
@@ -72,12 +76,12 @@ pub fn open(config: &EngineConfig) -> Result<Connection> {
     if let Some(permission) = config.permission {
         open["permissionPreset"] = json!(permission);
     }
-    let mut connection = match working_host(&own)? {
+    let mut connection = match working_host(dir, own)? {
         Some(connection) => connection,
         None => {
-            start_host(&config.program, &own)?;
-            let stream = Socket::connect(&own).context("could not reach the engine")?;
-            greet(stream)?.0
+            start_host(dir, own, &config.program)?;
+            let stream = Socket::connect(own).context("could not reach the engine")?;
+            greet(dir, stream)?.0
         }
     };
     connection.own = true;
@@ -85,7 +89,7 @@ pub fn open(config: &EngineConfig) -> Result<Connection> {
 }
 
 /// Joins the engine that has the thread open. None if no running engine has.
-fn attach(file: &Path, id: &str, own: &Path) -> Result<Option<Connection>> {
+fn attach(dir: &Path, own: &Path, file: &Path, id: &str) -> Result<Option<Connection>> {
     let holders = file.with_file_name("session-holders").join(id);
     let Ok(holders) = fs::read_dir(holders) else {
         return Ok(None);
@@ -105,7 +109,7 @@ fn attach(file: &Path, id: &str, own: &Path) -> Result<Option<Connection>> {
         let Ok(stream) = Socket::connect(socket) else {
             continue;
         };
-        let (mut connection, instance) = match greet(stream) {
+        let (mut connection, instance) = match greet(dir, stream) {
             Ok(greeted) => greeted,
             Err(error) => {
                 failed.get_or_insert(error);
@@ -162,11 +166,11 @@ fn updated(output: &str) -> Option<String> {
 /// Connects to this app's host if it has to keep running as it is. A host of a new
 /// version takes over the threads, but that ends their background commands and
 /// questions, so it has to wait for them.
-fn working_host(socket: &Path) -> Result<Option<Connection>> {
+fn working_host(dir: &Path, socket: &Path) -> Result<Option<Connection>> {
     let Ok(stream) = Socket::connect(socket) else {
         return Ok(None);
     };
-    let (mut connection, _) = greet(stream)?;
+    let (mut connection, _) = greet(dir, stream)?;
     if INSTALL.try_lock().is_err() {
         return Ok(Some(connection));
     }
@@ -207,14 +211,14 @@ fn own_socket() -> Result<PathBuf> {
 
 /// Starts the host unless it is running. After an update of omo, this also moves
 /// idle threads to a host of the new version.
-fn start_host(program: &Path, socket: &Path) -> Result<()> {
+fn start_host(dir: &Path, socket: &Path, program: &Path) -> Result<()> {
     let _installed = INSTALL.lock().unwrap();
     let mut command = bundle::command(program);
     command
         .envs(bundle::environment().iter().cloned())
         .args(["host", "ensure", "--socket"])
         .arg(socket)
-        .current_dir(agent_dir()?);
+        .current_dir(dir);
     let output = bundle::output_within(command, START_TIMEOUT)
         .with_context(|| format!("could not start {}. Is omo installed?", program.display()))?;
     if output.status.success() {
@@ -231,7 +235,7 @@ fn start_host(program: &Path, socket: &Path) -> Result<()> {
 
 /// Proves both sides and returns the connection, still without a session, and the
 /// id of the host's instance.
-fn greet(stream: Socket) -> Result<(Connection, Value)> {
+fn greet(dir: &Path, stream: Socket) -> Result<(Connection, Value)> {
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
@@ -245,7 +249,7 @@ fn greet(stream: Socket) -> Result<(Connection, Value)> {
     let fenced = capabilities.is_some_and(|all| all.iter().any(|c| c == "expected_host_instance"));
     ensure!(fenced, "the running engine is too old to share a thread");
 
-    let proof = prove(&info["auth"], &nonce)?;
+    let proof = prove(dir, &info["auth"], &nonce)?;
     call(
         &mut reader,
         &mut writer,
@@ -277,30 +281,37 @@ fn open_session(mut connection: Connection, mut open: Value) -> Result<Connectio
 }
 
 /// Checks that the engine knows the launch key, then proves that we do.
-fn prove(auth: &Value, client_nonce: &str) -> Result<String> {
+fn prove(dir: &Path, auth: &Value, client_nonce: &str) -> Result<String> {
     let field = |name: &str| {
         auth[name]
             .as_str()
             .with_context(|| format!("no {name} in reply"))
     };
     let (launch, server_nonce) = (field("launch_id")?, field("server_nonce")?);
-    let key = launch_key(launch)?;
-    let mac = |parts: [&str; 4]| {
-        let mut mac = Hmac::<Sha256>::new_from_slice(&key).expect("HMAC takes any key length");
-        mac.update(parts.join("\n").as_bytes());
-        mac
-    };
-    mac(["senpi-rpc-server", launch, client_nonce, server_nonce])
-        .verify_slice(&hex::decode(field("server_proof")?)?)
-        .context("the engine could not prove its identity")?;
-    let proof = mac(["senpi-rpc-client", launch, server_nonce, client_nonce]).finalize();
-    Ok(hex::encode(proof.into_bytes()))
+    let key = launch_key(dir, launch)?;
+    mac(
+        &key,
+        ["senpi-rpc-server", launch, client_nonce, server_nonce],
+    )
+    .verify_slice(&hex::decode(field("server_proof")?)?)
+    .context("the engine could not prove its identity")?;
+    let proof = mac(
+        &key,
+        ["senpi-rpc-client", launch, server_nonce, client_nonce],
+    );
+    Ok(hex::encode(proof.finalize().into_bytes()))
 }
 
-fn launch_key(launch: &str) -> Result<Vec<u8>> {
+fn mac(key: &[u8], parts: [&str; 4]) -> Hmac<Sha256> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes any key length");
+    mac.update(parts.join("\n").as_bytes());
+    mac
+}
+
+fn launch_key(dir: &Path, launch: &str) -> Result<Vec<u8>> {
     let plain = launch.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
     ensure!(plain && !launch.is_empty(), "invalid launch id");
-    let path = agent_dir()?.join("rpc/keys").join(launch);
+    let path = dir.join("rpc/keys").join(launch);
     let meta = fs::symlink_metadata(&path).context("the engine's key is missing")?;
     ensure!(
         meta.is_file() && is_private(&meta),
@@ -359,6 +370,9 @@ fn call(reader: &mut BufReader<Socket>, writer: &mut Socket, mut command: Value)
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod fake;
 
 #[cfg(test)]
 mod tests {

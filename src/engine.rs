@@ -80,12 +80,16 @@ pub fn updates_here(program: &Path) -> bool {
 impl Engine {
     /// Joins the engine that has the thread open, or opens it in this app's engine. This blocks.
     pub fn open(config: &EngineConfig) -> Result<(Self, async_channel::Receiver<EngineEvent>)> {
+        Ok(Self::over(host::open(config)?))
+    }
+
+    pub fn over(connection: host::Connection) -> (Self, async_channel::Receiver<EngineEvent>) {
         let host::Connection {
             reader,
             mut writer,
             session,
             own,
-        } = host::open(config)?;
+        } = connection;
         // Writes get their own thread so a full socket never blocks the UI.
         let (records, outgoing) = mpsc::channel::<String>();
         thread::spawn(move || {
@@ -120,7 +124,7 @@ impl Engine {
             session: Some(session),
             own,
         };
-        Ok((engine, incoming))
+        (engine, incoming)
     }
 
     /// An engine without a process, and the records sent to it.
