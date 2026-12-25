@@ -13,20 +13,18 @@ pub(super) struct Find {
 
 fn matching(items: &[Item], query: &str) -> Vec<usize> {
     let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return Vec::new();
-    }
+    let items = items.iter().enumerate();
     items
-        .iter()
-        .enumerate()
-        .filter_map(|(ix, item)| {
-            let text = match item {
-                Item::User { text, .. } | Item::Assistant(text) | Item::Notice { text, .. } => text,
-                _ => return None,
-            };
-            text.to_lowercase().contains(&query).then_some(ix)
-        })
+        .filter_map(|(ix, item)| matches(item, &query).then_some(ix))
         .collect()
+}
+
+/// Whether a message has the text, which must be in lowercase.
+fn matches(item: &Item, query: &str) -> bool {
+    let (Item::User { text, .. } | Item::Assistant(text) | Item::Notice { text, .. }) = item else {
+        return false;
+    };
+    !query.is_empty() && text.to_lowercase().contains(query)
 }
 
 impl ThreadView {
@@ -68,7 +66,7 @@ impl ThreadView {
     pub(super) fn refresh_find(&mut self, cx: &mut Context<Self>) {
         let Some(find) = &mut self.find else { return };
         let query = find.input.read(cx).value();
-        find.hits = matching(self.transcript.items(), &query);
+        find.hits = matching(self.session.transcript.items(), &query);
         find.active = find.hits.len().saturating_sub(1);
         self.scroll_match(cx);
         if !query.trim().is_empty() {
@@ -84,10 +82,28 @@ impl ThreadView {
         }
         let newer = find.hits.len() - find.active;
         let query = find.input.read(cx).value();
-        find.hits = matching(self.transcript.items(), &query);
+        find.hits = matching(self.session.transcript.items(), &query);
         find.active = find.hits.len().saturating_sub(newer);
         self.load_older(cx);
         cx.notify();
+    }
+
+    /// Counts new and changed messages, and stays at the match you are at. This runs
+    /// while a reply streams, so it leaves the other messages alone.
+    pub(super) fn follow_find(&mut self, changed: &HashSet<usize>, cx: &App) {
+        let Some(find) = &mut self.find else { return };
+        let query = find.input.read(cx).value().trim().to_lowercase();
+        let at = find.hits.get(find.active).copied();
+        for ix in changed {
+            let found = matches(&self.session.transcript.items()[*ix], &query);
+            match find.hits.binary_search(ix) {
+                Err(place) if found => find.hits.insert(place, *ix),
+                Ok(place) if !found => drop(find.hits.remove(place)),
+                _ => {}
+            }
+        }
+        let active = find.hits.partition_point(|hit| Some(*hit) < at);
+        find.active = active.min(find.hits.len().saturating_sub(1));
     }
 
     fn move_find(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -266,6 +282,34 @@ impl ThreadView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::{TestAppContext, base::Root};
+
+    #[gpui_kit::test]
+    fn new_messages_join_the_matches_without_moving_you(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let thread = cx.new(|cx| ThreadView::new(window, cx));
+            view = Some(thread.clone());
+            Root::new(thread, window, cx)
+        });
+        let view = view.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.notice("The build failed", false, cx);
+                view.open_find(window, cx);
+                let input = view.find.as_ref().unwrap().input.clone();
+                input.update(cx, |input, cx| input.set_value("build", window, cx));
+                view.refresh_find(cx);
+                view.notice("Something else", false, cx);
+                view.notice("The build works", false, cx);
+                let find = view.find.as_ref().unwrap();
+                assert_eq!((&*find.hits, find.active), (&[0, 2][..], 0));
+            });
+        })
+        .unwrap();
+    }
+
     #[test]
     fn matches_conversation_without_internal_reasoning() {
         let messages = [

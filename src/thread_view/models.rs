@@ -178,12 +178,13 @@ impl ModelPicker {
                 None
             })
             .unwrap_or_default();
-        let current = thread.models.iter().position(|model| {
-            model.provider == thread.provider && Some(&model.id) == thread.model_id.as_ref()
+        let current = thread.session.models.iter().position(|model| {
+            model.provider == thread.session.provider
+                && Some(&model.id) == thread.session.model_id.as_ref()
         });
         let mut picker = Self {
             thread: view,
-            models: thread.models.clone(),
+            models: thread.session.models.clone(),
             current,
             choices,
             file,
@@ -424,8 +425,8 @@ mod tests {
         });
         let view = view.unwrap();
         view.update(cx, |view, cx| {
-            view.phase = Phase::Ready;
-            view.models = (0..200)
+            view.session.phase = Phase::Ready;
+            view.session.models = (0..200)
                 .map(|i| {
                     let id = format!("Model {i:03}");
                     Model {
@@ -435,7 +436,7 @@ mod tests {
                     }
                 })
                 .collect();
-            view.models[3].name = "Model 003 with a longer name".into();
+            view.session.models[3].name = "Model 003 with a longer name".into();
             cx.notify();
         });
         cx.update_window(window.into(), |_, window, cx| {
@@ -500,14 +501,15 @@ mod tests {
         });
         let view = view.unwrap();
         view.update(cx, |view, cx| {
-            view.engine = Some(engine);
-            view.phase = Phase::Ready;
-            view.models = vec![
+            view.session.engine = Some(engine);
+            view.session.phase = Phase::Ready;
+            view.session.models = vec![
                 model("openai", "large"),
                 model("anthropic", "small"),
                 model("openai", "small"),
             ];
-            view.show_model(&json!({"provider":"openai", "id":"small", "name":"Shared name"}));
+            view.session
+                .show_model(&json!({"provider":"openai", "id":"small", "name":"Shared name"}));
             cx.notify();
         });
         let mut act = |action: &dyn Fn(&mut Window, &mut App)| {

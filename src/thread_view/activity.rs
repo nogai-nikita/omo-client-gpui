@@ -192,7 +192,7 @@ impl ThreadView {
     /// Splice only the changed rows. On prepend the old loading sentinel disappears,
     /// and the first visible activity may join a group from the previous page.
     pub(super) fn sync_rows(&mut self, prepended: Option<usize>, cx: &mut Context<Self>) {
-        let items = self.transcript.items();
+        let items = self.session.transcript.items();
         if let Some(count) = prepended
             && self.open_groups.remove(&count)
         {
@@ -232,20 +232,24 @@ impl ThreadView {
     }
 
     pub(super) fn render_group(&self, start: usize, cx: &mut Context<Self>) -> AnyElement {
-        let items = self.transcript.items();
+        let items = self.session.transcript.items();
         let count = items[start..]
             .iter()
             .take_while(|item| step_item(item))
             .count();
         let steps = &items[start..start + count];
         let streaming = matches!(steps.last(), Some(Item::Thinking(_)))
-            && self.transcript.streaming().contains(&(start + count - 1));
-        let (text, failed, active) = summary(steps, self.busy, streaming);
+            && self
+                .session
+                .transcript
+                .streaming()
+                .contains(&(start + count - 1));
+        let (text, failed, active) = summary(steps, self.session.busy, streaming);
         let open = self.open_groups.contains(&start);
         let arrow = if open { "▾" } else { "▸" };
         let unit = if count == 1 { "step" } else { "steps" };
         let elapsed: u64 = (start..start + count)
-            .filter_map(|ix| self.transcript.details(ix)?.elapsed)
+            .filter_map(|ix| self.session.transcript.details(ix)?.elapsed)
             .sum();
         let theme = cx.theme();
         let (muted, link, danger) = (theme.muted_foreground, theme.link, theme.danger);

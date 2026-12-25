@@ -1,0 +1,812 @@
+//! What the engine says about a thread, and what was asked of it. Nothing here draws
+//! or needs a window.
+
+use super::*;
+
+/// What a pending command asked for, so its response can be handled.
+pub(super) enum Request {
+    State,
+    /// The state again, but only for the approval mode.
+    Approval,
+    History,
+    Models,
+    SetModel,
+    ThinkingLevels,
+    SetThinking(String),
+    Prompt(Sent),
+    Abort,
+    Stats,
+    Limits,
+    Compact,
+    Retry,
+    /// A command of the engine, like `/goal pause`.
+    Command,
+    AutoCompaction(bool),
+    /// The accounts of this provider.
+    Accounts(String),
+    Unblock(Problem),
+    SignIn,
+    CancelSignIn,
+    StopJob,
+    Commands,
+    Unload,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Phase {
+    /// The engine or its history is not here yet. Typing works, sending does not.
+    Opening,
+    Ready,
+    Stopped,
+}
+
+/// What the engine asks next after `/task-kill`.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum StopStep {
+    Select,
+    Confirm,
+    Answered,
+}
+
+#[derive(Clone)]
+pub(super) struct Model {
+    pub(super) provider: String,
+    pub(super) id: String,
+    pub(super) name: SharedString,
+}
+
+pub(super) struct Question {
+    pub(super) id: String,
+    pub(super) text: SharedString,
+    /// Each option's label and description.
+    pub(super) options: Vec<(SharedString, SharedString)>,
+    pub(super) multiple: bool,
+    pub(super) selected: BTreeSet<usize>,
+}
+
+pub(super) struct Dialog {
+    pub(super) id: String,
+    /// The question tool's own id for its request.
+    pub(super) request: String,
+    /// Belongs to a sign-in, and ends with it.
+    pub(super) sign_in: bool,
+    /// Questions from the agent. They stay until someone answers, also after the turn.
+    pub(super) questions: Vec<Question>,
+    pub(super) title: SharedString,
+    /// The text to start from, when the agent asks for a typed answer.
+    pub(super) typed: Option<String>,
+    /// Each button's label and the answer it sends.
+    pub(super) choices: Vec<(SharedString, Value)>,
+}
+
+pub enum ThreadEvent {
+    /// The stored thread changed, for example its title.
+    Changed,
+    /// The thread with this session id got a message.
+    Used(String),
+    /// The agent finished a turn. Carries the start of its reply.
+    Finished(String),
+    /// The agent needs an answer or approval.
+    Asks(String),
+}
+
+/// The thread as far as the engine and its files know it.
+pub(super) struct Session {
+    /// None until the engine opens, and after it stops or lets go of the thread.
+    pub(super) engine: Option<Engine>,
+    /// The model that the stored thread last used, until the engine opened it.
+    pub(super) last_model: Option<String>,
+    pub(super) model_id: Option<String>,
+    pub(super) provider: String,
+    /// How to open the thread again.
+    pub(super) config: Option<EngineConfig>,
+    pub(super) requests: HashMap<String, Request>,
+    /// Messages that the engine hadn't accepted when the connection ended.
+    pub(super) uncertain: Vec<Sent>,
+    pub(super) transcript: Transcript,
+    /// Where the engine stores the thread, once known.
+    pub(super) file: Option<PathBuf>,
+    pub(super) session_id: Option<String>,
+    /// The thread is new, so its first message must be announced.
+    pub(super) unlisted: bool,
+    pub(super) events: Vec<ThreadEvent>,
+    pub(super) dialogs: VecDeque<Dialog>,
+    pub(super) usage: Usage,
+    pub(super) compacting: bool,
+    pub(super) auto_compaction: bool,
+    pub(super) models: Vec<Model>,
+    /// How much the model thinks, and what else it can do.
+    pub(super) thinking: String,
+    pub(super) thinking_levels: Vec<String>,
+    /// What the agent may do without asking, in the engine's words. None if unknown.
+    pub(super) approval: Option<String>,
+    pub(super) subagents: Vec<Subagent>,
+    /// The subagent to choose when the engine asks which one to stop.
+    pub(super) stopping: Option<(String, StopStep)>,
+    pub(super) goal: Option<Goal>,
+    pub(super) jobs: Vec<Job>,
+    pub(super) problems: Vec<Problem>,
+    /// The providers with an account that is signed in.
+    pub(super) signed_in: HashSet<String>,
+    /// The accounts that made the latest reply fail.
+    pub(super) failure: Vec<Problem>,
+    /// The provider that you sign in to, and how far that is.
+    pub(super) signing_in: Option<(String, String)>,
+    /// A sign-in page to open.
+    pub(super) page: Option<String>,
+    pub(super) commands: Vec<Entry>,
+    /// The model, or what the engine is doing.
+    pub(super) label: SharedString,
+    pub(super) phase: Phase,
+    pub(super) busy: bool,
+    /// The engine closed the thread, but it can be opened again.
+    pub(super) closed: bool,
+    /// The engine still works on something, and keeps the thread.
+    pub(super) kept: bool,
+    /// Entries read from the file, which can reach further back than the engine's answer.
+    pub(super) preview: Vec<Value>,
+    /// Entries that arrive while the history is being read.
+    pub(super) late_entries: Vec<Value>,
+}
+
+impl Session {
+    pub(super) fn new() -> Self {
+        Self {
+            engine: None,
+            last_model: None,
+            model_id: None,
+            provider: String::new(),
+            config: None,
+            requests: HashMap::new(),
+            uncertain: Vec::new(),
+            transcript: Transcript::default(),
+            file: None,
+            session_id: None,
+            unlisted: false,
+            events: Vec::new(),
+            dialogs: VecDeque::new(),
+            usage: Usage::default(),
+            compacting: false,
+            auto_compaction: true,
+            models: Vec::new(),
+            thinking: String::new(),
+            thinking_levels: Vec::new(),
+            approval: None,
+            subagents: Vec::new(),
+            stopping: None,
+            goal: None,
+            jobs: Vec::new(),
+            problems: Vec::new(),
+            signed_in: HashSet::new(),
+            failure: Vec::new(),
+            signing_in: None,
+            page: None,
+            commands: Vec::new(),
+            label: "Starting…".into(),
+            phase: Phase::Opening,
+            busy: false,
+            closed: false,
+            kept: false,
+            preview: Vec::new(),
+            late_entries: Vec::new(),
+        }
+    }
+
+    pub(super) fn request_accounts(&mut self) {
+        for provider in accounts::PROVIDERS {
+            self.request(
+                json!({"type": "get_provider_accounts", "provider": provider}),
+                Request::Accounts(provider.into()),
+            );
+        }
+    }
+
+    /// Follows a sign-in that started here. Other apps can start one too.
+    pub(super) fn follow_sign_in(&mut self, record: &Value) {
+        let Some((provider, progress)) = &mut self.signing_in else {
+            return;
+        };
+        if record["provider"] != **provider {
+            return;
+        }
+        let text = |key: &str| record[key].as_str().unwrap_or_default().to_string();
+        match record["type"].as_str() {
+            Some("auth_login_url") => {
+                self.page = Some(text("url")).filter(|url| url.starts_with("https://"));
+            }
+            Some("device_code") => *progress = format!("Enter the code {}", text("userCode")),
+            Some("auth_login_progress") => *progress = text("text"),
+            _ => {
+                let name = usage::provider_name(provider).to_string();
+                self.signing_in = None;
+                self.dialogs.retain(|dialog| !dialog.sign_in);
+                if record["success"] == true {
+                    self.failure.clear();
+                }
+                let (text, error) = if record["error"] == "Login cancelled" {
+                    (format!("Canceled signing in to {name}."), false)
+                } else if record["success"] != true {
+                    (format!("Not signed in to {name}: {}", text("error")), true)
+                } else if record["check"]["outcome"] == "failed" {
+                    let reason = record["check"]["reason"]
+                        .as_str()
+                        .unwrap_or("unknown reason");
+                    (
+                        format!("Signed in to {name}, but a test message failed: {reason}"),
+                        true,
+                    )
+                } else {
+                    (format!("Signed in to {name}."), false)
+                };
+                self.transcript.push_notice(text, error);
+                self.request_accounts();
+                self.request(json!({"type": "get_available_models"}), Request::Models);
+                self.request(json!({"type": "get_subscription_limits"}), Request::Limits);
+            }
+        }
+    }
+
+    /// Whether the engine can stop this job and nothing else. It stops single cells,
+    /// but commands only all together, and then also a running turn.
+    pub(super) fn stops_alone(&self, job: &Job) -> bool {
+        let others = self.jobs.iter().filter(|other| other.kind != Kind::Watch);
+        match job.kind {
+            Kind::Cell => true,
+            Kind::Command => !self.busy && others.count() == 1,
+            Kind::Watch => false,
+        }
+    }
+
+    pub(super) fn read_goal(&mut self) {
+        let (Some(file), Some(id)) = (&self.file, &self.session_id) else {
+            return;
+        };
+        match goal::read(file, id) {
+            Ok(goal) => self.goal = goal,
+            Err(error) => self
+                .transcript
+                .push_notice(format!("Could not read the goal: {error:#}"), true),
+        }
+    }
+
+    /// The answer if the engine asks which subagent to stop, and then whether to.
+    /// Only the exact questions of `/task-kill` count, once each. You get to see any
+    /// other dialog, also one that names the same subagent.
+    pub(super) fn confirm_stop(&mut self, record: &Value) -> Option<Value> {
+        let (id, step) = self.stopping.as_mut()?;
+        match (record["method"].as_str()?, *step) {
+            ("select", StopStep::Select) if record["title"] == "Cancel which task?" => {
+                // An option is the id or a title with the id, and then the status.
+                let named = format!("({id})");
+                let mut options = record["options"].as_array()?.iter();
+                let option = options.find(|option| {
+                    let task = option.as_str().and_then(|option| option.rsplit_once(' '));
+                    task.is_some_and(|(task, _)| task == *id || task.ends_with(&named))
+                })?;
+                *step = StopStep::Confirm;
+                Some(json!({"value": option}))
+            }
+            ("confirm", StopStep::Confirm)
+                if record["title"] == "Cancel task"
+                    && record["message"] == format!("Cancel {id}?") =>
+            {
+                *step = StopStep::Answered;
+                Some(json!({"confirmed": true}))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn request_thinking_levels(&mut self) {
+        let command = json!({"type": "get_available_thinking_levels"});
+        self.request(command, Request::ThinkingLevels);
+    }
+
+    pub(super) fn request_stats(&mut self) {
+        self.request(json!({"type": "get_session_stats"}), Request::Stats);
+    }
+
+    pub(super) fn lose(&mut self, reason: &str) {
+        self.disconnect();
+        self.phase = Phase::Stopped;
+        self.label = "Not running".into();
+        let text = format!("Lost the engine ({reason}). Select Reconnect to try again.");
+        self.transcript.push_notice(text, true);
+    }
+
+    pub(super) fn request(&mut self, command: Value, request: Request) {
+        if let Some(engine) = &mut self.engine {
+            let id = engine.send(command);
+            self.requests.insert(id, request);
+        }
+    }
+
+    pub(super) fn receive_record(&mut self, record: &Value) -> Option<Changed> {
+        if record["type"] == "message_end" && record["message"]["role"] == "assistant" {
+            self.failure = accounts::failure(&record["message"]);
+        }
+        match record["type"].as_str()? {
+            "response" => self.receive_response(record),
+            "agent_start" => {
+                self.busy = true;
+                self.events.push(ThreadEvent::Changed);
+            }
+            "session_info_changed" => self.events.push(ThreadEvent::Changed),
+            "agent_settled" => {
+                self.events.push(ThreadEvent::Changed);
+                if self.busy {
+                    let reply = self.transcript.last_reply().unwrap_or_default();
+                    let text = match self.jobs.first() {
+                        Some(job) => format!("Waiting for “{}”. {reply}", job.title),
+                        None => reply.into(),
+                    };
+                    self.events.push(ThreadEvent::Finished(text));
+                    self.request_accounts();
+                }
+                self.busy = false;
+                // Another app may have answered these.
+                self.dialogs
+                    .retain(|dialog| !dialog.questions.is_empty() || dialog.sign_in);
+            }
+            "turn_end" => self.request_stats(),
+            "question_resolved" => {
+                let request = &record["requestId"];
+                self.dialogs.retain(|dialog| *request != *dialog.request);
+            }
+            "session_lifecycle" => {
+                self.jobs = background::jobs(&record["lifecycle"]);
+                self.events.push(ThreadEvent::Changed);
+            }
+            "commands_changed" => self.commands = picker::entries(&record["commands"]),
+            "auth_accounts_changed" => self.request_accounts(),
+            "auth_login_url" | "device_code" | "auth_login_progress" | "auth_login_end" => {
+                self.follow_sign_in(record);
+            }
+            "subscription_limits" => self.usage.update_account(record),
+            "extension_event" if record["name"] == "omo.task.updated" => {
+                let tasks = record["data"]["tasks"].as_array().into_iter().flatten();
+                subagents::update(&mut self.subagents, tasks);
+            }
+            "extension_event" if record["name"] == "permission_preset_changed" => {
+                self.request_approval();
+            }
+            "entry_appended" if record["entry"]["customType"] == "permission_mode" => {
+                self.request_approval();
+            }
+            "compaction_start" => self.compacting = true,
+            "compaction_end" => self.finish_compaction(record),
+            "session_parked" => self.closed = true,
+            "session_closed" => match record["reason"].as_str() {
+                Some("handoff_parked" | "idle_evicted" | "host_shutdown") => self.closed = true,
+                reason => {
+                    self.disconnect();
+                    self.phase = Phase::Stopped;
+                    self.label = "Not running".into();
+                    let text = format!(
+                        "The engine closed the thread ({}).",
+                        reason.unwrap_or("no reason given")
+                    );
+                    self.transcript.push_notice(text, true);
+                }
+            },
+            "model_changed" => {
+                self.show_model(&record["model"]);
+                self.show_thinking(&record["thinkingLevel"]);
+                self.request_thinking_levels();
+                self.request_stats();
+            }
+            "extension_ui_request" => {
+                let known = self.dialogs.len();
+                self.receive_ui_request(record);
+                if let Some(dialog) = self.dialogs.get(known) {
+                    let question = dialog.questions.first().map(|question| &question.text);
+                    let text = question.unwrap_or(&dialog.title).to_string();
+                    self.events.push(ThreadEvent::Asks(text));
+                }
+            }
+            "entry_appended" if record["entry"]["type"] == "thinking_level_change" => {
+                self.show_thinking(&record["entry"]["thinkingLevel"]);
+            }
+            "entry_appended" if self.phase == Phase::Opening => {
+                self.late_entries.push(record["entry"].clone());
+            }
+            _ if self.phase == Phase::Opening => {}
+            _ => return self.transcript.apply(record),
+        }
+        None
+    }
+
+    pub(super) fn receive_response(&mut self, record: &Value) {
+        let Some(request) = record["id"]
+            .as_str()
+            .and_then(|id| self.requests.remove(id))
+        else {
+            return;
+        };
+        if record["success"] != true {
+            let action = match request {
+                Request::Prompt(Sent { text, .. }) => {
+                    self.transcript.refuse_sent(&text);
+                    let error = record["error"].as_str().unwrap_or_default();
+                    if error.contains("is an interactive command") {
+                        let command = text.split_whitespace().next().unwrap_or_default();
+                        let text = format!("{command} works only in the terminal version of omo.");
+                        self.transcript.push_notice(text, false);
+                        return;
+                    }
+                    "Message not sent"
+                }
+                Request::Abort => "Could not stop",
+                Request::State => "Could not read the session state",
+                Request::Approval => {
+                    self.approval = None;
+                    "Could not read the approval mode"
+                }
+                Request::Models => "Could not list the models",
+                Request::SetModel => "Could not switch the model",
+                Request::ThinkingLevels => "Could not list the thinking levels",
+                Request::SetThinking(_) => "Could not change the thinking level",
+                Request::Stats => "Could not read the statistics",
+                Request::Limits => "Could not read the subscription limits",
+                Request::Compact => {
+                    self.compacting = false;
+                    "Could not compact"
+                }
+                Request::Retry => "Could not retry",
+                Request::Command => {
+                    self.stopping = None;
+                    "The engine refused the command"
+                }
+                Request::Accounts(_) => "Could not list the accounts",
+                Request::Unblock(_) => "Could not unblock the account",
+                Request::SignIn => {
+                    self.signing_in = None;
+                    "Could not sign in"
+                }
+                Request::CancelSignIn => "Could not cancel the sign-in",
+                Request::StopJob => "Could not stop the background job",
+                Request::Commands => "Could not list the skills and commands",
+                Request::AutoCompaction(_) => "Could not change automatic compaction",
+                Request::Unload => {
+                    self.kept = true;
+                    return;
+                }
+                Request::History => {
+                    self.phase = Phase::Ready;
+                    "Could not load the history"
+                }
+            };
+            let reason = record["error"].as_str().unwrap_or("unknown error");
+            self.transcript
+                .push_notice(format!("{action}: {reason}"), true);
+            return;
+        }
+        let data = &record["data"];
+        match request {
+            Request::State => {
+                self.busy = data["isStreaming"] == true;
+                self.compacting = data["isCompacting"] == true;
+                self.auto_compaction = data["autoCompactionEnabled"] != false;
+                self.show_model(&data["model"]);
+                self.show_thinking(&data["thinkingLevel"]);
+                self.show_approval(data);
+                self.file = data["sessionFile"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .or(self.file.take());
+                self.session_id = data["sessionId"].as_str().map(str::to_string);
+                for list in ["pendingDialogs", "pendingQuestions"] {
+                    for record in data[list].as_array().into_iter().flatten() {
+                        self.receive_ui_request(record);
+                    }
+                }
+                self.jobs = background::jobs(&data["lifecycle"]);
+                self.apply_auto_compaction();
+                self.read_goal();
+            }
+            Request::Approval => self.show_approval(data),
+            Request::Prompt(_) => {
+                self.unlisted = false;
+                self.uncertain.clear();
+                self.events
+                    .extend(self.session_id.clone().map(ThreadEvent::Used));
+            }
+            Request::Command => self.stopping = None,
+            Request::Accounts(provider) => {
+                self.problems.retain(|known| known.provider != provider);
+                self.problems
+                    .extend(accounts::problems(&provider, &data["accounts"]));
+                if accounts::signed_in(&data["accounts"]) {
+                    self.signed_in.insert(provider);
+                } else {
+                    self.signed_in.remove(&provider);
+                }
+            }
+            Request::Unblock(problem) => {
+                self.failure.retain(|known| *known != problem);
+                let name = usage::provider_name(&problem.provider);
+                let text = format!("Unblocked {name}. Send a message to try again.");
+                self.transcript.push_notice(text, false);
+                self.request_accounts();
+            }
+            Request::StopJob => {
+                let failed = data["background"]["failed"].as_array();
+                for job in failed.into_iter().flatten() {
+                    let reason = job["reason"].as_str().unwrap_or("unknown reason");
+                    let text = format!("Could not stop the background job: {reason}");
+                    self.transcript.push_notice(text, true);
+                }
+            }
+            Request::Commands => self.commands = picker::entries(&data["commands"]),
+            Request::SignIn | Request::CancelSignIn => {}
+            Request::Stats => self.usage.set_stats(data),
+            Request::Limits => self.usage.set_accounts(&data["accounts"]),
+            Request::AutoCompaction(on) => self.auto_compaction = on,
+            Request::Unload if data["outcome"] == "unloaded" => self.closed = true,
+            Request::ThinkingLevels => {
+                let levels = data["levels"].as_array().into_iter().flatten();
+                let levels = levels.filter_map(Value::as_str).map(str::to_string);
+                self.thinking_levels = levels.collect();
+            }
+            Request::SetThinking(level) => self.thinking = level,
+            Request::Models => {
+                let models = data["models"].as_array().into_iter().flatten();
+                let models = models.filter_map(|model| {
+                    let id = model["id"].as_str()?;
+                    Some(Model {
+                        provider: model["provider"].as_str()?.into(),
+                        id: id.into(),
+                        name: model["name"].as_str().unwrap_or(id).to_string().into(),
+                    })
+                });
+                self.models = models.collect();
+            }
+            Request::History | Request::Abort | Request::SetModel => {}
+            Request::Compact | Request::Retry => {}
+            Request::Unload => self.kept = true,
+        }
+    }
+
+    pub(super) fn show_thinking(&mut self, level: &Value) {
+        if let Some(level) = level.as_str() {
+            self.thinking = level.into();
+        }
+    }
+
+    pub(super) fn request_approval(&mut self) {
+        self.request(json!({"type": "get_state"}), Request::Approval);
+    }
+
+    /// Older engines only name the mode that was asked for. The one that counts is null
+    /// if omo's settings are invalid.
+    pub(super) fn show_approval(&mut self, state: &Value) {
+        let mode = state
+            .get("effectivePermissionPreset")
+            .unwrap_or(&state["permissionPreset"]);
+        self.approval = mode.as_str().map(str::to_string);
+    }
+
+    pub(super) fn show_model(&mut self, model: &Value) {
+        self.provider = model["provider"].as_str().unwrap_or_default().into();
+        self.model_id = model["id"].as_str().map(str::to_string);
+        self.label = model["name"]
+            .as_str()
+            .unwrap_or("No model selected")
+            .to_string()
+            .into();
+    }
+
+    /// The thread's own setting wins over the engine's, which forgets it on closing.
+    pub(super) fn apply_auto_compaction(&mut self) {
+        let Some(id) = &self.session_id else { return };
+        match threads::auto_compaction(id) {
+            Ok(Some(on)) if on != self.auto_compaction => self.request_auto_compaction(on),
+            Ok(_) => {}
+            Err(error) => self.transcript.push_notice(format!("{error:#}"), true),
+        }
+    }
+
+    pub(super) fn request_auto_compaction(&mut self, on: bool) {
+        let command = json!({"type": "set_auto_compaction", "enabled": on});
+        self.request(command, Request::AutoCompaction(on));
+    }
+
+    pub(super) fn finish_compaction(&mut self, record: &Value) {
+        self.compacting = false;
+        self.request_stats();
+        if self.phase != Phase::Ready {
+            return;
+        }
+        // The answer to a compaction started here reports its error.
+        let asked = self
+            .requests
+            .values()
+            .any(|request| matches!(request, Request::Compact));
+        if record["result"].is_object() {
+            self.transcript.push_compaction(&record["result"]);
+        } else if let Some(error) = record["errorMessage"].as_str().filter(|_| !asked) {
+            self.transcript.push_notice(error, true);
+        }
+    }
+
+    pub(super) fn receive_ui_request(&mut self, record: &Value) {
+        // An open request comes again with the state after connecting.
+        if self.dialogs.iter().any(|dialog| record["id"] == *dialog.id) {
+            return;
+        }
+        let text = |key: &str| record[key].as_str().unwrap_or_default().to_string();
+        if let Some(answer) = self.confirm_stop(record)
+            && let Some(engine) = &self.engine
+        {
+            engine.answer(&text("id"), answer);
+            return;
+        }
+        let cancel = || ("Cancel".into(), json!({"cancelled": true}));
+        let choices = match record["method"].as_str() {
+            Some("setStatus") => {
+                // The engine sends this whenever the goal changes.
+                if record["statusKey"] == "goal" {
+                    self.read_goal();
+                }
+                return;
+            }
+            Some("notify") => {
+                let error = record["notifyType"] == "error";
+                self.transcript.push_notice(text("message"), error);
+                return;
+            }
+            Some("select") => {
+                let options = record["options"].as_array().into_iter().flatten();
+                let options = options.filter_map(Value::as_str);
+                let mut choices: Vec<(SharedString, Value)> = options
+                    .map(|option| (option.to_string().into(), json!({"value": option})))
+                    .collect();
+                choices.push(cancel());
+                choices
+            }
+            Some("confirm") => vec![
+                ("Yes".into(), json!({"confirmed": true})),
+                ("No".into(), json!({"confirmed": false})),
+            ],
+            Some("input" | "editor") => vec![cancel()],
+            Some("question") => vec![("Dismiss".into(), json!({"cancelled": true}))],
+            _ => return,
+        };
+        let title = [text("title"), text("message")].join("\n");
+        let typed = matches!(record["method"].as_str(), Some("input" | "editor"));
+        let questions = record["questions"].as_array().into_iter().flatten();
+        self.dialogs.push_back(Dialog {
+            id: text("id"),
+            request: text("requestId"),
+            // Only prompts of a sign-in name the connection that asked for it.
+            sign_in: self.signing_in.is_some() && record["raisedBy"].is_string(),
+            questions: questions.map(Question::new).collect(),
+            typed: typed.then(|| text("prefill")),
+            title: title.trim().to_string().into(),
+            choices,
+        });
+    }
+
+    pub(super) fn status(&self) -> Option<&'static str> {
+        if !self.dialogs.is_empty() {
+            Some("Needs an answer")
+        } else if self.busy {
+            Some("Working")
+        } else if self.signing_in.is_some() {
+            Some("Signing in")
+        } else if !self.jobs.is_empty() {
+            Some("Waiting")
+        } else {
+            None
+        }
+    }
+
+    /// How to open the thread again. A new thread without messages has no file yet,
+    /// but a copy does, and it must not be copied again.
+    pub(super) fn resume_config(&self) -> Option<EngineConfig> {
+        let mut config = self.config.clone()?;
+        if let (Some(file), Some(id)) = (self.file.clone(), self.session_id.clone())
+            && (!self.unlisted || matches!(config.source, Source::Fork(_)) && file.exists())
+        {
+            config.source = Source::Session { file, id };
+        }
+        Some(config)
+    }
+
+    pub(super) fn disconnect(&mut self) {
+        self.engine = None;
+        self.busy = false;
+        self.compacting = false;
+        let requests = self.requests.drain();
+        self.uncertain
+            .extend(requests.filter_map(|(_, request)| match request {
+                Request::Prompt(sent) => Some(sent),
+                _ => None,
+            }));
+        self.uncertain.sort_by_key(|sent| sent.at);
+        self.stopping = None;
+        self.approval = None;
+        self.dialogs.clear();
+        self.jobs.clear();
+        self.signing_in = None;
+        self.late_entries.clear();
+        self.preview.clear();
+    }
+}
+
+impl Question {
+    pub(super) fn new(record: &Value) -> Self {
+        let text =
+            |value: &Value| SharedString::from(value.as_str().unwrap_or_default().to_string());
+        let options = record["options"].as_array().into_iter().flatten();
+        Self {
+            id: record["id"].as_str().unwrap_or_default().into(),
+            text: text(&record["question"]),
+            options: options
+                .map(|option| (text(&option["label"]), text(&option["description"])))
+                .collect(),
+            multiple: record["multiSelect"] == true,
+            selected: BTreeSet::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session() -> (Session, std::sync::mpsc::Receiver<String>) {
+        let (engine, sent) = Engine::recording();
+        let mut session = Session::new();
+        session.engine = Some(engine);
+        session.phase = Phase::Ready;
+        (session, sent)
+    }
+
+    #[test]
+    fn only_some_endings_open_the_thread_again() {
+        for (reason, again) in [("idle_evicted", true), ("deleted", false)] {
+            let (mut session, _sent) = session();
+            session.receive_record(&json!({"type": "session_closed", "reason": reason}));
+            assert_eq!(session.closed, again);
+            assert_eq!(session.engine.is_none(), !again);
+            assert_eq!(session.phase == Phase::Stopped, !again);
+        }
+    }
+
+    #[test]
+    fn a_lost_engine_leaves_nothing_pending_but_the_message() {
+        let (mut session, _sent) = session();
+        session.busy = true;
+        session.compacting = true;
+        session.stopping = Some(("st_1".into(), StopStep::Select));
+        session.approval = Some("ask".into());
+        let sent = Sent {
+            text: "hi".into(),
+            images: Vec::new(),
+            at: 1,
+        };
+        session.request(json!({"type": "prompt"}), Request::Prompt(sent));
+        session.request(json!({"type": "compact"}), Request::Compact);
+        session.lose("gone");
+        assert!(session.requests.is_empty() && session.stopping.is_none());
+        assert!(!session.busy && !session.compacting);
+        assert_eq!((session.status(), session.approval), (None, None));
+        let uncertain: Vec<_> = session.uncertain.iter().map(|sent| &*sent.text).collect();
+        assert_eq!(uncertain, ["hi"]);
+    }
+
+    #[test]
+    fn an_answer_nobody_waits_for_changes_nothing() {
+        let (mut session, sent) = session();
+        for record in [
+            json!({"type": "response", "id": "c99", "success": false, "error": "late"}),
+            json!({"type": "from_a_newer_engine"}),
+            json!({}),
+        ] {
+            assert!(session.receive_record(&record).is_none());
+        }
+        assert!(session.transcript.items().is_empty() && session.events.is_empty());
+        assert!(sent.try_recv().is_err());
+    }
+}

@@ -110,7 +110,12 @@ impl ThreadView {
 
     /// Asks git about the thread's folder, which the agent may have changed.
     pub(super) fn read_git(&mut self, cx: &mut Context<Self>) {
-        let Some(folder) = self.config.as_ref().map(|config| config.cwd.clone()) else {
+        let Some(folder) = self
+            .session
+            .config
+            .as_ref()
+            .map(|config| config.cwd.clone())
+        else {
             return;
         };
         let reading = cx.background_spawn(async move { folder::git(&folder) });
@@ -167,7 +172,7 @@ impl ThreadView {
     }
 
     fn render_folder(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let name = self.config.as_ref().and_then(|config| {
+        let name = self.session.config.as_ref().and_then(|config| {
             let name = config.cwd.file_name()?;
             Some(name.to_string_lossy().into_owned())
         });
@@ -225,13 +230,14 @@ impl ThreadView {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let (_, color) = colors(self.usage.level(), cx);
+        let (_, color) = colors(self.session.usage.level(), cx);
         let context = if compact {
-            self.usage
+            self.session
+                .usage
                 .percent()
                 .map_or_else(|| "Context".into(), usage::percentage)
         } else {
-            self.usage.context()
+            self.session.usage.context()
         };
         let todos = self.todo_count().filter(|_| !compact).map(|(done, total)| {
             div()
@@ -253,8 +259,8 @@ impl ThreadView {
     }
 
     fn render_usage(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (bar, color) = colors(self.usage.level(), cx);
-        let percent = self.usage.percent();
+        let (bar, color) = colors(self.session.usage.level(), cx);
+        let percent = self.session.usage.percent();
         let size = percent.map(|value| {
             div()
                 .font_family(cx.theme().mono_font_family.clone())
@@ -262,7 +268,7 @@ impl ThreadView {
                 .child(usage::percentage(value))
                 .into_any_element()
         });
-        let failed = self.usage.failed_requests();
+        let failed = self.session.usage.failed_requests();
         section("Context", size, cx)
             .children(percent.map(|value| {
                 meter(
@@ -279,12 +285,13 @@ impl ThreadView {
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(
-                        self.usage
+                        self.session
+                            .usage
                             .context_tokens()
                             .unwrap_or_else(|| "Usage unavailable".into()),
                     ),
             )
-            .children(self.usage.totals().map(|tokens| {
+            .children(self.session.usage.totals().map(|tokens| {
                 let input = match tokens.cached {
                     Some(cached) => format!("{} · {cached}", tokens.input),
                     None => tokens.input,
@@ -294,7 +301,7 @@ impl ThreadView {
                     .child(metric("Total input", input, cx))
                     .child(metric("Total output", tokens.output, cx))
             }))
-            .children(self.usage.api_estimate().map(|estimate| {
+            .children(self.session.usage.api_estimate().map(|estimate| {
                 v_flex()
                     .child(metric("Est. API equivalent", estimate, cx))
                     .child(
@@ -311,36 +318,37 @@ impl ThreadView {
                 Button::new("toggle-compaction")
                     .small()
                     .outline()
-                    .icon(if self.usage.show_compaction {
+                    .icon(if self.session.usage.show_compaction {
                         IconName::ChevronDown
                     } else {
                         IconName::ChevronRight
                     })
-                    .label(if self.compacting {
+                    .label(if self.session.compacting {
                         "Compacting…"
                     } else {
                         "Compact context"
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.usage.show_compaction = !this.usage.show_compaction;
+                        this.session.usage.show_compaction = !this.session.usage.show_compaction;
                         cx.notify();
                     })),
             )
             .children(
-                self.usage
+                self.session
+                    .usage
                     .show_compaction
                     .then(|| self.render_compaction(cx)),
             )
     }
 
     fn render_compaction(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let ready = self.phase == Phase::Ready;
+        let ready = self.session.phase == Phase::Ready;
         v_flex()
             .gap_2()
             .child(
                 Switch::new("auto-compaction")
                     .small()
-                    .checked(self.auto_compaction)
+                    .checked(self.session.auto_compaction)
                     .label("Automatic compaction")
                     .on_click(
                         cx.listener(|this, on: &bool, _, cx| this.set_auto_compaction(*on, cx)),
@@ -352,7 +360,7 @@ impl ThreadView {
                     .small()
                     .outline()
                     .label("Compact now")
-                    .disabled(!ready || self.busy || self.compacting)
+                    .disabled(!ready || self.session.busy || self.session.compacting)
                     .on_click(cx.listener(|this, _, window, cx| {
                         let keep = this.compact_input.read(cx).value().to_string();
                         this.compact(keep.trim(), cx);
@@ -363,13 +371,13 @@ impl ThreadView {
     }
 
     fn render_goal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let goal = self.goal.as_ref()?;
+        let goal = self.session.goal.as_ref()?;
         let (label, command) = if goal.active {
             ("Pause", "/goal pause")
         } else {
             ("Resume", "/goal resume")
         };
-        let ready = self.phase == Phase::Ready;
+        let ready = self.session.phase == Phase::Ready;
         let button = |id, label, command: &'static str, cx: &mut Context<Self>| {
             Button::new(id)
                 .small()
@@ -424,7 +432,8 @@ impl ThreadView {
     /// How many tasks are done, and how many there are. None if no task is open.
     fn todo_count(&self) -> Option<(usize, usize)> {
         let tasks = || {
-            self.transcript
+            self.session
+                .transcript
                 .todos()
                 .iter()
                 .flat_map(|phase| &phase.tasks)
@@ -469,7 +478,7 @@ impl ThreadView {
                 )
         };
         let open = |task: &&Todo| matches!(task.status, TaskStatus::Current | TaskStatus::Pending);
-        let phases = self.transcript.todos().iter().filter_map(|phase| {
+        let phases = self.session.transcript.todos().iter().filter_map(|phase| {
             let tasks = phase.tasks.iter();
             let rows: Vec<_> = tasks
                 .filter(|task| self.show_todos || open(task))
@@ -528,15 +537,20 @@ impl ThreadView {
 
     /// The running agents, and the finished ones if you want to see them.
     fn render_subagents(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        if self.subagents.is_empty() {
+        if self.session.subagents.is_empty() {
             return None;
         }
         let theme = cx.theme();
         let (muted, danger) = (theme.muted_foreground, theme.danger);
-        let ready = self.phase == Phase::Ready;
-        let running = self.subagents.iter().filter(|agent| agent.running).count();
-        let finished = self.subagents.len() - running;
-        let agents = self.subagents.iter().enumerate();
+        let ready = self.session.phase == Phase::Ready;
+        let running = self
+            .session
+            .subagents
+            .iter()
+            .filter(|agent| agent.running)
+            .count();
+        let finished = self.session.subagents.len() - running;
+        let agents = self.session.subagents.iter().enumerate();
         let rows = agents
             .filter(|(_, agent)| agent.running || self.show_subagents)
             .map(|(ix, agent)| {
@@ -550,7 +564,7 @@ impl ThreadView {
                         .small()
                         .outline()
                         .label("Stop")
-                        .disabled(!ready || self.stopping.is_some())
+                        .disabled(!ready || self.session.stopping.is_some())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.stop_subagent(id.clone(), cx);
                         }))
@@ -580,13 +594,13 @@ impl ThreadView {
     }
 
     fn render_jobs(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        if self.jobs.is_empty() {
+        if self.session.jobs.is_empty() {
             return None;
         }
         let muted = cx.theme().muted_foreground;
-        let ready = self.phase == Phase::Ready;
-        let rows = self.jobs.iter().enumerate().map(|(ix, job)| {
-            let alone = self.stops_alone(job);
+        let ready = self.session.phase == Phase::Ready;
+        let rows = self.session.jobs.iter().enumerate().map(|(ix, job)| {
+            let alone = self.session.stops_alone(job);
             let stopped = job.clone();
             let details = div().text_xs().text_color(muted).child(job.details());
             entry(job.title.clone(), details).child(
@@ -611,7 +625,7 @@ impl ThreadView {
             .ghost()
             .small()
             .label("Sign in")
-            .disabled(self.phase != Phase::Ready || self.signing_in.is_some())
+            .disabled(self.session.phase != Phase::Ready || self.session.signing_in.is_some())
             .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
                 accounts::PROVIDERS.iter().fold(menu, |menu, provider| {
                     let view = view.clone();
@@ -624,8 +638,8 @@ impl ThreadView {
         let mut rows = Vec::new();
         for provider in accounts::PROVIDERS {
             let name = usage::provider_name(provider);
-            let limits = self.usage.limits(provider);
-            let connected = self.signed_in.contains(provider);
+            let limits = self.session.usage.limits(provider);
+            let connected = self.session.signed_in.contains(provider);
             if !connected && limits.is_empty() {
                 continue;
             }

@@ -24,7 +24,7 @@ impl ThreadView {
             Row::Group(ix) => (ix, self.render_group(ix, cx)),
             Row::Item(ix) => (ix, self.render_item(ix, keyboard, cx)),
         };
-        let items = self.transcript.items();
+        let items = self.session.transcript.items();
         let start = matches!(
             items[ix],
             Item::Assistant(_) | Item::Tool { .. } | Item::Thinking(_)
@@ -37,7 +37,7 @@ impl ThreadView {
         if !start {
             return body;
         }
-        let info = self.transcript.details(ix);
+        let info = self.session.transcript.details(ix);
         let header = h_flex()
             .px_5()
             .pt_3()
@@ -77,12 +77,12 @@ impl ThreadView {
         if !self.input.read(cx).value().is_empty()
             || !self.attachments.is_empty()
             || self.reading_file.is_some()
-            || self.phase != Phase::Ready
-            || (send && self.busy)
+            || self.session.phase != Phase::Ready
+            || (send && self.session.busy)
         {
             return;
         }
-        let Some(Item::User { text, images }) = self.transcript.items().get(ix) else {
+        let Some(Item::User { text, images }) = self.session.transcript.items().get(ix) else {
             return;
         };
         if send {
@@ -97,14 +97,14 @@ impl ThreadView {
     }
 
     pub(super) fn user_message(&self, ix: usize, keyboard: bool, cx: &Context<Self>) -> Div {
-        let Item::User { text, images } = &self.transcript.items()[ix] else {
+        let Item::User { text, images } = &self.session.transcript.items()[ix] else {
             unreachable!()
         };
         let draft = !self.input.read(cx).value().is_empty()
             || !self.attachments.is_empty()
             || self.reading_file.is_some();
-        let disabled = draft || self.phase != Phase::Ready;
-        let time = timestamp(self.transcript.details(ix).and_then(|info| info.at));
+        let disabled = draft || self.session.phase != Phase::Ready;
+        let time = timestamp(self.session.transcript.details(ix).and_then(|info| info.at));
         let actions = h_flex()
             .gap_1()
             .text_xs()
@@ -140,7 +140,7 @@ impl ThreadView {
                     .xsmall()
                     .label("Resend")
                     .tooltip("Send again as a new message")
-                    .disabled(disabled || self.busy)
+                    .disabled(disabled || self.session.busy)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.reuse_message(ix, true, window, cx)
                     })),
@@ -213,9 +213,9 @@ mod tests {
         let view = view.unwrap();
         cx.update_window(window.into(), |_, window, cx| {
             view.update(cx, |this, cx| {
-                this.phase = Phase::Ready;
-                this.engine = Some(engine);
-                this.transcript.push_sent(&Sent {
+                this.session.phase = Phase::Ready;
+                this.session.engine = Some(engine);
+                this.session.transcript.push_sent(&Sent {
                     text: "original".into(),
                     images: Vec::new(),
                     at: 1,
@@ -235,7 +235,7 @@ mod tests {
                 this.reuse_message(0, true, window, cx);
                 let request: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
                 assert_eq!(request["message"], "original");
-                assert_eq!(this.transcript.items().len(), 2);
+                assert_eq!(this.session.transcript.items().len(), 2);
             });
         })
         .unwrap();

@@ -58,9 +58,12 @@ mod find;
 mod inspector;
 mod models;
 mod panel;
+mod session;
 mod turns;
 
 pub use panel::window_bar;
+pub use session::ThreadEvent;
+use session::{Dialog, Model, Phase, Question, Request, Session, StopStep};
 
 /// The most width that the messages and the message box take. They fill all but very
 /// wide windows, where lines would get too long to read.
@@ -79,93 +82,6 @@ const HISTORY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often a thread that was left is checked for remaining work.
 const RELEASE_INTERVAL: Duration = Duration::from_secs(5);
-
-/// What a pending command asked for, so its response can be handled.
-enum Request {
-    State,
-    /// The state again, but only for the approval mode.
-    Approval,
-    History,
-    Models,
-    SetModel,
-    ThinkingLevels,
-    SetThinking(String),
-    Prompt(Sent),
-    Abort,
-    Stats,
-    Limits,
-    Compact,
-    Retry,
-    /// A command of the engine, like `/goal pause`.
-    Command,
-    AutoCompaction(bool),
-    /// The accounts of this provider.
-    Accounts(String),
-    Unblock(Problem),
-    SignIn,
-    CancelSignIn,
-    StopJob,
-    Commands,
-    Unload,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Phase {
-    /// The engine or its history is not here yet. Typing works, sending does not.
-    Opening,
-    Ready,
-    Stopped,
-}
-
-/// What the engine asks next after `/task-kill`.
-#[derive(Clone, Copy, PartialEq)]
-enum StopStep {
-    Select,
-    Confirm,
-    Answered,
-}
-
-#[derive(Clone)]
-struct Model {
-    provider: String,
-    id: String,
-    name: SharedString,
-}
-
-struct Question {
-    id: String,
-    text: SharedString,
-    /// Each option's label and description.
-    options: Vec<(SharedString, SharedString)>,
-    multiple: bool,
-    selected: BTreeSet<usize>,
-}
-
-struct Dialog {
-    id: String,
-    /// The question tool's own id for its request.
-    request: String,
-    /// Belongs to a sign-in, and ends with it.
-    sign_in: bool,
-    /// Questions from the agent. They stay until someone answers, also after the turn.
-    questions: Vec<Question>,
-    title: SharedString,
-    /// The text to start from, when the agent asks for a typed answer.
-    typed: Option<String>,
-    /// Each button's label and the answer it sends.
-    choices: Vec<(SharedString, Value)>,
-}
-
-pub enum ThreadEvent {
-    /// The stored thread changed, for example its title.
-    Changed,
-    /// The thread with this session id got a message.
-    Used(String),
-    /// The agent finished a turn. Carries the start of its reply.
-    Finished(String),
-    /// The agent needs an answer or approval.
-    Asks(String),
-}
 
 impl EventEmitter<ThreadEvent> for ThreadView {}
 
@@ -202,22 +118,11 @@ impl ComposerLayout {
 }
 
 pub struct ThreadView {
+    session: Session,
     title: String,
     inspector: Option<inspector::Inspector>,
     find: Option<find::Find>,
     composer_layout: Option<ComposerLayout>,
-    /// None until the engine opens, and after it stops or lets go of the thread.
-    engine: Option<Engine>,
-    /// The model that the stored thread last used, until the engine opened it.
-    last_model: Option<String>,
-    model_id: Option<String>,
-    provider: String,
-    /// How to open the thread again.
-    config: Option<EngineConfig>,
-    requests: HashMap<String, Request>,
-    /// Messages that the engine hadn't accepted when the connection ended.
-    uncertain: Vec<Sent>,
-    transcript: Transcript,
     rows: Vec<activity::Row>,
     open_groups: HashSet<usize>,
     scroller: Entity<MessageScrollerState>,
@@ -234,16 +139,8 @@ pub struct ThreadView {
     attachments: Vec<Arc<Image>>,
     pending_files: VecDeque<Result<Attachment>>,
     reading_file: Option<Task<()>>,
-    /// Where the engine stores the thread, once known.
-    file: Option<PathBuf>,
-    session_id: Option<String>,
-    /// The thread is new, so its first message must be announced.
-    unlisted: bool,
-    events: Vec<ThreadEvent>,
     loading_older: bool,
-    dialogs: VecDeque<Dialog>,
     input: Entity<TextareaState>,
-    usage: Usage,
     /// Shows the panel over the thread, because the window is too narrow for both.
     peeking: bool,
     /// What git says about the thread's folder.
@@ -251,56 +148,22 @@ pub struct ThreadView {
     _git: Task<()>,
     /// What a summary should keep.
     compact_input: Entity<TextareaState>,
-    compacting: bool,
-    auto_compaction: bool,
     /// Holds the typed answer to the dialog named in `answering`.
     answer_input: Entity<TextareaState>,
     answering: Option<String>,
-    models: Vec<Model>,
-    /// How much the model thinks, and what else it can do.
-    thinking: String,
-    thinking_levels: Vec<String>,
-    /// What the agent may do without asking, in the engine's words. None if unknown.
-    approval: Option<String>,
     show_todos: bool,
-    subagents: Vec<Subagent>,
     show_subagents: bool,
-    /// The subagent to choose when the engine asks which one to stop.
-    stopping: Option<(String, StopStep)>,
-    goal: Option<Goal>,
     show_goal: bool,
-    jobs: Vec<Job>,
-    problems: Vec<Problem>,
-    /// The providers with an account that is signed in.
-    signed_in: HashSet<String>,
-    /// The accounts that made the latest reply fail.
-    failure: Vec<Problem>,
-    /// The provider that you sign in to, and how far that is.
-    signing_in: Option<(String, String)>,
-    /// A sign-in page to open.
-    page: Option<String>,
-    commands: Vec<Entry>,
     picked: usize,
     /// The text for which you closed the list of commands.
     unpicked: Option<String>,
     picker_scroll: ScrollHandle,
     model_picker: Option<Entity<models::ModelPicker>>,
     thinking_menu: Menu,
-    session: SharedString,
-    phase: Phase,
-    busy: bool,
-    /// The engine closed the thread, but it can be opened again.
-    closed: bool,
     /// The thread is out of view, and its engine was asked to let go of it.
     releasing: bool,
-    /// The engine still works on something, and keeps the thread.
-    kept: bool,
     _releasing: Task<()>,
     _deadline: Task<()>,
-    /// Entries read from the file, which can reach further back than the engine's answer.
-    preview: Vec<Value>,
-    /// Entries that arrive while the history is being read.
-    late_entries: Vec<Value>,
     _events: Task<()>,
     _input_events: [Subscription; 2],
 }
@@ -354,18 +217,11 @@ impl ThreadView {
             });
 
         Self {
+            session: Session::new(),
             title: "New thread".into(),
             inspector: None,
             find: None,
             composer_layout: None,
-            engine: None,
-            last_model: None,
-            model_id: None,
-            provider: String::new(),
-            config: None,
-            requests: HashMap::new(),
-            uncertain: Vec::new(),
-            transcript: Transcript::default(),
             rows: Vec::new(),
             open_groups: HashSet::new(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
@@ -379,14 +235,8 @@ impl ThreadView {
             attachments: Vec::new(),
             pending_files: VecDeque::new(),
             reading_file: None,
-            file: None,
-            session_id: None,
-            unlisted: false,
-            events: Vec::new(),
             loading_older: false,
-            dialogs: VecDeque::new(),
             input,
-            usage: Usage::default(),
             peeking: false,
             git: None,
             _git: Task::ready(()),
@@ -395,42 +245,19 @@ impl ThreadView {
                     .auto_grow(1, 4)
                     .placeholder("What to keep (optional)")
             }),
-            compacting: false,
-            auto_compaction: true,
             answer_input,
             answering: None,
-            models: Vec::new(),
-            thinking: String::new(),
-            thinking_levels: Vec::new(),
-            approval: None,
             show_todos: false,
-            subagents: Vec::new(),
             show_subagents: false,
-            stopping: None,
-            goal: None,
             show_goal: false,
-            jobs: Vec::new(),
-            problems: Vec::new(),
-            signed_in: HashSet::new(),
-            failure: Vec::new(),
-            signing_in: None,
-            page: None,
-            commands: Vec::new(),
             picked: 0,
             unpicked: None,
             picker_scroll: ScrollHandle::new(),
             model_picker: None,
             thinking_menu: Menu::default(),
-            session: "Starting…".into(),
-            phase: Phase::Opening,
-            busy: false,
-            closed: false,
             releasing: false,
-            kept: false,
             _releasing: Task::ready(()),
             _deadline: Task::ready(()),
-            preview: Vec::new(),
-            late_entries: Vec::new(),
             _events: Task::ready(()),
             _input_events: [input_events, answer_events],
         }
@@ -443,20 +270,20 @@ impl ThreadView {
     /// Opens the thread's engine. An engine that is still open is kept.
     pub fn start(&mut self, config: EngineConfig, cx: &mut Context<Self>) {
         self.releasing = false;
-        if self.engine.is_some() {
+        if self.session.engine.is_some() {
             return;
         }
-        self.phase = Phase::Opening;
-        self.session = "Opening…".into();
-        self.config = Some(config.clone());
-        self.unlisted = !matches!(config.source, Source::Session { .. });
+        self.session.phase = Phase::Opening;
+        self.session.label = "Opening…".into();
+        self.session.config = Some(config.clone());
+        self.session.unlisted = !matches!(config.source, Source::Session { .. });
         if let Source::Session { file, .. } = &config.source {
-            self.file = Some(file.clone());
+            self.session.file = Some(file.clone());
             match threads::preview(file) {
                 Ok(entries) => {
                     self.show(Transcript::from_entries(&entries, None), cx);
-                    self.last_model = threads::last_model(&entries);
-                    self.preview = entries;
+                    self.session.last_model = threads::last_model(&entries);
+                    self.session.preview = entries;
                 }
                 Err(error) => self.fail(format!("Could not read the thread: {error:#}"), cx),
             }
@@ -493,14 +320,16 @@ impl ThreadView {
     }
 
     fn opened(&mut self, engine: Engine, stored: bool, cx: &mut Context<Self>) {
-        self.engine = Some(engine);
-        self.requests.clear();
-        self.dialogs.clear();
-        self.request(json!({"type": "get_state"}), Request::State);
-        self.request(json!({"type": "get_available_models"}), Request::Models);
-        self.request_thinking_levels();
+        self.session.engine = Some(engine);
+        self.session.requests.clear();
+        self.session.dialogs.clear();
+        self.session
+            .request(json!({"type": "get_state"}), Request::State);
+        self.session
+            .request(json!({"type": "get_available_models"}), Request::Models);
+        self.session.request_thinking_levels();
         if stored {
-            self.request(
+            self.session.request(
                 json!({"type": "get_entries", "tail": 1000}),
                 Request::History,
             );
@@ -508,37 +337,31 @@ impl ThreadView {
                 cx.background_executor().timer(HISTORY_TIMEOUT).await;
                 // Fails only if the window closed meanwhile.
                 let _ = this.update(cx, |this, cx| {
-                    if this.phase == Phase::Opening && this.engine.is_some() {
+                    if this.session.phase == Phase::Opening && this.session.engine.is_some() {
                         this.change(cx, |this| {
-                            this.lose("it didn't send the history in time");
+                            this.session.lose("it didn't send the history in time");
                             Vec::new()
                         });
+                        this.disconnect();
                     }
                 });
             });
         } else {
-            self.phase = Phase::Ready;
+            self.session.phase = Phase::Ready;
         }
-        self.request_stats();
-        self.request(json!({"type": "get_subscription_limits"}), Request::Limits);
-        self.request(json!({"type": "get_commands"}), Request::Commands);
-        self.request_accounts();
+        self.session.request_stats();
+        self.session
+            .request(json!({"type": "get_subscription_limits"}), Request::Limits);
+        self.session
+            .request(json!({"type": "get_commands"}), Request::Commands);
+        self.session.request_accounts();
         self.load_subagents(cx);
         self.read_git(cx);
         cx.notify();
     }
 
-    fn request_accounts(&mut self) {
-        for provider in accounts::PROVIDERS {
-            self.request(
-                json!({"type": "get_provider_accounts", "provider": provider}),
-                Request::Accounts(provider.into()),
-            );
-        }
-    }
-
     fn unblock(&mut self, problem: &Problem, cx: &mut Context<Self>) {
-        self.request(
+        self.session.request(
             json!({"type": "account_reset", "provider": problem.provider, "name": problem.account}),
             Request::Unblock(problem.clone()),
         );
@@ -547,8 +370,8 @@ impl ThreadView {
 
     /// Adds an account, or renews the one you sign in to again.
     fn sign_in(&mut self, provider: &str, cx: &mut Context<Self>) {
-        self.signing_in = Some((provider.into(), String::new()));
-        self.request(
+        self.session.signing_in = Some((provider.into(), String::new()));
+        self.session.request(
             json!({"type": "login_start", "provider": provider}),
             Request::SignIn,
         );
@@ -556,78 +379,22 @@ impl ThreadView {
     }
 
     fn cancel_sign_in(&mut self, cx: &mut Context<Self>) {
-        if let Some((provider, _)) = &self.signing_in {
+        if let Some((provider, _)) = &self.session.signing_in {
             let command = json!({"type": "login_cancel", "provider": provider});
-            self.request(command, Request::CancelSignIn);
+            self.session.request(command, Request::CancelSignIn);
         }
         cx.notify();
     }
 
-    /// Follows a sign-in that started here. Other apps can start one too.
-    fn follow_sign_in(&mut self, record: &Value) {
-        let Some((provider, progress)) = &mut self.signing_in else {
-            return;
-        };
-        if record["provider"] != **provider {
-            return;
-        }
-        let text = |key: &str| record[key].as_str().unwrap_or_default().to_string();
-        match record["type"].as_str() {
-            Some("auth_login_url") => {
-                self.page = Some(text("url")).filter(|url| url.starts_with("https://"));
-            }
-            Some("device_code") => *progress = format!("Enter the code {}", text("userCode")),
-            Some("auth_login_progress") => *progress = text("text"),
-            _ => {
-                let name = usage::provider_name(provider).to_string();
-                self.signing_in = None;
-                self.dialogs.retain(|dialog| !dialog.sign_in);
-                if record["success"] == true {
-                    self.failure.clear();
-                }
-                let (text, error) = if record["error"] == "Login cancelled" {
-                    (format!("Canceled signing in to {name}."), false)
-                } else if record["success"] != true {
-                    (format!("Not signed in to {name}: {}", text("error")), true)
-                } else if record["check"]["outcome"] == "failed" {
-                    let reason = record["check"]["reason"]
-                        .as_str()
-                        .unwrap_or("unknown reason");
-                    (
-                        format!("Signed in to {name}, but a test message failed: {reason}"),
-                        true,
-                    )
-                } else {
-                    (format!("Signed in to {name}."), false)
-                };
-                self.transcript.push_notice(text, error);
-                self.request_accounts();
-                self.request(json!({"type": "get_available_models"}), Request::Models);
-                self.request(json!({"type": "get_subscription_limits"}), Request::Limits);
-            }
-        }
-    }
-
-    /// Whether the engine can stop this job and nothing else. It stops single cells,
-    /// but commands only all together, and then also a running turn.
-    fn stops_alone(&self, job: &Job) -> bool {
-        let others = self.jobs.iter().filter(|other| other.kind != Kind::Watch);
-        match job.kind {
-            Kind::Cell => true,
-            Kind::Command => !self.busy && others.count() == 1,
-            Kind::Watch => false,
-        }
-    }
-
     fn stop_job(&mut self, job: &Job, cx: &mut Context<Self>) {
-        if !self.stops_alone(job) {
+        if !self.session.stops_alone(job) {
             return self.send(job.stop_message(), Vec::new(), cx);
         }
         let command = match job.kind {
             Kind::Cell => json!({"type": "eval_cells.stop", "cellId": job.id}),
             _ => json!({"type": "interrupt", "background": "stop"}),
         };
-        self.request(command, Request::StopJob);
+        self.session.request(command, Request::StopJob);
         cx.notify();
     }
 
@@ -638,7 +405,7 @@ impl ThreadView {
         if input.cursor() != typed.len() || self.unpicked.as_deref() == Some(&*typed) {
             return Vec::new();
         }
-        picker::matches(&self.commands, &typed)
+        picker::matches(&self.session.commands, &typed)
     }
 
     /// Puts the selected suggestion in the message. False if there is none.
@@ -670,11 +437,11 @@ impl ThreadView {
     }
 
     fn load_subagents(&mut self, cx: &mut Context<Self>) {
-        self.subagents.clear();
+        self.session.subagents.clear();
         let Some(EngineConfig {
             source: Source::Session { id, .. },
             ..
-        }) = self.config.clone()
+        }) = self.session.config.clone()
         else {
             return;
         };
@@ -687,16 +454,17 @@ impl ThreadView {
                     Ok(stored) => {
                         // What the engine reported meanwhile is newer.
                         let known = |task: &&Value| {
-                            this.subagents
+                            this.session
+                                .subagents
                                 .iter()
                                 .any(|agent| task["task_id"] == *agent.id)
                         };
                         let new: Vec<_> = stored.iter().filter(|task| !known(task)).collect();
-                        subagents::update(&mut this.subagents, new);
+                        subagents::update(&mut this.session.subagents, new);
                     }
                     Err(error) => this.change(cx, |this| {
                         let text = format!("Could not list the subagents: {error:#}");
-                        this.transcript.push_notice(text, true);
+                        this.session.transcript.push_notice(text, true);
                         Vec::new()
                     }),
                 }
@@ -706,73 +474,38 @@ impl ThreadView {
         .detach();
     }
 
-    fn read_goal(&mut self) {
-        let (Some(file), Some(id)) = (&self.file, &self.session_id) else {
-            return;
-        };
-        match goal::read(file, id) {
-            Ok(goal) => self.goal = goal,
-            Err(error) => self
-                .transcript
-                .push_notice(format!("Could not read the goal: {error:#}"), true),
-        }
-    }
-
     fn run_command(&mut self, command: &str, cx: &mut Context<Self>) {
-        self.request(
+        self.session.request(
             json!({"type": "prompt", "message": command}),
             Request::Command,
         );
         cx.notify();
     }
 
-    /// The answer if the engine asks which subagent to stop, and then whether to.
-    /// Only the exact questions of `/task-kill` count, once each. You get to see any
-    /// other dialog, also one that names the same subagent.
-    fn confirm_stop(&mut self, record: &Value) -> Option<Value> {
-        let (id, step) = self.stopping.as_mut()?;
-        match (record["method"].as_str()?, *step) {
-            ("select", StopStep::Select) if record["title"] == "Cancel which task?" => {
-                // An option is the id or a title with the id, and then the status.
-                let named = format!("({id})");
-                let mut options = record["options"].as_array()?.iter();
-                let option = options.find(|option| {
-                    let task = option.as_str().and_then(|option| option.rsplit_once(' '));
-                    task.is_some_and(|(task, _)| task == *id || task.ends_with(&named))
-                })?;
-                *step = StopStep::Confirm;
-                Some(json!({"value": option}))
-            }
-            ("confirm", StopStep::Confirm)
-                if record["title"] == "Cancel task"
-                    && record["message"] == format!("Cancel {id}?") =>
-            {
-                *step = StopStep::Answered;
-                Some(json!({"confirmed": true}))
-            }
-            _ => None,
-        }
+    pub fn status(&self) -> Option<&'static str> {
+        self.session.status()
+    }
+
+    pub fn resume_config(&self) -> Option<EngineConfig> {
+        self.session.resume_config()
+    }
+
+    /// Without the listener, the end of a connection that was left isn't reported.
+    fn disconnect(&mut self) {
+        self.session.disconnect();
+        self._events = Task::ready(());
     }
 
     fn stop_subagent(&mut self, id: String, cx: &mut Context<Self>) {
-        self.stopping = Some((id, StopStep::Select));
+        self.session.stopping = Some((id, StopStep::Select));
         self.run_command("/task-kill", cx);
     }
 
-    fn request_thinking_levels(&mut self) {
-        let command = json!({"type": "get_available_thinking_levels"});
-        self.request(command, Request::ThinkingLevels);
-    }
-
-    fn request_stats(&mut self) {
-        self.request(json!({"type": "get_session_stats"}), Request::Stats);
-    }
-
     fn fail(&mut self, reason: String, cx: &mut Context<Self>) {
-        self.phase = Phase::Stopped;
-        self.session = "Not running".into();
+        self.session.phase = Phase::Stopped;
+        self.session.label = "Not running".into();
         self.change(cx, |this| {
-            this.transcript.push_notice(reason, true);
+            this.session.transcript.push_notice(reason, true);
             Vec::new()
         });
     }
@@ -782,16 +515,17 @@ impl ThreadView {
     /// of that, the engine closes the thread, so OmO can open it.
     pub fn release(&mut self, cx: &mut Context<Self>) {
         self.releasing = true;
-        if self.phase != Phase::Ready || self.engine.is_none() {
+        if self.session.phase != Phase::Ready || self.session.engine.is_none() {
             self.disconnect();
-        } else if self.status().is_some() {
+        } else if self.session.status().is_some() {
             // Closing the thread now would cancel an approval that waits for an answer.
             self.release_later(cx);
-        } else if !self.engine.as_ref().is_some_and(Engine::is_own) {
+        } else if !self.session.engine.as_ref().is_some_and(Engine::is_own) {
             // OmO decides when its engine closes the thread.
             self.disconnect();
         } else {
-            self.request(json!({"type": "unload_session"}), Request::Unload);
+            self.session
+                .request(json!({"type": "unload_session"}), Request::Unload);
         }
         cx.notify();
     }
@@ -802,7 +536,7 @@ impl ThreadView {
             cx.background_executor().timer(RELEASE_INTERVAL).await;
             // Fails only if the window closed meanwhile.
             let _ = this.update(cx, |this, cx| {
-                if this.releasing && this.engine.is_some() {
+                if this.releasing && this.session.engine.is_some() {
                     this.release(cx);
                 }
             });
@@ -819,77 +553,22 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) -> std::sync::mpsc::Receiver<String> {
         let (engine, sent) = Engine::recording();
-        self.config = Some(config);
+        self.session.config = Some(config);
         self.opened(engine, false, cx);
         self.insert_prompt(draft, window, cx);
         sent
     }
 
     pub fn session_id(&self) -> Option<&String> {
-        self.session_id.as_ref()
-    }
-
-    pub fn status(&self) -> Option<&'static str> {
-        if !self.dialogs.is_empty() {
-            Some("Needs an answer")
-        } else if self.busy {
-            Some("Working")
-        } else if self.signing_in.is_some() {
-            Some("Signing in")
-        } else if !self.jobs.is_empty() {
-            Some("Waiting")
-        } else {
-            None
-        }
-    }
-
-    fn disconnect(&mut self) {
-        self.engine = None;
-        self._events = Task::ready(());
-        self.busy = false;
-        self.compacting = false;
-        let requests = self.requests.drain();
-        self.uncertain
-            .extend(requests.filter_map(|(_, request)| match request {
-                Request::Prompt(sent) => Some(sent),
-                _ => None,
-            }));
-        self.uncertain.sort_by_key(|sent| sent.at);
-        self.stopping = None;
-        self.approval = None;
-        self.dialogs.clear();
-        self.jobs.clear();
-        self.signing_in = None;
-        self.late_entries.clear();
-        self.preview.clear();
-    }
-
-    fn lose(&mut self, reason: &str) {
-        self.disconnect();
-        self.phase = Phase::Stopped;
-        self.session = "Not running".into();
-        let text = format!("Lost the engine ({reason}). Select Reconnect to try again.");
-        self.transcript.push_notice(text, true);
+        self.session.session_id.as_ref()
     }
 
     /// The engine closed the thread: it was idle for long, or omo was updated.
     fn reopen(&mut self, cx: &mut Context<Self>) {
         self.disconnect();
-        if let Some(config) = self.resume_config().filter(|_| !self.releasing) {
+        if let Some(config) = self.session.resume_config().filter(|_| !self.releasing) {
             self.start(config, cx);
         }
-    }
-
-    /// How to open the thread again. A new thread without messages has no file yet,
-    /// but a copy does, and it must not be copied again.
-    pub fn resume_config(&self) -> Option<EngineConfig> {
-        let mut config = self.config.clone()?;
-        if let (Some(file), Some(id)) = (self.file.clone(), self.session_id.clone())
-            && (!self.unlisted || matches!(config.source, Source::Fork(_)) && file.exists())
-        {
-            config.source = Source::Session { file, id };
-        }
-        Some(config)
     }
 
     /// Whether something here would be lost with this view.
@@ -897,8 +576,9 @@ impl ThreadView {
         !self.input.read(cx).value().trim().is_empty()
             || !self.attachments.is_empty()
             || self.reading_file.is_some()
-            || !self.uncertain.is_empty()
+            || !self.session.uncertain.is_empty()
             || self
+                .session
                 .requests
                 .values()
                 .any(|request| matches!(request, Request::Prompt(_)))
@@ -906,7 +586,7 @@ impl ThreadView {
 
     /// Whether the thread can be read again from its file, and nothing else is lost.
     pub fn is_idle(&self, cx: &App) -> bool {
-        self.engine.is_none() && self.status().is_none() && !self.has_draft(cx)
+        self.session.engine.is_none() && self.session.status().is_none() && !self.has_draft(cx)
     }
 
     /// The first line of the draft, and the name of its folder.
@@ -914,10 +594,11 @@ impl ThreadView {
         let typed = self.input.read(cx).value();
         let mut lines = typed
             .lines()
-            .chain(self.transcript.last_sent())
+            .chain(self.session.transcript.last_sent())
             .map(str::trim);
         let title = lines.find(|line| !line.is_empty()).unwrap_or("Attachments");
         let folder = self
+            .session
             .config
             .as_ref()
             .and_then(|config| config.cwd.file_name());
@@ -928,8 +609,8 @@ impl ThreadView {
     /// Shows messages again that the engine may not have, so you can decide.
     fn restore_uncertain(&mut self, cx: &mut Context<Self>) {
         self.change(cx, |this| {
-            for sent in &this.uncertain {
-                this.transcript.push_sent(sent);
+            for sent in &this.session.uncertain {
+                this.session.transcript.push_sent(sent);
             }
             Vec::new()
         });
@@ -937,24 +618,24 @@ impl ThreadView {
     }
 
     fn warn_uncertain(&mut self, cx: &mut Context<Self>) {
-        let warned = matches!(self.transcript.items().last(),
+        let warned = matches!(self.session.transcript.items().last(),
             Some(Item::Notice { text, .. }) if text == UNCERTAIN);
-        if !self.uncertain.is_empty() && !warned {
+        if !self.session.uncertain.is_empty() && !warned {
             self.notice(UNCERTAIN, true, cx);
         }
     }
 
     /// Replaces the thread. If everything is shown already, nothing moves.
     fn show(&mut self, transcript: Transcript, cx: &mut Context<Self>) {
-        transcript.retain_missing(&mut self.uncertain);
-        if !self.transcript.contains(&transcript) {
-            self.transcript = transcript;
+        transcript.retain_missing(&mut self.session.uncertain);
+        if !self.session.transcript.contains(&transcript) {
+            self.session.transcript = transcript;
             self.markdown.clear();
             self.reveals.clear();
             self.expanded.clear();
             self.diffs.clear();
             self.open_groups.clear();
-            self.rows = activity::rows(self.transcript.items(), &self.open_groups);
+            self.rows = activity::rows(self.session.transcript.items(), &self.open_groups);
             let count = self.rows.len();
             self.scroller.update(cx, |scroller, cx| {
                 scroller.reset(count, cx);
@@ -963,18 +644,19 @@ impl ThreadView {
             self.restore_uncertain(cx);
             self.refresh_find(cx);
         } else {
-            self.transcript.update_todos(transcript);
+            self.session.transcript.update_todos(transcript);
         }
         cx.notify();
     }
 
     /// Reads the messages before the first one shown.
     fn load_older(&mut self, cx: &mut Context<Self>) {
-        let (Some(Item::Older(leaf)), Some(file)) = (self.transcript.items().first(), &self.file)
+        let (Some(Item::Older(leaf)), Some(file)) =
+            (self.session.transcript.items().first(), &self.session.file)
         else {
             return;
         };
-        if self.loading_older || self.phase != Phase::Ready {
+        if self.loading_older || self.session.phase != Phase::Ready {
             return;
         }
         self.loading_older = true;
@@ -1004,7 +686,7 @@ impl ThreadView {
     ) {
         self.loading_older = false;
         // The thread may have been replaced while the file was being read.
-        if !matches!(self.transcript.items().first(), Some(Item::Older(id)) if id == leaf) {
+        if !matches!(self.session.transcript.items().first(), Some(Item::Older(id)) if id == leaf) {
             return;
         }
         let mut older = older.map(Into::into).unwrap_or_else(|error| {
@@ -1016,7 +698,7 @@ impl ThreadView {
         }
 
         let count = older.items.len();
-        self.transcript.prepend(older);
+        self.session.transcript.prepend(older);
         let moved = |ix: usize| ix + count - 1;
         self.markdown = self
             .markdown
@@ -1049,23 +731,24 @@ impl ThreadView {
             .collect();
         let is_new = |entry: &Value| entry["id"].as_str().is_some_and(|id| !known.contains(id));
 
-        let mut entries = std::mem::take(&mut self.preview);
+        let mut entries = std::mem::take(&mut self.session.preview);
         entries.retain(is_new);
-        let mut late = std::mem::take(&mut self.late_entries);
+        let mut late = std::mem::take(&mut self.session.late_entries);
         late.retain(is_new);
         if let Some(last) = late.last() {
             leaf = last["id"].as_str().map(str::to_string);
         }
         entries.extend(newest);
         entries.extend(late);
-        self.phase = Phase::Ready;
+        self.session.phase = Phase::Ready;
         self.show(Transcript::from_entries(&entries, leaf.as_deref()), cx);
         self.report_other_model(cx);
     }
 
     /// An engine that doesn't know a thread's model silently picks another one.
     fn report_other_model(&mut self, cx: &mut Context<Self>) {
-        let (Some(before), Some(now)) = (self.last_model.take(), &self.model_id) else {
+        let (Some(before), Some(now)) = (self.session.last_model.take(), &self.session.model_id)
+        else {
             return;
         };
         if before == *now {
@@ -1076,23 +759,16 @@ impl ThreadView {
         );
         let shown =
             |item: &Item| matches!(item, Item::Notice { text: notice, .. } if *notice == text);
-        if !self.transcript.items().iter().any(shown) {
+        if !self.session.transcript.items().iter().any(shown) {
             self.change(cx, |this| {
-                this.transcript.push_notice(text, true);
+                this.session.transcript.push_notice(text, true);
                 Vec::new()
             });
         }
     }
 
-    fn request(&mut self, command: Value, request: Request) {
-        if let Some(engine) = &mut self.engine {
-            let id = engine.send(command);
-            self.requests.insert(id, request);
-        }
-    }
-
     fn can_send(&self, cx: &App) -> bool {
-        self.phase == Phase::Ready
+        self.session.phase == Phase::Ready
             && self.reading_file.is_none()
             && (!self.attachments.is_empty() || !self.input.read(cx).value().trim().is_empty())
     }
@@ -1102,7 +778,7 @@ impl ThreadView {
             return;
         }
         let text = self.input.read(cx).value().trim().to_string();
-        if self.busy && text.split_whitespace().next() == Some("/compact") {
+        if self.session.busy && text.split_whitespace().next() == Some("/compact") {
             self.notice(
                 "You can compact the thread after the agent finishes.",
                 false,
@@ -1133,14 +809,15 @@ impl ThreadView {
 
     fn notice(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
         self.change(cx, |this| {
-            this.transcript.push_notice(text, error);
+            this.session.transcript.push_notice(text, error);
             Vec::new()
         });
     }
 
     /// Continues after a failed reply, without another message.
     fn retry(&mut self, cx: &mut Context<Self>) {
-        self.request(json!({"type": "continue_from_leaf"}), Request::Retry);
+        self.session
+            .request(json!({"type": "continue_from_leaf"}), Request::Retry);
         cx.notify();
     }
 
@@ -1149,7 +826,7 @@ impl ThreadView {
         if self.peeking {
             self.peeking = false;
             cx.notify();
-        } else if self.busy {
+        } else if self.session.busy {
             self.stop(cx);
         }
     }
@@ -1157,7 +834,7 @@ impl ThreadView {
     /// Puts your last message in the empty message box.
     fn recall(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.input.read(cx).value().is_empty()
-            && let Some(text) = self.transcript.last_sent().map(str::to_string)
+            && let Some(text) = self.session.transcript.last_sent().map(str::to_string)
         {
             cx.stop_propagation();
             self.input
@@ -1232,7 +909,7 @@ impl ThreadView {
 
     fn send(&mut self, text: String, images: Vec<Arc<Image>>, cx: &mut Context<Self>) {
         let mut command = json!({"type": "prompt", "message": text});
-        if self.busy {
+        if self.session.busy {
             command["streamingBehavior"] = json!("steer");
         }
         if !images.is_empty() {
@@ -1247,10 +924,10 @@ impl ThreadView {
             at: chrono::Utc::now().timestamp_millis(),
         };
         self.change(cx, |this| {
-            this.transcript.push_sent(&sent);
+            this.session.transcript.push_sent(&sent);
             Vec::new()
         });
-        self.request(command, Request::Prompt(sent));
+        self.session.request(command, Request::Prompt(sent));
         self.scroller
             .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
     }
@@ -1318,9 +995,12 @@ impl ThreadView {
                     }
                     Ok(_) => {
                         let text = "The images of one message can't be larger than 11 MB in total.";
-                        this.transcript.push_notice(text, true);
+                        this.session.transcript.push_notice(text, true);
                     }
-                    Err(error) => this.transcript.push_notice(format!("{error:#}"), true),
+                    Err(error) => this
+                        .session
+                        .transcript
+                        .push_notice(format!("{error:#}"), true),
                 }
             }
             Vec::new()
@@ -1350,7 +1030,8 @@ impl ThreadView {
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
-        self.request(json!({"type": "abort"}), Request::Abort);
+        self.session
+            .request(json!({"type": "abort"}), Request::Abort);
         cx.notify();
     }
 
@@ -1364,9 +1045,9 @@ impl ThreadView {
             if let EngineEvent::Record(record) = &event
                 && record["success"] == true
                 && let Some(id) = record["id"].as_str()
-                && matches!(self.requests.get(id), Some(Request::History))
+                && matches!(self.session.requests.get(id), Some(Request::History))
             {
-                self.requests.remove(id);
+                self.session.requests.remove(id);
                 self.receive_events(std::mem::take(&mut events), cx);
                 self.show_history(&record["data"], cx);
             } else {
@@ -1374,20 +1055,23 @@ impl ThreadView {
             }
         }
         self.receive_events(events, cx);
-        for event in self.events.drain(..) {
+        if self.session.engine.is_none() {
+            self.disconnect();
+        }
+        for event in self.session.events.drain(..) {
             cx.emit(event);
         }
-        if let Some(page) = self.page.take() {
+        if let Some(page) = self.session.page.take() {
             cx.open_url(&page);
         }
-        if self.closed {
-            self.closed = false;
+        if self.session.closed {
+            self.session.closed = false;
             self.reopen(cx);
         }
-        if std::mem::take(&mut self.kept) {
+        if std::mem::take(&mut self.session.kept) {
             self.release_later(cx);
         }
-        if self.engine.is_none() {
+        if self.session.engine.is_none() {
             self.warn_uncertain(cx);
         }
     }
@@ -1395,9 +1079,9 @@ impl ThreadView {
     fn receive_events(&mut self, batch: Vec<EngineEvent>, cx: &mut Context<Self>) {
         self.change(cx, |this| {
             let changes = batch.into_iter().filter_map(|event| match event {
-                EngineEvent::Record(record) => this.receive_record(&record),
+                EngineEvent::Record(record) => this.session.receive_record(&record),
                 EngineEvent::Disconnected(reason) => {
-                    this.lose(&reason);
+                    this.session.lose(&reason);
                     None
                 }
             });
@@ -1405,305 +1089,17 @@ impl ThreadView {
         });
     }
 
-    fn receive_record(&mut self, record: &Value) -> Option<Changed> {
-        if record["type"] == "message_end" && record["message"]["role"] == "assistant" {
-            self.failure = accounts::failure(&record["message"]);
-        }
-        match record["type"].as_str()? {
-            "response" => self.receive_response(record),
-            "agent_start" => {
-                self.busy = true;
-                self.events.push(ThreadEvent::Changed);
-            }
-            "session_info_changed" => self.events.push(ThreadEvent::Changed),
-            "agent_settled" => {
-                self.events.push(ThreadEvent::Changed);
-                if self.busy {
-                    let reply = self.transcript.last_reply().unwrap_or_default();
-                    let text = match self.jobs.first() {
-                        Some(job) => format!("Waiting for “{}”. {reply}", job.title),
-                        None => reply.into(),
-                    };
-                    self.events.push(ThreadEvent::Finished(text));
-                    self.request_accounts();
-                }
-                self.busy = false;
-                // Another app may have answered these.
-                self.dialogs
-                    .retain(|dialog| !dialog.questions.is_empty() || dialog.sign_in);
-            }
-            "turn_end" => self.request_stats(),
-            "question_resolved" => {
-                let request = &record["requestId"];
-                self.dialogs.retain(|dialog| *request != *dialog.request);
-            }
-            "session_lifecycle" => {
-                self.jobs = background::jobs(&record["lifecycle"]);
-                self.events.push(ThreadEvent::Changed);
-            }
-            "commands_changed" => self.commands = picker::entries(&record["commands"]),
-            "auth_accounts_changed" => self.request_accounts(),
-            "auth_login_url" | "device_code" | "auth_login_progress" | "auth_login_end" => {
-                self.follow_sign_in(record);
-            }
-            "subscription_limits" => self.usage.update_account(record),
-            "extension_event" if record["name"] == "omo.task.updated" => {
-                let tasks = record["data"]["tasks"].as_array().into_iter().flatten();
-                subagents::update(&mut self.subagents, tasks);
-            }
-            "extension_event" if record["name"] == "permission_preset_changed" => {
-                self.request_approval();
-            }
-            "entry_appended" if record["entry"]["customType"] == "permission_mode" => {
-                self.request_approval();
-            }
-            "compaction_start" => self.compacting = true,
-            "compaction_end" => self.finish_compaction(record),
-            "session_parked" => self.closed = true,
-            "session_closed" => match record["reason"].as_str() {
-                Some("handoff_parked" | "idle_evicted" | "host_shutdown") => self.closed = true,
-                reason => {
-                    self.disconnect();
-                    self.phase = Phase::Stopped;
-                    self.session = "Not running".into();
-                    let text = format!(
-                        "The engine closed the thread ({}).",
-                        reason.unwrap_or("no reason given")
-                    );
-                    self.transcript.push_notice(text, true);
-                }
-            },
-            "model_changed" => {
-                self.show_model(&record["model"]);
-                self.show_thinking(&record["thinkingLevel"]);
-                self.request_thinking_levels();
-                self.request_stats();
-            }
-            "extension_ui_request" => {
-                let known = self.dialogs.len();
-                self.receive_ui_request(record);
-                if let Some(dialog) = self.dialogs.get(known) {
-                    let question = dialog.questions.first().map(|question| &question.text);
-                    let text = question.unwrap_or(&dialog.title).to_string();
-                    self.events.push(ThreadEvent::Asks(text));
-                }
-            }
-            "entry_appended" if record["entry"]["type"] == "thinking_level_change" => {
-                self.show_thinking(&record["entry"]["thinkingLevel"]);
-            }
-            "entry_appended" if self.phase == Phase::Opening => {
-                self.late_entries.push(record["entry"].clone());
-            }
-            _ if self.phase == Phase::Opening => {}
-            _ => return self.transcript.apply(record),
-        }
-        None
-    }
-
-    fn receive_response(&mut self, record: &Value) {
-        let Some(request) = record["id"]
-            .as_str()
-            .and_then(|id| self.requests.remove(id))
-        else {
-            return;
-        };
-        if record["success"] != true {
-            let action = match request {
-                Request::Prompt(Sent { text, .. }) => {
-                    self.transcript.refuse_sent(&text);
-                    let error = record["error"].as_str().unwrap_or_default();
-                    if error.contains("is an interactive command") {
-                        let command = text.split_whitespace().next().unwrap_or_default();
-                        let text = format!("{command} works only in the terminal version of omo.");
-                        self.transcript.push_notice(text, false);
-                        return;
-                    }
-                    "Message not sent"
-                }
-                Request::Abort => "Could not stop",
-                Request::State => "Could not read the session state",
-                Request::Approval => {
-                    self.approval = None;
-                    "Could not read the approval mode"
-                }
-                Request::Models => "Could not list the models",
-                Request::SetModel => "Could not switch the model",
-                Request::ThinkingLevels => "Could not list the thinking levels",
-                Request::SetThinking(_) => "Could not change the thinking level",
-                Request::Stats => "Could not read the statistics",
-                Request::Limits => "Could not read the subscription limits",
-                Request::Compact => {
-                    self.compacting = false;
-                    "Could not compact"
-                }
-                Request::Retry => "Could not retry",
-                Request::Command => {
-                    self.stopping = None;
-                    "The engine refused the command"
-                }
-                Request::Accounts(_) => "Could not list the accounts",
-                Request::Unblock(_) => "Could not unblock the account",
-                Request::SignIn => {
-                    self.signing_in = None;
-                    "Could not sign in"
-                }
-                Request::CancelSignIn => "Could not cancel the sign-in",
-                Request::StopJob => "Could not stop the background job",
-                Request::Commands => "Could not list the skills and commands",
-                Request::AutoCompaction(_) => "Could not change automatic compaction",
-                Request::Unload => {
-                    self.kept = true;
-                    return;
-                }
-                Request::History => {
-                    self.phase = Phase::Ready;
-                    "Could not load the history"
-                }
-            };
-            let reason = record["error"].as_str().unwrap_or("unknown error");
-            self.transcript
-                .push_notice(format!("{action}: {reason}"), true);
-            return;
-        }
-        let data = &record["data"];
-        match request {
-            Request::State => {
-                self.busy = data["isStreaming"] == true;
-                self.compacting = data["isCompacting"] == true;
-                self.auto_compaction = data["autoCompactionEnabled"] != false;
-                self.show_model(&data["model"]);
-                self.show_thinking(&data["thinkingLevel"]);
-                self.show_approval(data);
-                self.file = data["sessionFile"]
-                    .as_str()
-                    .map(PathBuf::from)
-                    .or(self.file.take());
-                self.session_id = data["sessionId"].as_str().map(str::to_string);
-                for list in ["pendingDialogs", "pendingQuestions"] {
-                    for record in data[list].as_array().into_iter().flatten() {
-                        self.receive_ui_request(record);
-                    }
-                }
-                self.jobs = background::jobs(&data["lifecycle"]);
-                self.apply_auto_compaction();
-                self.read_goal();
-            }
-            Request::Approval => self.show_approval(data),
-            Request::Prompt(_) => {
-                self.unlisted = false;
-                self.uncertain.clear();
-                self.events
-                    .extend(self.session_id.clone().map(ThreadEvent::Used));
-            }
-            Request::Command => self.stopping = None,
-            Request::Accounts(provider) => {
-                self.problems.retain(|known| known.provider != provider);
-                self.problems
-                    .extend(accounts::problems(&provider, &data["accounts"]));
-                if accounts::signed_in(&data["accounts"]) {
-                    self.signed_in.insert(provider);
-                } else {
-                    self.signed_in.remove(&provider);
-                }
-            }
-            Request::Unblock(problem) => {
-                self.failure.retain(|known| *known != problem);
-                let name = usage::provider_name(&problem.provider);
-                let text = format!("Unblocked {name}. Send a message to try again.");
-                self.transcript.push_notice(text, false);
-                self.request_accounts();
-            }
-            Request::StopJob => {
-                let failed = data["background"]["failed"].as_array();
-                for job in failed.into_iter().flatten() {
-                    let reason = job["reason"].as_str().unwrap_or("unknown reason");
-                    let text = format!("Could not stop the background job: {reason}");
-                    self.transcript.push_notice(text, true);
-                }
-            }
-            Request::Commands => self.commands = picker::entries(&data["commands"]),
-            Request::SignIn | Request::CancelSignIn => {}
-            Request::Stats => self.usage.set_stats(data),
-            Request::Limits => self.usage.set_accounts(&data["accounts"]),
-            Request::AutoCompaction(on) => self.auto_compaction = on,
-            Request::Unload if data["outcome"] == "unloaded" => self.closed = true,
-            Request::ThinkingLevels => {
-                let levels = data["levels"].as_array().into_iter().flatten();
-                let levels = levels.filter_map(Value::as_str).map(str::to_string);
-                self.thinking_levels = levels.collect();
-            }
-            Request::SetThinking(level) => self.thinking = level,
-            Request::Models => {
-                let models = data["models"].as_array().into_iter().flatten();
-                let models = models.filter_map(|model| {
-                    let id = model["id"].as_str()?;
-                    Some(Model {
-                        provider: model["provider"].as_str()?.into(),
-                        id: id.into(),
-                        name: model["name"].as_str().unwrap_or(id).to_string().into(),
-                    })
-                });
-                self.models = models.collect();
-            }
-            Request::History | Request::Abort | Request::SetModel => {}
-            Request::Compact | Request::Retry => {}
-            Request::Unload => self.kept = true,
-        }
-    }
-
-    fn show_thinking(&mut self, level: &Value) {
-        if let Some(level) = level.as_str() {
-            self.thinking = level.into();
-        }
-    }
-
-    fn request_approval(&mut self) {
-        self.request(json!({"type": "get_state"}), Request::Approval);
-    }
-
-    /// Older engines only name the mode that was asked for. The one that counts is null
-    /// if omo's settings are invalid.
-    fn show_approval(&mut self, state: &Value) {
-        let mode = state
-            .get("effectivePermissionPreset")
-            .unwrap_or(&state["permissionPreset"]);
-        self.approval = mode.as_str().map(str::to_string);
-    }
-
-    fn show_model(&mut self, model: &Value) {
-        self.provider = model["provider"].as_str().unwrap_or_default().into();
-        self.model_id = model["id"].as_str().map(str::to_string);
-        self.session = model["name"]
-            .as_str()
-            .unwrap_or("No model selected")
-            .to_string()
-            .into();
-    }
-
-    /// The thread's own setting wins over the engine's, which forgets it on closing.
-    fn apply_auto_compaction(&mut self) {
-        let Some(id) = &self.session_id else { return };
-        match threads::auto_compaction(id) {
-            Ok(Some(on)) if on != self.auto_compaction => self.request_auto_compaction(on),
-            Ok(_) => {}
-            Err(error) => self.transcript.push_notice(format!("{error:#}"), true),
-        }
-    }
-
-    fn request_auto_compaction(&mut self, on: bool) {
-        let command = json!({"type": "set_auto_compaction", "enabled": on});
-        self.request(command, Request::AutoCompaction(on));
-    }
-
     fn set_auto_compaction(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.request_auto_compaction(on);
+        self.session.request_auto_compaction(on);
         let saved = self
+            .session
             .session_id
             .as_ref()
             .map(|id| threads::set_auto_compaction(id, on));
         if let Some(Err(error)) = saved {
             self.change(cx, |this| {
-                this.transcript
+                this.session
+                    .transcript
                     .push_notice(format!("Could not save the setting: {error:#}"), true);
                 Vec::new()
             });
@@ -1717,91 +1113,15 @@ impl ThreadView {
         if !keep.is_empty() {
             command["customInstructions"] = json!(keep);
         }
-        self.request(command, Request::Compact);
-        self.compacting = true;
+        self.session.request(command, Request::Compact);
+        self.session.compacting = true;
         cx.notify();
-    }
-
-    fn finish_compaction(&mut self, record: &Value) {
-        self.compacting = false;
-        self.request_stats();
-        if self.phase != Phase::Ready {
-            return;
-        }
-        // The answer to a compaction started here reports its error.
-        let asked = self
-            .requests
-            .values()
-            .any(|request| matches!(request, Request::Compact));
-        if record["result"].is_object() {
-            self.transcript.push_compaction(&record["result"]);
-        } else if let Some(error) = record["errorMessage"].as_str().filter(|_| !asked) {
-            self.transcript.push_notice(error, true);
-        }
-    }
-
-    fn receive_ui_request(&mut self, record: &Value) {
-        // An open request comes again with the state after connecting.
-        if self.dialogs.iter().any(|dialog| record["id"] == *dialog.id) {
-            return;
-        }
-        let text = |key: &str| record[key].as_str().unwrap_or_default().to_string();
-        if let Some(answer) = self.confirm_stop(record)
-            && let Some(engine) = &self.engine
-        {
-            engine.answer(&text("id"), answer);
-            return;
-        }
-        let cancel = || ("Cancel".into(), json!({"cancelled": true}));
-        let choices = match record["method"].as_str() {
-            Some("setStatus") => {
-                // The engine sends this whenever the goal changes.
-                if record["statusKey"] == "goal" {
-                    self.read_goal();
-                }
-                return;
-            }
-            Some("notify") => {
-                let error = record["notifyType"] == "error";
-                self.transcript.push_notice(text("message"), error);
-                return;
-            }
-            Some("select") => {
-                let options = record["options"].as_array().into_iter().flatten();
-                let options = options.filter_map(Value::as_str);
-                let mut choices: Vec<(SharedString, Value)> = options
-                    .map(|option| (option.to_string().into(), json!({"value": option})))
-                    .collect();
-                choices.push(cancel());
-                choices
-            }
-            Some("confirm") => vec![
-                ("Yes".into(), json!({"confirmed": true})),
-                ("No".into(), json!({"confirmed": false})),
-            ],
-            Some("input" | "editor") => vec![cancel()],
-            Some("question") => vec![("Dismiss".into(), json!({"cancelled": true}))],
-            _ => return,
-        };
-        let title = [text("title"), text("message")].join("\n");
-        let typed = matches!(record["method"].as_str(), Some("input" | "editor"));
-        let questions = record["questions"].as_array().into_iter().flatten();
-        self.dialogs.push_back(Dialog {
-            id: text("id"),
-            request: text("requestId"),
-            // Only prompts of a sign-in name the connection that asked for it.
-            sign_in: self.signing_in.is_some() && record["raisedBy"].is_string(),
-            questions: questions.map(Question::new).collect(),
-            typed: typed.then(|| text("prefill")),
-            title: title.trim().to_string().into(),
-            choices,
-        });
     }
 
     /// Moves the cursor to the answer box when the agent asks for text.
     fn prepare_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let asks = |dialog: &&Dialog| dialog.typed.is_some() || !dialog.questions.is_empty();
-        let asked = self.dialogs.front().filter(asks);
+        let asked = self.session.dialogs.front().filter(asks);
         let id = asked.map(|dialog| dialog.id.clone());
         if id == self.answering {
             return;
@@ -1821,7 +1141,7 @@ impl ThreadView {
 
     fn choose(&mut self, question: usize, option: usize, cx: &mut Context<Self>) {
         let nothing_typed = self.answer_input.read(cx).value().trim().is_empty();
-        let Some(dialog) = self.dialogs.front_mut() else {
+        let Some(dialog) = self.session.dialogs.front_mut() else {
             return;
         };
         let single = dialog.questions.len() == 1;
@@ -1843,7 +1163,7 @@ impl ThreadView {
 
     fn answer_questions(&mut self, cx: &mut Context<Self>) {
         let text = self.answer_input.read(cx).value().trim().to_string();
-        let Some(dialog) = self.dialogs.front() else {
+        let Some(dialog) = self.session.dialogs.front() else {
             return;
         };
         let one = dialog.questions.len() == 1;
@@ -1864,7 +1184,9 @@ impl ThreadView {
         } else if answers.is_empty() {
             return;
         }
-        if let (Some(engine), Some(dialog)) = (&self.engine, self.dialogs.pop_front()) {
+        if let (Some(engine), Some(dialog)) =
+            (&self.session.engine, self.session.dialogs.pop_front())
+        {
             engine.answer(&dialog.id, answer);
         }
         cx.notify();
@@ -1872,6 +1194,7 @@ impl ThreadView {
 
     fn answer_typed(&mut self, cx: &mut Context<Self>) {
         if self
+            .session
             .dialogs
             .front()
             .is_some_and(|dialog| !dialog.questions.is_empty())
@@ -1879,8 +1202,11 @@ impl ThreadView {
             return self.answer_questions(cx);
         }
         let text = self.answer_input.read(cx).value().to_string();
-        if let Some(dialog) = self.dialogs.pop_front_if(|dialog| dialog.typed.is_some())
-            && let Some(engine) = &self.engine
+        if let Some(dialog) = self
+            .session
+            .dialogs
+            .pop_front_if(|dialog| dialog.typed.is_some())
+            && let Some(engine) = &self.session.engine
         {
             engine.answer(&dialog.id, json!({"value": text}));
         }
@@ -1896,19 +1222,20 @@ impl ThreadView {
             "modelId": model.id,
             "scope": "session",
         });
-        self.request(command, Request::SetModel);
+        self.session.request(command, Request::SetModel);
         cx.notify();
     }
 
     /// Changes this thread only, like [`Self::set_model`].
     fn set_thinking(&mut self, level: &str, cx: &mut Context<Self>) {
         let command = json!({"type": "set_thinking_level", "level": level, "scope": "turn"});
-        self.request(command, Request::SetThinking(level.into()));
+        self.session
+            .request(command, Request::SetThinking(level.into()));
         cx.notify();
     }
 
     fn render_thinking(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let label = models::thinking_label(&self.thinking);
+        let label = models::thinking_label(&self.session.thinking);
         let button = Button::new("thinking")
             .ghost()
             .dropdown_caret(!self.composer_layout.is_some_and(|l| l.tight))
@@ -1925,7 +1252,7 @@ impl ThreadView {
                     button.label(format!("Thinking: {label}"))
                 }
             })
-            .disabled(self.phase != Phase::Ready);
+            .disabled(self.session.phase != Phase::Ready);
         let toggle = cx.listener(|this, open: &bool, window, cx| {
             if *open {
                 this.open_thinking(window, cx);
@@ -1939,11 +1266,11 @@ impl ThreadView {
     }
 
     fn open_thinking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.thinking_levels.len() < 2 {
+        if self.session.thinking_levels.len() < 2 {
             return self.notice("This model has no thinking levels.", false, cx);
         }
-        let (view, levels) = (cx.entity(), self.thinking_levels.clone());
-        let current = self.thinking.clone();
+        let (view, levels) = (cx.entity(), self.session.thinking_levels.clone());
+        let current = self.session.thinking.clone();
         let back = self.input.focus_handle(cx);
         Menu::open(
             self,
@@ -1966,8 +1293,8 @@ impl ThreadView {
     }
 
     fn render_approval(&self, cx: &App) -> impl IntoElement + use<> {
-        let (label, meaning) = approval(self.approval.as_deref());
-        let color = match self.approval.as_deref() {
+        let (label, meaning) = approval(self.session.approval.as_deref());
+        let color = match self.session.approval.as_deref() {
             Some("full-access") | None => cx.theme().warning,
             _ => cx.theme().muted_foreground,
         };
@@ -1985,7 +1312,7 @@ impl ThreadView {
 
     /// The sign-in that runs, or the accounts that keep this thread's model from answering.
     fn render_accounts(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let ready = self.phase == Phase::Ready;
+        let ready = self.session.phase == Phase::Ready;
         let row = |text: String| {
             h_flex()
                 .gap_2()
@@ -2000,21 +1327,21 @@ impl ThreadView {
                 .label(label)
                 .disabled(!ready)
         };
-        if let Some((provider, progress)) = &self.signing_in {
+        if let Some((provider, progress)) = &self.session.signing_in {
             let name = usage::provider_name(provider);
             let cancel = button(("cancel-sign-in", 0), "Cancel")
                 .on_click(cx.listener(|this, _, _, cx| this.cancel_sign_in(cx)));
             let text = format!("Signing in to {name}… {progress}");
             return Some(v_flex().child(row(text).child(cancel)));
         }
-        let problems = if self.failure.is_empty() {
-            &self.problems
+        let problems = if self.session.failure.is_empty() {
+            &self.session.problems
         } else {
-            &self.failure
+            &self.session.failure
         };
         let problems = problems.iter().enumerate();
         let mut problems = problems
-            .filter(|(_, problem)| problem.provider == self.provider)
+            .filter(|(_, problem)| problem.provider == self.session.provider)
             .peekable();
         problems.peek()?;
         let warning = cx.theme().warning;
@@ -2088,10 +1415,10 @@ impl ThreadView {
             .ghost()
             .dropdown_caret(true)
             .max_w(rems(if compact { 10. } else { 17. }))
-            .tooltip(self.session.clone())
+            .tooltip(self.session.label.clone())
             .when(compact, |button| button.small())
-            .label(self.session.clone())
-            .disabled(self.phase != Phase::Ready || self.models.is_empty());
+            .label(self.session.label.clone())
+            .disabled(self.session.phase != Phase::Ready || self.session.models.is_empty());
         let toggle = cx.listener(|this, open: &bool, window, cx| {
             if *open {
                 this.open_models(window, cx);
@@ -2119,7 +1446,7 @@ impl ThreadView {
     }
 
     fn open_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.models.is_empty() {
+        if self.session.models.is_empty() {
             return self.notice("The engine offers no other model.", false, cx);
         }
         let view = cx.weak_entity();
@@ -2131,8 +1458,8 @@ impl ThreadView {
     }
 
     fn answer(&mut self, choice: usize, cx: &mut Context<Self>) {
-        if let Some(mut dialog) = self.dialogs.pop_front()
-            && let Some(engine) = &self.engine
+        if let Some(mut dialog) = self.session.dialogs.pop_front()
+            && let Some(engine) = &self.session.engine
         {
             engine.answer(&dialog.id, dialog.choices.swap_remove(choice).1);
         }
@@ -2141,14 +1468,14 @@ impl ThreadView {
 
     /// Runs an update of the transcript and brings the list and Markdown in line with it.
     fn change(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut Self) -> Vec<Changed>) {
-        let known = self.transcript.items().len();
+        let known = self.session.transcript.items().len();
         let changes = update(self);
-        let added = self.transcript.items().len() - known;
+        let added = self.session.transcript.items().len() - known;
 
         let mut changed: HashSet<usize> = changes.into_iter().map(|Changed(ix)| ix).collect();
         changed.extend(known..known + added);
         for ix in &changed {
-            let Item::Assistant(text) = &self.transcript.items()[*ix] else {
+            let Item::Assistant(text) = &self.session.transcript.items()[*ix] else {
                 continue;
             };
             let reveal = self.reveals.entry(*ix).or_default();
@@ -2162,10 +1489,11 @@ impl ThreadView {
         if added > 0
             || changed
                 .iter()
-                .any(|&ix| activity::pinned(&self.transcript.items()[ix]))
+                .any(|&ix| activity::pinned(&self.session.transcript.items()[ix]))
         {
             self.sync_rows(None, cx);
         }
+        self.follow_find(&changed, cx);
         self.scroller.update(cx, |scroller, cx| {
             for ix in changed.into_iter().filter(|ix| *ix < known) {
                 if let Some(row) = activity::position(&self.rows, ix) {
@@ -2198,8 +1526,12 @@ impl ThreadView {
 
     /// Returns whether text is still waiting.
     fn reveal_more(&mut self, elapsed: Duration, cx: &mut Context<Self>) -> bool {
-        let (items, markdown, scroller) = (self.transcript.items(), &self.markdown, &self.scroller);
-        let streaming = self.transcript.streaming();
+        let (items, markdown, scroller) = (
+            self.session.transcript.items(),
+            &self.markdown,
+            &self.scroller,
+        );
+        let streaming = self.session.transcript.streaming();
         self.reveals.retain(|ix, reveal| {
             let Item::Assistant(text) = &items[*ix] else {
                 return false;
@@ -2248,7 +1580,7 @@ impl ThreadView {
         }
         let Item::Tool {
             patch: Some(patch), ..
-        } = &self.transcript.items()[ix]
+        } = &self.session.transcript.items()[ix]
         else {
             return;
         };
@@ -2300,11 +1632,11 @@ impl ThreadView {
     }
 
     fn render_item(&mut self, ix: usize, keyboard: bool, cx: &mut Context<Self>) -> AnyElement {
-        if matches!(self.transcript.items()[ix], Item::Older(_)) {
+        if matches!(self.session.transcript.items()[ix], Item::Older(_)) {
             self.load_older(cx);
         }
-        let gallery = activity::gallery(self.transcript.items(), ix, &self.open_groups);
-        let own = match &self.transcript.items()[ix] {
+        let gallery = activity::gallery(self.session.transcript.items(), ix, &self.open_groups);
+        let own = match &self.session.transcript.items()[ix] {
             Item::User { images, .. } | Item::Tool { images, .. } => images.as_slice(),
             _ => &[],
         };
@@ -2320,7 +1652,7 @@ impl ThreadView {
         }
         self.prepare_diff(ix, cx);
         let theme = cx.theme();
-        let item = &self.transcript.items()[ix];
+        let item = &self.session.transcript.items()[ix];
         // Adjacent steps share a continuous rail, even when rendered individually.
         let activity = matches!(item, Item::Thinking(_) | Item::Tool { .. });
         let row = if activity {
@@ -2344,6 +1676,7 @@ impl ThreadView {
                 .into_any_element(),
             Item::Assistant(text) => {
                 let progress = self
+                    .session
                     .transcript
                     .details(ix)
                     .is_some_and(|info| info.progress);
@@ -2358,8 +1691,8 @@ impl ThreadView {
                         .when(!keyboard, |row| row.invisible().group_hover("reply", hover))
                         .child(button)
                 };
-                let done =
-                    !self.reveals.contains_key(&ix) && !self.transcript.streaming().contains(&ix);
+                let done = !self.reveals.contains_key(&ix)
+                    && !self.session.transcript.streaming().contains(&ix);
                 let copy = Clipboard::new(("copy", ix))
                     .tooltip("Copy the reply")
                     .value(text.clone());
@@ -2389,7 +1722,7 @@ impl ThreadView {
                 let expanded = self.expanded.contains(&ix);
                 let mut lines = text.lines().filter(|line| !line.trim().is_empty());
                 // While the model thinks, its latest line says the most.
-                let line = if self.transcript.streaming().contains(&ix) {
+                let line = if self.session.transcript.streaming().contains(&ix) {
                     lines.next_back()
                 } else {
                     lines.next()
@@ -2426,7 +1759,7 @@ impl ThreadView {
                 images,
                 status,
             } => {
-                let info = self.transcript.details(ix);
+                let info = self.session.transcript.details(ix);
                 let (mark, color) = match status {
                     ToolStatus::Running => ("Running", theme.link),
                     ToolStatus::Done => ("✓", theme.muted_foreground),
@@ -2552,15 +1885,18 @@ impl ThreadView {
                 // Always leaves room for the button, so the text never wraps anew.
                 .when(*error, |row| row.relative().pr(rems(6.)))
                 .child(text.clone())
-                .when(self.transcript.failed() == Some(ix) && !self.busy, |row| {
-                    let retry = Button::new("retry")
-                        .small()
-                        .outline()
-                        .label("Retry")
-                        .disabled(self.phase != Phase::Ready)
-                        .on_click(cx.listener(|this, _, _, cx| this.retry(cx)));
-                    row.child(div().absolute().top_1().right_5().child(retry))
-                })
+                .when(
+                    self.session.transcript.failed() == Some(ix) && !self.session.busy,
+                    |row| {
+                        let retry = Button::new("retry")
+                            .small()
+                            .outline()
+                            .label("Retry")
+                            .disabled(self.session.phase != Phase::Ready)
+                            .on_click(cx.listener(|this, _, _, cx| this.retry(cx)));
+                        row.child(div().absolute().top_1().right_5().child(retry))
+                    },
+                )
                 .into_any_element(),
         };
         if activity {
@@ -2716,23 +2052,6 @@ fn missing() -> Item {
     }
 }
 
-impl Question {
-    fn new(record: &Value) -> Self {
-        let text =
-            |value: &Value| SharedString::from(value.as_str().unwrap_or_default().to_string());
-        let options = record["options"].as_array().into_iter().flatten();
-        Self {
-            id: record["id"].as_str().unwrap_or_default().into(),
-            text: text(&record["question"]),
-            options: options
-                .map(|option| (text(&option["label"]), text(&option["description"])))
-                .collect(),
-            multiple: record["multiSelect"] == true,
-            selected: BTreeSet::new(),
-        }
-    }
-}
-
 /// The line of something the agent did on the way to its reply. Selecting it shows more.
 fn step(
     id: impl Into<ElementId>,
@@ -2768,8 +2087,8 @@ impl Render for ThreadView {
         self.prepare_pictures(self.attachments.clone(), cx);
         let view = cx.entity();
         let can_send = self.can_send(cx);
-        let send_label = if self.busy { "Steer" } else { "Send" };
-        let status = match (self.compacting, self.busy) {
+        let send_label = if self.session.busy { "Steer" } else { "Send" };
+        let status = match (self.session.compacting, self.session.busy) {
             (true, _) => "Compacting…",
             (_, true) => "Working…",
             _ => "",
@@ -2828,7 +2147,7 @@ impl Render for ThreadView {
             ))
             .children(self.find_bar(cx))
             .children(
-                (self.rows.is_empty() && self.phase == Phase::Ready).then(|| {
+                (self.rows.is_empty() && self.session.phase == Phase::Ready).then(|| {
                     v_flex()
                         .px_5()
                         .pt_4()
@@ -2870,19 +2189,21 @@ impl Render for ThreadView {
                     .gap_2()
                     .when(fit.tight, |row| row.px_2().pb_1().gap_1())
                     .children(
-                        (self.phase == Phase::Stopped && self.config.is_some()).then(|| {
-                            h_flex().justify_between().child("Disconnected").child(
-                                Button::new("reconnect")
-                                    .small()
-                                    .outline()
-                                    .label("Reconnect")
-                                    .on_click(cx.listener(|this, _, _, cx| this.reopen(cx))),
-                            )
-                        }),
+                        (self.session.phase == Phase::Stopped && self.session.config.is_some())
+                            .then(|| {
+                                h_flex().justify_between().child("Disconnected").child(
+                                    Button::new("reconnect")
+                                        .small()
+                                        .outline()
+                                        .label("Reconnect")
+                                        .on_click(cx.listener(|this, _, _, cx| this.reopen(cx))),
+                                )
+                            }),
                     )
                     .children(self.render_accounts(cx))
                     .children(
-                        self.dialogs
+                        self.session
+                            .dialogs
                             .front()
                             .map(|dialog| self.render_dialog(dialog, cx)),
                     )
@@ -2972,7 +2293,7 @@ impl Render for ThreadView {
                                             cx.stop_propagation();
                                             this.peeking = false;
                                             cx.notify();
-                                        } else if this.busy {
+                                        } else if this.session.busy {
                                             cx.stop_propagation();
                                             this.stop(cx);
                                         }
@@ -2981,7 +2302,7 @@ impl Render for ThreadView {
                                         Textarea::new(&self.input)
                                             .appearance(false)
                                             .bordered(false)
-                                            .disabled(self.phase == Phase::Stopped)
+                                            .disabled(self.session.phase == Phase::Stopped)
                                             .on_paste(move |item, window, cx| {
                                                 let Some(files) = attachments::from_clipboard(item)
                                                 else {
@@ -3012,10 +2333,10 @@ impl Render for ThreadView {
                                             .child(self.render_model(compact, cx))
                                             // A model that can't think only has "off".
                                             .children(
-                                                (self.thinking_levels.len() > 1)
+                                                (self.session.thinking_levels.len() > 1)
                                                     .then(|| self.render_thinking(compact, cx)),
                                             )
-                                            .when(self.phase == Phase::Ready, |row| {
+                                            .when(self.session.phase == Phase::Ready, |row| {
                                                 row.child(self.render_approval(cx))
                                             })
                                             // The open panel shows it.
@@ -3023,7 +2344,7 @@ impl Render for ThreadView {
                                                 (!open && !fit.tight)
                                                     .then(|| self.render_context(compact, cx)),
                                             )
-                                            .when(!compact || self.compacting, |row| {
+                                            .when(!compact || self.session.compacting, |row| {
                                                 row.child(status)
                                             }),
                                     )
@@ -3037,7 +2358,7 @@ impl Render for ThreadView {
                                                 (!open && fit.tight)
                                                     .then(|| self.render_context(true, cx)),
                                             )
-                                            .when(self.busy, |row| {
+                                            .when(self.session.busy, |row| {
                                                 row.child(
                                                     Button::new("stop")
                                                         .danger()
@@ -3062,25 +2383,30 @@ impl Render for ThreadView {
                                                         },
                                                     )),
                                             )
-                                            .children((!self.busy || can_send).then(|| {
-                                                Button::new("send")
-                                                    .primary()
-                                                    .when(compact, |button| button.small())
-                                                    .icon(IconName::ArrowUp)
-                                                    .tooltip(if self.busy {
-                                                        "Steer the running agent (Enter)"
-                                                    } else {
-                                                        "Send (Enter)"
-                                                    })
-                                                    .accessibility_label(send_label)
-                                                    .when(self.busy && !compact, |button| {
-                                                        button.label("Steer")
-                                                    })
-                                                    .disabled(!can_send)
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.submit(window, cx)
-                                                    }))
-                                            })),
+                                            .children((!self.session.busy || can_send).then(
+                                                || {
+                                                    Button::new("send")
+                                                        .primary()
+                                                        .when(compact, |button| button.small())
+                                                        .icon(IconName::ArrowUp)
+                                                        .tooltip(if self.session.busy {
+                                                            "Steer the running agent (Enter)"
+                                                        } else {
+                                                            "Send (Enter)"
+                                                        })
+                                                        .accessibility_label(send_label)
+                                                        .when(
+                                                            self.session.busy && !compact,
+                                                            |button| button.label("Steer"),
+                                                        )
+                                                        .disabled(!can_send)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.submit(window, cx)
+                                                            },
+                                                        ))
+                                                },
+                                            )),
                                     ),
                             ),
                     ),
@@ -3130,7 +2456,7 @@ mod tests {
         let paths = ["Cargo.toml", "assets/logo.png", "README.md"].map(|name| root.join(name));
         cx.update_window(window.into(), |_, window, cx| {
             view.update(cx, |view, cx| {
-                view.phase = Phase::Ready;
+                view.session.phase = Phase::Ready;
                 view.input
                     .update(cx, |input, cx| input.set_value("draft", window, cx));
                 for path in &paths {
@@ -3203,8 +2529,8 @@ mod tests {
         });
         let view = view.unwrap();
         view.update(cx, |view, cx| {
-            view.phase = Phase::Ready;
-            view.engine = Some(engine);
+            view.session.phase = Phase::Ready;
+            view.session.engine = Some(engine);
             let changed = json!({"type": "extension_event", "name": "permission_preset_changed"});
             view.receive(vec![EngineEvent::Record(changed)], cx);
         });
@@ -3216,13 +2542,14 @@ mod tests {
             let state =
                 json!({"type": "response", "id": request["id"], "success": true, "data": state});
             view.receive(vec![EngineEvent::Record(state)], cx);
-            assert_eq!(view.approval.as_deref(), Some("ask"));
-            view.show_approval(
+            assert_eq!(view.session.approval.as_deref(), Some("ask"));
+            view.session.show_approval(
                 &json!({"permissionPreset": "x", "effectivePermissionPreset": null}),
             );
-            assert_eq!(view.approval, None);
-            view.show_approval(&json!({"permissionPreset": "full-access"}));
-            assert_eq!(view.approval.as_deref(), Some("full-access"));
+            assert_eq!(view.session.approval, None);
+            view.session
+                .show_approval(&json!({"permissionPreset": "full-access"}));
+            assert_eq!(view.session.approval.as_deref(), Some("full-access"));
         });
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -3252,11 +2579,11 @@ mod tests {
             })
         });
         view.update(cx, |view, cx| {
-            view.phase = Phase::Ready;
-            view.engine = Some(engine);
-            view.busy = true;
+            view.session.phase = Phase::Ready;
+            view.session.engine = Some(engine);
+            view.session.busy = true;
             view.release(cx);
-            assert!(view.engine.is_some());
+            assert!(view.session.engine.is_some());
             let settled = json!({"type": "agent_settled"});
             view.receive(vec![EngineEvent::Record(settled)], cx);
         });
@@ -3264,7 +2591,7 @@ mod tests {
         assert!(finished.get());
         cx.executor().advance_clock(RELEASE_INTERVAL);
         cx.run_until_parked();
-        view.update(cx, |view, _| assert!(view.engine.is_none()));
+        view.update(cx, |view, _| assert!(view.session.engine.is_none()));
         assert!(
             sent.try_iter()
                 .all(|record| !record.contains("unload_session"))
@@ -3284,11 +2611,11 @@ mod tests {
         let view = view.unwrap();
         view.update(cx, |view, cx| view.opened(engine, true, cx));
         cx.run_until_parked();
-        view.update(cx, |view, _| assert!(view.phase == Phase::Opening));
+        view.update(cx, |view, _| assert!(view.session.phase == Phase::Opening));
         cx.executor().advance_clock(HISTORY_TIMEOUT);
         cx.run_until_parked();
         view.update(cx, |view, _| {
-            assert!(view.phase == Phase::Stopped && view.engine.is_none());
+            assert!(view.session.phase == Phase::Stopped && view.session.engine.is_none());
         });
     }
 
@@ -3311,29 +2638,29 @@ mod tests {
             error: true,
         };
         view.unwrap().update(cx, |view, cx| {
-            view.phase = Phase::Ready;
-            view.engine = Some(engine);
+            view.session.phase = Phase::Ready;
+            view.session.engine = Some(engine);
             view.send("accepted".into(), Vec::new(), cx);
             let request: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
             let accepted = json!({"type": "response", "id": request["id"], "success": true});
             view.receive(vec![EngineEvent::Record(accepted)], cx);
             view.send("important".into(), Vec::new(), cx);
             view.receive(vec![EngineEvent::Disconnected("gone".into())], cx);
-            assert_eq!(view.transcript.items().last(), Some(&warning));
+            assert_eq!(view.session.transcript.items().last(), Some(&warning));
 
             // The engine never got it.
             let first = user("a", "accepted", 1);
             view.show_history(&json!({"entries": [first]}), cx);
             let expected = [Item::user("accepted"), Item::user("important"), warning];
-            assert_eq!(view.transcript.items(), expected);
+            assert_eq!(view.session.transcript.items(), expected);
             assert_eq!(view.rows.len(), 3);
 
             // The engine got it after all.
             let mut second = user("b", "important", i64::MAX);
             second["parentId"] = json!("a");
             view.show_history(&json!({"entries": [first, second]}), cx);
-            assert_eq!(view.transcript.items(), &expected[..2]);
-            assert!(view.uncertain.is_empty());
+            assert_eq!(view.session.transcript.items(), &expected[..2]);
+            assert!(view.session.uncertain.is_empty());
         });
     }
 
@@ -3400,7 +2727,10 @@ mod tests {
         assert_eq!(prompt.get("streamingBehavior"), None);
         act(&|window, cx| {
             assert_eq!(view.read(cx).input.read(cx).value(), "");
-            assert_eq!(view.read(cx).transcript.items(), [Item::user("hello")]);
+            assert_eq!(
+                view.read(cx).session.transcript.items(),
+                [Item::user("hello")]
+            );
             assert!(window.try_find("stop").is_none());
             receive(json!({"type": "agent_start"}), cx);
         });
@@ -3458,7 +2788,7 @@ mod tests {
                 json!({"type": "response", "id": thinking["id"], "success": true}),
                 cx,
             );
-            assert_eq!(view.read(cx).thinking, "high");
+            assert_eq!(view.read(cx).session.thinking, "high");
         });
 
         act(&|window, cx| {
@@ -3495,7 +2825,7 @@ mod tests {
         for _ in accounts::PROVIDERS {
             assert_eq!(next()["type"], "get_provider_accounts");
         }
-        act(&|_, cx| assert_eq!(view.read(cx).dialogs.len(), 1));
+        act(&|_, cx| assert_eq!(view.read(cx).session.dialogs.len(), 1));
         act(&|window, cx| window.click(("option", 0_usize), cx));
         act(&|window, cx| window.click(("option", 1_usize), cx));
         act(&|window, cx| window.click(("option", 100_usize), cx));
@@ -3509,7 +2839,7 @@ mod tests {
                 "method": "question", "questions": [{"id": "q1", "question": "Which?"}]});
             receive(question, cx);
             receive(json!({"type": "question_resolved", "requestId": "r"}), cx);
-            assert!(view.read(cx).dialogs.is_empty());
+            assert!(view.read(cx).session.dialogs.is_empty());
         });
 
         act(&|_, cx| {
@@ -3534,15 +2864,15 @@ mod tests {
             }
             assert!(sent.try_recv().is_err());
             view.update(cx, |view, _| {
-                assert_eq!(view.dialogs.len(), 2);
-                view.dialogs.clear();
+                assert_eq!(view.session.dialogs.len(), 2);
+                view.session.dialogs.clear();
             });
             receive(
                 json!({"type": "extension_ui_request", "id": "k", "method": "select",
                 "title": "Cancel which task?", "options": ["Other (st_2)", "Look (st_1) running"]}),
                 cx,
             );
-            assert!(view.read(cx).dialogs.is_empty());
+            assert!(view.read(cx).session.dialogs.is_empty());
         });
         assert_eq!(next()["value"], "Look (st_1) running");
         act(&|_, cx| {
@@ -3562,8 +2892,8 @@ mod tests {
             );
             assert!(sent.try_recv().is_err());
             view.update(cx, |view, _| {
-                assert_eq!(view.dialogs.len(), 1);
-                view.dialogs.clear();
+                assert_eq!(view.session.dialogs.len(), 1);
+                view.session.dialogs.clear();
             });
         });
 
@@ -3577,8 +2907,8 @@ mod tests {
                 cx,
             );
             view.update(cx, |view, _| {
-                view.busy = false;
-                assert_eq!(view.status(), Some("Waiting"));
+                view.session.busy = false;
+                assert_eq!(view.session.status(), Some("Waiting"));
             });
         });
         act(&|window, cx| window.click(("stop-job", 0_usize), cx));
@@ -3592,8 +2922,8 @@ mod tests {
         act(&|_, cx| {
             view.update(cx, |view, _| {
                 let accounts = json!([{"name": "a", "blocked": true}]);
-                view.problems = accounts::problems(accounts::PROVIDERS[0], &accounts);
-                view.provider = accounts::PROVIDERS[0].into();
+                view.session.problems = accounts::problems(accounts::PROVIDERS[0], &accounts);
+                view.session.provider = accounts::PROVIDERS[0].into();
             });
         });
         act(&|window, cx| window.click(("unblock", 0_usize), cx));
@@ -3611,12 +2941,12 @@ mod tests {
                 cx,
             );
             receive(json!({"type": "agent_settled"}), cx);
-            assert_eq!(view.read(cx).dialogs.len(), 1);
+            assert_eq!(view.read(cx).session.dialogs.len(), 1);
             receive(
                 json!({"type": "auth_login_end", "provider": accounts::PROVIDERS[0], "success": true}),
                 cx,
             );
-            assert!(view.read(cx).dialogs.is_empty());
+            assert!(view.read(cx).session.dialogs.is_empty());
         });
         for kind in [
             "get_provider_accounts",
@@ -3699,16 +3029,16 @@ mod tests {
         let compact = next();
         assert_eq!(compact["customInstructions"], "the API");
         act(&|_, cx| {
-            assert!(view.read(cx).compacting);
+            assert!(view.read(cx).session.compacting);
             let refused = json!({"type": "response", "id": compact["id"], "success": false,
                 "error": "Nothing to compact"});
             receive(refused, cx);
-            assert!(!view.read(cx).compacting);
+            assert!(!view.read(cx).session.compacting);
         });
 
         act(&|_, cx| {
             view.update(cx, |view, _| {
-                view.models = ["a", "b"]
+                view.session.models = ["a", "b"]
                     .map(|id| Model {
                         provider: "p".into(),
                         id: id.into(),
