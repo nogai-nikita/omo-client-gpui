@@ -76,6 +76,20 @@ impl ThreadView {
         }
     }
 
+    /// Counts the matches in older messages, and stays at the match you are at.
+    pub(super) fn extend_find(&mut self, cx: &mut Context<Self>) {
+        let Some(find) = &mut self.find else { return };
+        if find.hits.is_empty() {
+            return self.refresh_find(cx);
+        }
+        let newer = find.hits.len() - find.active;
+        let query = find.input.read(cx).value();
+        find.hits = matching(self.transcript.items(), &query);
+        find.active = find.hits.len().saturating_sub(newer);
+        self.load_older(cx);
+        cx.notify();
+    }
+
     fn move_find(&mut self, forward: bool, cx: &mut Context<Self>) {
         cx.stop_propagation();
         let Some(find) = &mut self.find else { return };

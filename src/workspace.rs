@@ -85,6 +85,9 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// How many threads without work stay loaded after you leave them.
+const IDLE_VIEWS: usize = 5;
+
 /// A line of the thread list.
 enum Row {
     Heading(String),
@@ -148,8 +151,10 @@ pub struct Workspace {
     notice: Option<(SharedString, bool)>,
     _refresh: Task<()>,
     _clock: Task<()>,
-    /// Every thread opened in this window by session id, so returning to one shows it at once.
+    /// Threads opened in this window by session id, so returning to one shows it at once.
     views: HashMap<String, Entity<ThreadView>>,
+    /// The session ids of these views, latest last.
+    recent: Vec<String>,
     /// New threads that you left with an unsent message, latest first.
     drafts: Vec<Entity<ThreadView>>,
     /// The selected thread's session id. None until a new thread has its first message.
@@ -209,6 +214,7 @@ impl Workspace {
                 }
             }),
             views: HashMap::new(),
+            recent: Vec::new(),
             drafts: Vec::new(),
             selected: None,
             current: None,
@@ -310,22 +316,23 @@ impl Workspace {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let reading = cx.background_spawn(async {
-            let threads = threads::list()?;
-            let projects = threads::projects(&threads)?;
-            anyhow::Ok((threads, projects))
+            let (threads, mut problems) = threads::list()?;
+            let projects = threads::projects(&threads, &mut problems);
+            anyhow::Ok((threads, projects, problems))
         });
         self._refresh = cx.spawn(async move |this, cx| {
             let read = reading.await;
             // Fails only if the window closed meanwhile.
             let _ = this.update(cx, |this, cx| {
                 match read {
-                    Ok((threads, projects)) => {
+                    Ok((threads, projects, problems)) => {
                         if let (Some(view), Some(id)) = (&this.current, &this.selected)
                             && let Some(thread) = threads.iter().find(|t| &t.session_id == id)
                         {
                             view.update(cx, |view, cx| view.set_title(thread.title.clone(), cx));
                         }
-                        (this.threads, this.projects, this.list_error) = (threads, projects, None);
+                        this.list_error = summary(&problems);
+                        (this.threads, this.projects) = (threads, projects);
                     }
                     Err(error) => this.list_error = Some(format!("{error:#}").into()),
                 }
@@ -357,7 +364,7 @@ impl Workspace {
                         this.selected = Some(session_id.clone());
                     }
                     this.drafts.retain(|draft| *draft != view);
-                    this.views.insert(session_id.clone(), view);
+                    this.keep_view(session_id.clone(), view);
                     if let Err(error) = threads::mark_used(session_id) {
                         let text = format!("Could not save when the thread was used: {error:#}");
                         this.notice = Some((text.into(), true));
@@ -442,14 +449,14 @@ impl Workspace {
         let threads = self.threads.clone();
         let searching = cx.background_spawn(async move { threads::search(&threads, &query) });
         self._search = cx.spawn(async move |this, cx| {
-            let found = searching.await;
+            let (found, problems) = searching.await;
             // Fails only if the window closed meanwhile.
             let _ = this.update(cx, |this, cx| {
-                this.found = Some(found.unwrap_or_else(|error| {
-                    let text = format!("Could not search the messages: {error:#}");
+                this.found = Some(found);
+                if let Some(text) = summary(&problems) {
+                    let text = format!("Could not search all messages: {text}");
                     this.notice = Some((text.into(), true));
-                    HashMap::new()
-                }));
+                }
                 cx.notify();
             });
         });
@@ -602,7 +609,32 @@ impl Workspace {
             view.start(config, cx);
             view.focus(window, cx);
         });
+        self.unload_views(cx);
         cx.notify();
+    }
+
+    fn keep_view(&mut self, session_id: String, view: Entity<ThreadView>) {
+        self.recent.retain(|id| *id != session_id);
+        self.recent.push(session_id.clone());
+        self.views.insert(session_id, view);
+    }
+
+    /// Frees threads that you left a while ago. Ones with a draft or work stay.
+    fn unload_views(&mut self, cx: &App) {
+        let mut idle = 0;
+        self.recent.reverse();
+        self.recent.retain(|id| {
+            let view = &self.views[id];
+            if self.current.as_ref() == Some(view) || !view.read(cx).is_idle(cx) {
+                return true;
+            }
+            idle += 1;
+            if idle > IDLE_VIEWS {
+                self.views.remove(id);
+            }
+            idle <= IDLE_VIEWS
+        });
+        self.recent.reverse();
     }
 
     fn select(&mut self, thread: ThreadInfo, window: &mut Window, cx: &mut Context<Self>) {
@@ -615,12 +647,9 @@ impl Workspace {
         }
         let view = match self.views.get(&thread.session_id) {
             Some(view) => view.clone(),
-            None => {
-                let view = self.new_view(window, cx);
-                self.views.insert(thread.session_id.clone(), view.clone());
-                view
-            }
+            None => self.new_view(window, cx),
         };
+        self.keep_view(thread.session_id.clone(), view.clone());
         self.selected = Some(thread.session_id.clone());
         self.mark_read(&thread.session_id, cx);
         let config = EngineConfig {
@@ -879,6 +908,15 @@ impl Workspace {
             .context_menu(actions)
             .into_any_element()
     }
+}
+
+/// The first problem, and how many others there are. The list has little room.
+fn summary(problems: &[String]) -> Option<SharedString> {
+    let (first, others) = problems.split_first()?;
+    Some(match others.len() {
+        0 => first.clone().into(),
+        others => format!("{first} (and {others} more)").into(),
+    })
 }
 
 impl Render for Workspace {
@@ -1266,6 +1304,49 @@ mod tests {
             assert!(view.highlighted.is_none());
             assert_eq!(view.selected.as_deref(), Some("two"));
         });
+    }
+
+    #[gpui_kit::test]
+    fn unloads_threads_you_left_but_not_their_drafts(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let config = EngineConfig {
+            program: PathBuf::new(),
+            cwd: PathBuf::new(),
+            source: Source::New,
+            permission: None,
+        };
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::new(None, window, cx));
+            view = Some(workspace.clone());
+            Root::new(workspace, window, cx)
+        });
+        let view = view.unwrap();
+        let left: Vec<_> = (0..IDLE_VIEWS + 3)
+            .map(|ix| {
+                cx.update_window(window.into(), |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        let thread = this.new_view(window, cx);
+                        // The oldest has a draft, and the next one an engine.
+                        if ix < 2 {
+                            let draft = if ix == 0 { "draft" } else { "" };
+                            thread.update(cx, |thread, cx| {
+                                drop(thread.record(config.clone(), draft, window, cx));
+                            });
+                        }
+                        this.keep_view(ix.to_string(), thread.clone());
+                        thread.downgrade()
+                    })
+                })
+                .unwrap()
+            })
+            .collect();
+        view.update(cx, |this, cx| this.unload_views(cx));
+        cx.run_until_parked();
+        let loaded: Vec<_> = left.iter().map(|view| view.upgrade().is_some()).collect();
+        let mut expected = vec![true; IDLE_VIEWS + 3];
+        expected[2] = false;
+        assert_eq!(loaded, expected);
     }
 
     #[gpui_kit::test]

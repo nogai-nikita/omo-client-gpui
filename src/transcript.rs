@@ -289,7 +289,7 @@ impl Transcript {
     /// an edited message starts a new branch.
     pub fn from_entries(entries: &[Value], leaf: Option<&str>) -> Self {
         let id = |entry: &Value, key: &str| entry[key].as_str().map(str::to_string);
-        let by_id: HashMap<_, _> = entries
+        let mut by_id: HashMap<_, _> = entries
             .iter()
             .filter_map(|entry| Some((id(entry, "id")?, entry)))
             .collect();
@@ -297,8 +297,9 @@ impl Transcript {
             .map(str::to_string)
             .or_else(|| id(entries.last()?, "id"));
         let mut branch = Vec::new();
-        while let Some(entry) = next.and_then(|id| by_id.get(&id)) {
-            branch.push(*entry);
+        // Taking each entry out ends the walk if a damaged file has a loop.
+        while let Some(entry) = next.and_then(|id| by_id.remove(&id)) {
+            branch.push(entry);
             next = id(entry, "parentId");
         }
         let mut thread = Self::default();
@@ -979,6 +980,18 @@ mod tests {
         assert_eq!(thread.items(), [Item::user("first"), Item::user("edited")]);
         let thread = Transcript::from_entries(&entries[..2], None);
         assert_eq!(thread.items()[1], Item::user("abandoned"));
+
+        let endless = [
+            message("a", json!("b"), "one"),
+            message("b", json!("a"), "two"),
+        ];
+        let thread = Transcript::from_entries(&endless, None);
+        let shown = [
+            Item::Older("b".into()),
+            Item::user("one"),
+            Item::user("two"),
+        ];
+        assert_eq!(thread.items(), shown);
     }
 
     #[test]

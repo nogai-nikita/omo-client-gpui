@@ -7713,6 +7713,7 @@ dependencies = [
  "gpui_platform",
  "hex",
  "hmac",
+ "image",
  "rusqlite",
  "serde_json",
  "sha2",

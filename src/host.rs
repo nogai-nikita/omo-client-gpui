@@ -32,6 +32,7 @@ use crate::{
 static INSTALL: Mutex<()> = Mutex::new(());
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+const START_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct Connection {
     pub reader: BufReader<Socket>,
@@ -89,6 +90,7 @@ fn attach(file: &Path, id: &str, own: &Path) -> Result<Option<Connection>> {
     let Ok(holders) = fs::read_dir(holders) else {
         return Ok(None);
     };
+    let mut failed = None;
     for holder in holders.flatten() {
         // Records of engines that crashed stay behind, so an unusable one is skipped.
         let Ok(record) = fs::read(holder.path()) else {
@@ -103,7 +105,13 @@ fn attach(file: &Path, id: &str, own: &Path) -> Result<Option<Connection>> {
         let Ok(stream) = Socket::connect(socket) else {
             continue;
         };
-        let (mut connection, instance) = greet(stream)?;
+        let (mut connection, instance) = match greet(stream) {
+            Ok(greeted) => greeted,
+            Err(error) => {
+                failed.get_or_insert(error);
+                continue;
+            }
+        };
         connection.own = Path::new(socket) == own;
         // With the instance named, this only joins: it never opens a second copy.
         let open = json!({"sessionPath": file, "expectedHostInstance": instance});
@@ -117,7 +125,8 @@ fn attach(file: &Path, id: &str, own: &Path) -> Result<Option<Connection>> {
             },
         }
     }
-    Ok(None)
+    // An engine that answers wrongly may still have the thread, so it isn't opened twice.
+    failed.map_or(Ok(None), Err)
 }
 
 /// Updates omo. Returns what changed, or None if omo is up to date. Engines that
@@ -200,13 +209,13 @@ fn own_socket() -> Result<PathBuf> {
 /// idle threads to a host of the new version.
 fn start_host(program: &Path, socket: &Path) -> Result<()> {
     let _installed = INSTALL.lock().unwrap();
-    let output = bundle::command(program)
+    let mut command = bundle::command(program);
+    command
         .envs(bundle::environment().iter().cloned())
         .args(["host", "ensure", "--socket"])
         .arg(socket)
-        .current_dir(agent_dir()?)
-        .stdin(Stdio::null())
-        .output()
+        .current_dir(agent_dir()?);
+    let output = bundle::output_within(command, START_TIMEOUT)
         .with_context(|| format!("could not start {}. Is omo installed?", program.display()))?;
     if output.status.success() {
         return Ok(());

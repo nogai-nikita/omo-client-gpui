@@ -1,7 +1,7 @@
 //! Full-window previews of images and plain tool output.
 
 use super::*;
-use crate::workspace;
+use crate::{picture::Picture, workspace};
 use gpui_kit::{
     ClipboardItem, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PinchEvent, Point, RenderOnce, ScrollEvent, anchored,
@@ -22,6 +22,8 @@ enum Content {
 struct Gallery {
     images: Vec<Arc<Image>>,
     index: usize,
+    /// The shown image. None if there is none.
+    picture: Option<Entity<Picture>>,
     zoom: f32,
     offset: Point<Pixels>,
     drag: Option<Point<Pixels>>,
@@ -36,10 +38,13 @@ impl Inspector {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let index = index.min(images.len().saturating_sub(1));
+        let shown = images.get(index).cloned();
         Self {
             focus,
             content: Content::Images(Gallery {
-                index: index.min(images.len().saturating_sub(1)),
+                index,
+                picture: shown.map(|image| Picture::new(image, None, cx)),
                 images,
                 zoom: 1.,
                 offset: Point::default(),
@@ -210,7 +215,7 @@ impl Gallery {
             .w_full()
             .relative()
             .overflow_hidden();
-        let Some(image) = self.images.get(self.index) else {
+        let Some(picture) = &self.picture else {
             return stage.child("No image available.");
         };
         let origin = relative((1. - self.zoom) / 2.);
@@ -259,16 +264,14 @@ impl Gallery {
             .on_mouse_up(MouseButton::Left, release())
             .on_mouse_up_out(MouseButton::Left, release())
             .child(
-                img(image.clone())
-                    .id(("inspector-image", self.index))
+                div()
                     .absolute()
                     .size(relative(self.zoom))
                     .left(origin)
                     .top(origin)
                     .ml(self.offset.x)
                     .mt(self.offset.y)
-                    .with_fallback(|| div().child("Could not display image.").into_any_element())
-                    .object_fit(ObjectFit::Contain),
+                    .child(picture.clone()),
             )
     }
 }
@@ -279,7 +282,7 @@ impl ThreadView {
         let visible = count.min(if self.composer_layout.is_some_and(|l| l.tight) {
             2
         } else {
-            4
+            MAX_THUMBNAILS
         });
         let images = Arc::new(images.to_vec());
         let open = |index| {
@@ -319,11 +322,7 @@ impl ThreadView {
                             .w(rems(4.5))
                             .min_w_0()
                             .h(rems(3.))
-                            .child(
-                                img(image.clone())
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain),
-                            )
+                            .children(self.pictures.get(&image.id()).cloned())
                             .on_click(open(index))
                     }),
             )
@@ -425,7 +424,12 @@ impl ThreadView {
         if let Some(inspector) = &mut self.inspector
             && let Content::Images(gallery) = &mut inspector.content
         {
+            let index = gallery.index;
             gallery.change(change);
+            if gallery.index != index {
+                let image = gallery.images[gallery.index].clone();
+                gallery.picture = Some(Picture::new(image, None, cx));
+            }
             inspector.notice.clear();
             cx.notify();
         }

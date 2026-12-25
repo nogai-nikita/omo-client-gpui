@@ -3,8 +3,11 @@
 use std::{
     env,
     ffi::{OsStr, OsString},
-    process::Command,
-    sync::LazyLock,
+    io::{self, Read},
+    process::{Command, Output, Stdio},
+    sync::{LazyLock, mpsc},
+    thread,
+    time::{Duration, Instant},
 };
 
 fn is_app() -> bool {
@@ -45,12 +48,54 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
+/// Runs a command to its end, or stops it if that takes too long.
+pub fn output_within(mut command: Command, limit: Duration) -> io::Result<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (stdout, stderr) = (read_all(child.stdout.take()), read_all(child.stderr.take()));
+    let deadline = Instant::now() + limit;
+    let late = || io::Error::new(io::ErrorKind::TimedOut, "it took too long");
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Err(late());
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    // A process that it started can keep these open.
+    let rest = |output: mpsc::Receiver<io::Result<Vec<u8>>>| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        output.recv_timeout(left).map_err(|_| late())?
+    };
+    Ok(Output {
+        status,
+        stdout: rest(stdout)?,
+        stderr: rest(stderr)?,
+    })
+}
+
+fn read_all(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<io::Result<Vec<u8>>> {
+    let (sender, output) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let read = pipe.map_or(Ok(0), |mut pipe| pipe.read_to_end(&mut bytes));
+        // Fails only if nobody waits for it anymore.
+        let _ = sender.send(read.map(|_| bytes));
+    });
+    output
+}
+
 /// The variables of a new terminal. macOS starts apps with almost none, but the
 /// agent's commands need the ones from your shell, like PATH. Empty in a terminal.
 #[cfg(unix)]
 pub fn environment() -> &'static [(OsString, OsString)] {
-    use std::process::Stdio;
-
     static ENVIRONMENT: LazyLock<Vec<(OsString, OsString)>> = LazyLock::new(|| {
         if !is_app() {
             return Vec::new();
@@ -100,6 +145,24 @@ fn parse(output: &[u8]) -> Vec<(OsString, OsString)> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stops_a_command_that_takes_too_long() {
+        let shell = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            command
+        };
+        let done = output_within(shell("echo out; echo err >&2; exit 3"), Duration::MAX / 4);
+        let done = done.unwrap();
+        assert_eq!(
+            (&*done.stdout, &*done.stderr),
+            (&b"out\n"[..], &b"err\n"[..])
+        );
+        assert_eq!(done.status.code(), Some(3));
+        let late = output_within(shell("exec sleep 600"), Duration::ZERO).unwrap_err();
+        assert_eq!(late.kind(), io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn reads_variables_after_a_greeting() {

@@ -10,10 +10,9 @@ use std::{
 use anyhow::Result;
 use gpui_kit::{
     Anchor, AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, EventEmitter,
-    ExternalPaths, Focusable as _, Image, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, PathPromptOptions, Pixels, Rems, Render, Role, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _,
-    Subscription, Task, Window,
+    ExternalPaths, Focusable as _, Image, InteractiveElement as _, IntoElement, ParentElement as _,
+    PathPromptOptions, Pixels, Rems, Render, Role, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, Window,
     assets::IconName,
     base::{StyledExt as _, TestSupportExt as _},
     component::{
@@ -44,6 +43,7 @@ use crate::{
     goal::{self, Goal},
     menu::Menu,
     picker::{self, Entry},
+    picture::{self, Picture},
     prompts,
     reveal::Reveal,
     subagents::{self, Subagent},
@@ -69,6 +69,12 @@ const READING_WIDTH: Pixels = px(1600.);
 const REVEAL_INTERVAL: Duration = Duration::from_millis(30);
 
 const UNCERTAIN: &str = "The engine didn't confirm the last message. Check whether the agent got it before you send it again.";
+
+/// How many images a message or step shows before you open them.
+const MAX_THUMBNAILS: usize = 4;
+
+/// How long the engine may take to send the history of a thread.
+const HISTORY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often a thread that was left is checked for remaining work.
 const RELEASE_INTERVAL: Duration = Duration::from_secs(5);
@@ -220,6 +226,8 @@ pub struct ThreadView {
     _revealing: Task<()>,
     expanded: HashSet<usize>,
     diffs: HashMap<usize, Preview>,
+    /// Thumbnails by image id, created when they first scroll into view.
+    pictures: HashMap<u64, Entity<Picture>>,
     attachments: Vec<Arc<Image>>,
     pending_files: VecDeque<Result<Attachment>>,
     reading_file: Option<Task<()>>,
@@ -283,6 +291,7 @@ pub struct ThreadView {
     /// The engine still works on something, and keeps the thread.
     kept: bool,
     _releasing: Task<()>,
+    _deadline: Task<()>,
     /// Entries read from the file, which can reach further back than the engine's answer.
     preview: Vec<Value>,
     /// Entries that arrive while the history is being read.
@@ -361,6 +370,7 @@ impl ThreadView {
             _revealing: Task::ready(()),
             expanded: HashSet::new(),
             diffs: HashMap::new(),
+            pictures: HashMap::new(),
             attachments: Vec::new(),
             pending_files: VecDeque::new(),
             reading_file: None,
@@ -412,6 +422,7 @@ impl ThreadView {
             releasing: false,
             kept: false,
             _releasing: Task::ready(()),
+            _deadline: Task::ready(()),
             preview: Vec::new(),
             late_entries: Vec::new(),
             _events: Task::ready(()),
@@ -487,6 +498,18 @@ impl ThreadView {
                 json!({"type": "get_entries", "tail": 1000}),
                 Request::History,
             );
+            self._deadline = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(HISTORY_TIMEOUT).await;
+                // Fails only if the window closed meanwhile.
+                let _ = this.update(cx, |this, cx| {
+                    if this.phase == Phase::Opening && this.engine.is_some() {
+                        this.change(cx, |this| {
+                            this.lose("it didn't send the history in time");
+                            Vec::new()
+                        });
+                    }
+                });
+            });
         } else {
             self.phase = Phase::Ready;
         }
@@ -831,6 +854,14 @@ impl ThreadView {
         self.preview.clear();
     }
 
+    fn lose(&mut self, reason: &str) {
+        self.disconnect();
+        self.phase = Phase::Stopped;
+        self.session = "Not running".into();
+        let text = format!("Lost the engine ({reason}). Select Reconnect to try again.");
+        self.transcript.push_notice(text, true);
+    }
+
     /// The engine closed the thread: it was idle for long, or omo was updated.
     fn reopen(&mut self, cx: &mut Context<Self>) {
         self.disconnect();
@@ -861,6 +892,11 @@ impl ThreadView {
                 .requests
                 .values()
                 .any(|request| matches!(request, Request::Prompt(_)))
+    }
+
+    /// Whether the thread can be read again from its file, and nothing else is lost.
+    pub fn is_idle(&self, cx: &App) -> bool {
+        self.engine.is_none() && self.status().is_none() && !self.has_draft(cx)
     }
 
     /// The first line of the draft, and the name of its folder.
@@ -935,8 +971,12 @@ impl ThreadView {
         let (leaf, file) = (leaf.clone(), file.clone());
         let last = leaf.clone();
         let reading = cx.background_spawn(async move {
-            let entries = threads::entries(&file)?;
-            anyhow::Ok(Transcript::from_entries(&entries, Some(&last)).into_items())
+            let (entries, whole) = threads::older(&file, &last, threads::OLDER_BYTES)?;
+            let mut older = Transcript::from_entries(&entries, Some(&last)).into_items();
+            if whole && let Some(first @ Item::Older(_)) = older.items.first_mut() {
+                *first = missing();
+            }
+            anyhow::Ok(older)
         });
         cx.spawn(async move |this, cx| {
             let older = reading.await;
@@ -957,15 +997,12 @@ impl ThreadView {
         if !matches!(self.transcript.items().first(), Some(Item::Older(id)) if id == leaf) {
             return;
         }
-        let problem = |text: String| Item::Notice { text, error: true };
-        let missing = || problem("Older messages are missing from the thread's file.".into());
         let mut older = older.map(Into::into).unwrap_or_else(|error| {
-            vec![problem(format!("Could not read older messages: {error:#}"))].into()
+            let text = format!("Could not read older messages: {error:#}");
+            vec![Item::Notice { text, error: true }].into()
         });
-        match older.items.first_mut() {
-            Some(first @ Item::Older(_)) => *first = missing(),
-            Some(_) => {}
-            None => older.items.push(missing()),
+        if older.items.is_empty() {
+            older.items.push(missing());
         }
 
         let count = older.items.len();
@@ -989,7 +1026,7 @@ impl ThreadView {
         self.expanded = self.expanded.drain().map(moved).collect();
         self.open_groups = self.open_groups.drain().map(moved).collect();
         self.sync_rows(Some(count), cx);
-        self.refresh_find(cx);
+        self.extend_find(cx);
         cx.notify();
     }
 
@@ -1350,12 +1387,7 @@ impl ThreadView {
             let changes = batch.into_iter().filter_map(|event| match event {
                 EngineEvent::Record(record) => this.receive_record(&record),
                 EngineEvent::Disconnected(reason) => {
-                    this.disconnect();
-                    this.phase = Phase::Stopped;
-                    this.session = "Not running".into();
-                    let text =
-                        format!("Lost the engine ({reason}). Select Reconnect to try again.");
-                    this.transcript.push_notice(text, true);
+                    this.lose(&reason);
                     None
                 }
             });
@@ -1480,7 +1512,10 @@ impl ThreadView {
                 Request::SetThinking(_) => "Could not change the thinking level",
                 Request::Stats => "Could not read the statistics",
                 Request::Limits => "Could not read the subscription limits",
-                Request::Compact => "Could not compact",
+                Request::Compact => {
+                    self.compacting = false;
+                    "Could not compact"
+                }
                 Request::Retry => "Could not retry",
                 Request::Command => {
                     self.stopping = None;
@@ -2199,11 +2234,31 @@ impl ThreadView {
         .detach();
     }
 
+    fn prepare_pictures(
+        &mut self,
+        images: impl IntoIterator<Item = Arc<Image>>,
+        cx: &mut Context<Self>,
+    ) {
+        for image in images {
+            self.pictures
+                .entry(image.id())
+                .or_insert_with(|| Picture::new(image, Some(picture::THUMBNAIL), cx));
+        }
+    }
+
     fn render_item(&mut self, ix: usize, keyboard: bool, cx: &mut Context<Self>) -> AnyElement {
         if matches!(self.transcript.items()[ix], Item::Older(_)) {
             self.load_older(cx);
         }
-        if let Some(images) = activity::gallery(self.transcript.items(), ix, &self.open_groups) {
+        let gallery = activity::gallery(self.transcript.items(), ix, &self.open_groups);
+        let own = match &self.transcript.items()[ix] {
+            Item::User { images, .. } | Item::Tool { images, .. } => images.as_slice(),
+            _ => &[],
+        };
+        let shown = gallery.as_deref().unwrap_or(own).iter();
+        let shown: Vec<_> = shown.take(MAX_THUMBNAILS).cloned().collect();
+        self.prepare_pictures(shown, cx);
+        if let Some(images) = gallery {
             return div()
                 .px_5()
                 .py_1()
@@ -2566,6 +2621,13 @@ impl ThreadView {
     }
 }
 
+fn missing() -> Item {
+    Item::Notice {
+        text: "Older messages are missing from the thread's file.".into(),
+        error: true,
+    }
+}
+
 impl Question {
     fn new(record: &Value) -> Self {
         let text =
@@ -2615,6 +2677,7 @@ fn diff_height(text: &str) -> Rems {
 impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prepare_answer(window, cx);
+        self.prepare_pictures(self.attachments.clone(), cx);
         let view = cx.entity();
         let can_send = self.can_send(cx);
         let send_label = if self.busy { "Steer" } else { "Send" };
@@ -2764,9 +2827,9 @@ impl Render for ThreadView {
                                     .flex_none()
                                     .gap_1()
                                     .child(
-                                        img(image.clone())
+                                        div()
                                             .size(px(56.))
-                                            .object_fit(ObjectFit::Contain),
+                                            .children(self.pictures.get(&image.id()).cloned()),
                                     )
                                     .child(
                                         Button::new(("remove", ix))
@@ -3034,6 +3097,27 @@ mod tests {
         view.update(cx, |view, _| {
             assert!(matches!(view.diffs.get(&2), Some(Preview::Ready(_, _))));
             assert!(!view.diffs.contains_key(&1));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn gives_up_on_an_engine_that_sends_no_history(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (engine, _sent) = Engine::recording();
+        let mut view = None;
+        let _window = cx.add_window(|window, cx| {
+            let thread = cx.new(|cx| ThreadView::new(window, cx));
+            view = Some(thread.clone());
+            Root::new(thread, window, cx)
+        });
+        let view = view.unwrap();
+        view.update(cx, |view, cx| view.opened(engine, true, cx));
+        cx.run_until_parked();
+        view.update(cx, |view, _| assert!(view.phase == Phase::Opening));
+        cx.executor().advance_clock(HISTORY_TIMEOUT);
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert!(view.phase == Phase::Stopped && view.engine.is_none());
         });
     }
 
@@ -3441,8 +3525,15 @@ mod tests {
         assert_eq!(asked.unwrap()["type"], "continue_from_leaf");
         act(&focus);
         act(&|window, cx| window.press("enter", cx));
-        assert_eq!(next()["customInstructions"], "the API");
-        act(&|_, cx| view.update(cx, |view, _| view.compacting = false));
+        let compact = next();
+        assert_eq!(compact["customInstructions"], "the API");
+        act(&|_, cx| {
+            assert!(view.read(cx).compacting);
+            let refused = json!({"type": "response", "id": compact["id"], "success": false,
+                "error": "Nothing to compact"});
+            receive(refused, cx);
+            assert!(!view.read(cx).compacting);
+        });
 
         act(&|_, cx| {
             view.update(cx, |view, _| {

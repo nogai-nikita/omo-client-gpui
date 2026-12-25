@@ -3,9 +3,9 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, File},
-    io::{Read as _, Seek as _, SeekFrom},
+    io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -19,6 +19,9 @@ use crate::{host, transcript};
 
 /// Enough for the last screens of a thread, and quick to parse.
 const PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+
+/// How much of a thread is read at a time when you scroll back.
+pub const OLDER_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ThreadInfo {
@@ -49,60 +52,95 @@ impl ThreadInfo {
     }
 }
 
-/// The threads in omo's session files. If the OmO app was used here, its titles and
-/// approval modes count, and threads it archived or deleted are left out.
-pub fn list() -> Result<Vec<ThreadInfo>> {
+/// A thread of the OmO app, whether the app shows it, and when it was done there.
+type AppThread = (ThreadInfo, bool, i64);
+
+/// The threads in omo's session files, and what couldn't be read. If the OmO app was
+/// used here, its titles and approval modes count, and threads it archived or deleted
+/// are left out.
+pub fn list() -> Result<(Vec<ThreadInfo>, Vec<String>)> {
+    let folder = host::agent_dir()?.join("sessions");
+    Ok(combine(app_threads(), &folder, &notes_file()?))
+}
+
+fn combine(
+    app: Result<Vec<AppThread>>,
+    folder: &Path,
+    notes: &Path,
+) -> (Vec<ThreadInfo>, Vec<String>) {
     let mut threads = Vec::new();
+    let mut problems = Vec::new();
     let mut known = HashSet::new();
     let mut done_in_app = HashMap::new();
-    if let Some(db) = open()? {
-        let mut query = db.prepare(
-            "SELECT t.title, p.title, coalesce(t.worktree_path, p.workspace_root),
-                    json_extract(r.resume_cursor_json, '$.sessionFile'),
-                    json_extract(r.resume_cursor_json, '$.sessionId'), t.runtime_mode,
-                    coalesce(unixepoch(coalesce(t.latest_user_message_at, t.settled_at, t.updated_at)), 0),
-                    t.deleted_at IS NULL AND t.archived_at IS NULL,
-                    coalesce(unixepoch(t.settled_at), 0)
-             FROM projection_threads t
-             JOIN projection_projects p USING (project_id)
-             JOIN provider_session_runtime r USING (thread_id)
-             WHERE json_extract(r.resume_cursor_json, '$.sessionFile') IS NOT NULL
-               AND json_extract(r.resume_cursor_json, '$.sessionId') IS NOT NULL",
-        )?;
-        let rows = query.query_map([], |row| {
-            let thread = ThreadInfo {
-                title: row.get(0)?,
-                project: row.get(1)?,
-                cwd: row.get::<_, String>(2)?.into(),
-                file: row.get::<_, String>(3)?.into(),
-                session_id: row.get(4)?,
-                permission: Some(permission(&row.get::<_, String>(5)?)),
-                active: row.get(6)?,
-                done: false,
-                pinned: false,
-                renamed: false,
-            };
-            Ok((thread, row.get::<_, bool>(7)?, row.get::<_, i64>(8)?))
-        })?;
-        for row in rows {
-            let (thread, visible, done_at) = row?;
-            known.insert(thread.session_id.clone());
-            done_in_app.insert(thread.session_id.clone(), done_at);
-            if visible {
-                threads.push(thread);
+    let unsure = app.is_err();
+    match app {
+        Ok(app) => {
+            for (thread, visible, done_at) in app {
+                known.insert(thread.session_id.clone());
+                done_in_app.insert(thread.session_id.clone(), done_at);
+                if visible {
+                    threads.push(thread);
+                }
             }
         }
+        Err(error) => problems.push(format!(
+            "Could not read OmO's list, so its titles are missing and threads open in ask mode: {error:#}"
+        )),
     }
-    threads.extend(sessions(&host::agent_dir()?.join("sessions"), &known)?);
+    threads.extend(sessions(folder, &known, &mut problems));
+    if unsure {
+        // Nobody knows which ones may act without asking.
+        for thread in &mut threads {
+            thread.permission = Some("ask");
+        }
+    }
     // OmO only notes use while it runs, so messages sent here count too.
-    let notes = read_notes(&notes_file()?)?;
+    let notes = read_notes(notes).unwrap_or_else(|error| {
+        problems.push(format!("Pins and own titles are missing: {error:#}"));
+        json!({})
+    });
     for thread in &mut threads {
         let note = &notes[&thread.session_id];
         let done_at = done_in_app.get(&thread.session_id).copied();
         thread.apply_notes(note, done_at.unwrap_or_default());
     }
     threads.sort_by_key(|thread| std::cmp::Reverse(thread.active));
-    Ok(threads)
+    (threads, problems)
+}
+
+fn app_threads() -> Result<Vec<AppThread>> {
+    let Some(db) = open()? else {
+        return Ok(Vec::new());
+    };
+    let mut query = db.prepare(
+        "SELECT t.title, p.title, coalesce(t.worktree_path, p.workspace_root),
+                json_extract(r.resume_cursor_json, '$.sessionFile'),
+                json_extract(r.resume_cursor_json, '$.sessionId'), t.runtime_mode,
+                coalesce(unixepoch(coalesce(t.latest_user_message_at, t.settled_at, t.updated_at)), 0),
+                t.deleted_at IS NULL AND t.archived_at IS NULL,
+                coalesce(unixepoch(t.settled_at), 0)
+         FROM projection_threads t
+         JOIN projection_projects p USING (project_id)
+         JOIN provider_session_runtime r USING (thread_id)
+         WHERE json_extract(r.resume_cursor_json, '$.sessionFile') IS NOT NULL
+           AND json_extract(r.resume_cursor_json, '$.sessionId') IS NOT NULL",
+    )?;
+    let rows = query.query_map([], |row| {
+        let thread = ThreadInfo {
+            title: row.get(0)?,
+            project: row.get(1)?,
+            cwd: row.get::<_, String>(2)?.into(),
+            file: row.get::<_, String>(3)?.into(),
+            session_id: row.get(4)?,
+            permission: Some(permission(&row.get::<_, String>(5)?)),
+            active: row.get(6)?,
+            done: false,
+            pinned: false,
+            renamed: false,
+        };
+        Ok((thread, row.get(7)?, row.get(8)?))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// The latest choice counts, here or in the OmO app. A new message brings a thread back.
@@ -114,8 +152,11 @@ fn is_done(active: i64, done_in_app: i64, note: &Value) -> bool {
 
 /// The folders to start a thread in, most recently used first: OmO's projects, and
 /// then the folders of other threads.
-pub fn projects(threads: &[ThreadInfo]) -> Result<Vec<(String, PathBuf)>> {
-    let mut projects = app_projects()?;
+pub fn projects(threads: &[ThreadInfo], problems: &mut Vec<String>) -> Vec<(String, PathBuf)> {
+    let mut projects = app_projects().unwrap_or_else(|error| {
+        problems.push(format!("Could not read OmO's projects: {error:#}"));
+        Vec::new()
+    });
     for thread in threads {
         let listed =
             |(title, folder): &(String, PathBuf)| *title == thread.project || *folder == thread.cwd;
@@ -124,7 +165,7 @@ pub fn projects(threads: &[ThreadInfo]) -> Result<Vec<(String, PathBuf)>> {
         }
     }
     projects.retain(|(_, folder)| folder.is_dir());
-    Ok(projects)
+    projects
 }
 
 fn app_projects() -> Result<Vec<(String, PathBuf)>> {
@@ -260,22 +301,28 @@ pub fn write_json(path: &Path, value: &Value) -> Result<()> {
     Ok(fs::rename(new, path)?)
 }
 
-/// The complete lines that a file got since `read`, which moves on. A file that got
-/// shorter is another one, so it returns None and starts again.
-fn new_lines(path: &Path, read: &mut u64) -> Result<Option<Vec<u8>>> {
+/// Passes on the complete lines that a file got since `read`, which moves on. A file
+/// that got shorter is another one, so it returns false and starts again.
+fn new_lines(path: &Path, read: &mut u64, mut add: impl FnMut(&[u8])) -> Result<bool> {
     let mut file = File::open(path)?;
     if file.metadata()?.len() < *read {
         *read = 0;
-        return Ok(None);
+        return Ok(false);
     }
     file.seek(SeekFrom::Start(*read))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    // The last line may still be being written.
-    let end = bytes.iter().rposition(|byte| *byte == b'\n');
-    bytes.truncate(end.map_or(0, |end| end + 1));
-    *read += bytes.len() as u64;
-    Ok(Some(bytes))
+    // Files can be large, so only one line at a time is in memory.
+    let mut file = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        file.read_until(b'\n', &mut line)?;
+        // The last line may still be being written.
+        if line.last() != Some(&b'\n') {
+            return Ok(true);
+        }
+        add(&line);
+        *read += line.len() as u64;
+    }
 }
 
 /// The start of a line, which says what it is. Files get long, so only lines that
@@ -299,14 +346,14 @@ struct Session {
 
 impl Session {
     fn read_on(&mut self, path: &Path) -> Result<()> {
-        let Some(bytes) = new_lines(path, &mut self.read)? else {
-            *self = Self::default();
-            return self.read_on(path);
-        };
-        for line in bytes.split(|byte| *byte == b'\n') {
-            self.add(line);
+        let mut read = self.read;
+        let same = new_lines(path, &mut read, |line| self.add(line));
+        self.read = read;
+        if same? {
+            return Ok(());
         }
-        Ok(())
+        *self = Self::default();
+        self.read_on(path)
     }
 
     fn add(&mut self, line: &[u8]) {
@@ -344,75 +391,90 @@ fn title(message: &str) -> String {
 }
 
 /// The threads in a folder of session files that have a message and aren't known yet.
-fn sessions(folder: &Path, known: &HashSet<String>) -> Result<Vec<ThreadInfo>> {
+/// A file that can't be read doesn't hide the others.
+fn sessions(folder: &Path, known: &HashSet<String>, problems: &mut Vec<String>) -> Vec<ThreadInfo> {
     static READ: Mutex<Option<HashMap<PathBuf, Session>>> = Mutex::new(None);
     let mut read = READ.lock().unwrap();
     let read = read.get_or_insert_default();
     let mut threads = Vec::new();
     if !folder.exists() {
-        return Ok(threads);
+        return threads;
     }
-    for project in fs::read_dir(folder)? {
-        let project = project?.path();
-        if !project.is_dir() {
+    let mut inside = |folder: &Path| {
+        paths(folder).unwrap_or_else(|error| {
+            problems.push(format!("{error:#}"));
+            Vec::new()
+        })
+    };
+    let projects = inside(folder).into_iter().filter(|path| path.is_dir());
+    let files: Vec<_> = projects.flat_map(|project| inside(&project)).collect();
+    for file in files {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let Some(name) = name.strip_suffix(".jsonl") else {
+            continue;
+        };
+        // Names end in the session id, so known files needn't be read.
+        if name.rsplit('_').next().is_some_and(|id| known.contains(id)) {
             continue;
         }
-        for file in fs::read_dir(project)? {
-            let file = file?.path();
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
-            let Some(name) = name.strip_suffix(".jsonl") else {
-                continue;
-            };
-            // Names end in the session id, so known files needn't be read.
-            if name.rsplit('_').next().is_some_and(|id| known.contains(id)) {
-                continue;
-            }
-            let session = read.entry(file.clone()).or_default();
-            session
-                .read_on(&file)
-                .with_context(|| format!("cannot read {}", file.display()))?;
-            let Some(first) = session.first_message.as_ref().filter(|_| !session.child) else {
-                continue;
-            };
-            let folder = session.cwd.file_name().unwrap_or_default();
-            threads.push(ThreadInfo {
-                title: session.name.as_ref().unwrap_or(first).clone(),
-                project: folder.to_string_lossy().into(),
-                cwd: session.cwd.clone(),
-                file,
-                session_id: session.id.clone(),
-                permission: None,
-                active: session.used,
-                done: false,
-                pinned: false,
-                renamed: false,
-            });
+        let session = read.entry(file.clone()).or_default();
+        if let Err(error) = session.read_on(&file) {
+            problems.push(format!("cannot read {}: {error:#}", file.display()));
+            continue;
         }
+        let Some(first) = session.first_message.as_ref().filter(|_| !session.child) else {
+            continue;
+        };
+        let folder = session.cwd.file_name().unwrap_or_default();
+        threads.push(ThreadInfo {
+            title: session.name.as_ref().unwrap_or(first).clone(),
+            project: folder.to_string_lossy().into(),
+            cwd: session.cwd.clone(),
+            file,
+            session_id: session.id.clone(),
+            permission: None,
+            active: session.used,
+            done: false,
+            pinned: false,
+            renamed: false,
+        });
     }
-    Ok(threads)
+    threads
+}
+
+fn paths(folder: &Path) -> Result<Vec<PathBuf>> {
+    let read = || {
+        fs::read_dir(folder)?
+            .map(|entry| Ok(entry?.path()))
+            .collect()
+    };
+    let read: std::io::Result<_> = read();
+    read.with_context(|| format!("cannot read {}", folder.display()))
 }
 
 /// Finds threads whose messages contain every word, and a line that shows the first
-/// one, by session id. Tool output isn't searched.
-pub fn search(threads: &[ThreadInfo], query: &str) -> Result<HashMap<String, String>> {
+/// one, by session id. Also returns what couldn't be read. Tool output isn't searched.
+pub fn search(threads: &[ThreadInfo], query: &str) -> (HashMap<String, String>, Vec<String>) {
     static TEXTS: Mutex<Option<HashMap<PathBuf, Text>>> = Mutex::new(None);
     let mut texts = TEXTS.lock().unwrap();
     let texts = texts.get_or_insert_default();
     let words = words(query);
     let mut found = HashMap::new();
+    let mut problems = Vec::new();
     for thread in threads {
         // OmO can list a thread whose file is gone.
         if !thread.file.exists() {
             continue;
         }
         let text = texts.entry(thread.file.clone()).or_default();
-        text.read_on(&thread.file)
-            .with_context(|| format!("cannot read {}", thread.file.display()))?;
+        if let Err(error) = text.read_on(&thread.file) {
+            problems.push(format!("cannot read {}: {error:#}", thread.file.display()));
+        }
         if let Some(line) = text.find(&words) {
             found.insert(thread.session_id.clone(), line);
         }
     }
-    Ok(found)
+    (found, problems)
 }
 
 pub fn words(query: &str) -> Vec<String> {
@@ -429,25 +491,29 @@ struct Text {
 
 impl Text {
     fn read_on(&mut self, path: &Path) -> Result<()> {
-        let Some(bytes) = new_lines(path, &mut self.read)? else {
-            *self = Self::default();
-            return self.read_on(path);
-        };
-        for line in bytes.split(|byte| *byte == b'\n') {
-            let start = start(line);
-            let message = start.starts_with(r#"{"type":"message"#)
-                && [r#""role":"user""#, r#""role":"assistant""#]
-                    .iter()
-                    .any(|role| start.contains(role));
-            if message && let Ok(entry) = serde_json::from_slice::<Value>(line) {
-                let text = transcript::text_of(&entry["message"]);
-                self.lowercase.push_str(&text.to_lowercase());
-                self.lowercase.push('\n');
-                self.text.push_str(&text);
-                self.text.push('\n');
-            }
+        let mut read = self.read;
+        let same = new_lines(path, &mut read, |line| self.add(line));
+        self.read = read;
+        if same? {
+            return Ok(());
         }
-        Ok(())
+        *self = Self::default();
+        self.read_on(path)
+    }
+
+    fn add(&mut self, line: &[u8]) {
+        let start = start(line);
+        let message = start.starts_with(r#"{"type":"message"#)
+            && [r#""role":"user""#, r#""role":"assistant""#]
+                .iter()
+                .any(|role| start.contains(role));
+        if message && let Ok(entry) = serde_json::from_slice::<Value>(line) {
+            let text = transcript::text_of(&entry["message"]);
+            self.lowercase.push_str(&text.to_lowercase());
+            self.lowercase.push('\n');
+            self.text.push_str(&text);
+            self.text.push('\n');
+        }
     }
 
     fn find(&self, words: &[String]) -> Option<String> {
@@ -496,9 +562,33 @@ pub fn preview(file: &Path) -> Result<Vec<Value>> {
     read_tail(file, PREVIEW_BYTES)
 }
 
-/// Every entry of a session file. This can take a moment for a long thread.
-pub fn entries(file: &Path) -> Result<Vec<Value>> {
-    read_tail(file, u64::MAX)
+/// The entries up to the one named `last`, as many as fit in `limit` bytes, and
+/// whether these reach back to the start of the file.
+pub fn older(file: &Path, last: &str, limit: usize) -> Result<(Vec<Value>, bool)> {
+    let id = format!(r#""id":"{last}""#);
+    let mut reader = BufReader::new(File::open(file)?);
+    let mut lines = VecDeque::new();
+    let (mut size, mut whole) = (0, true);
+    loop {
+        let mut line = Vec::new();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            // The id isn't where it is expected, so this takes the slow way.
+            return Ok((read_tail(file, u64::MAX)?, true));
+        }
+        let found = start(&line).contains(&id);
+        size += line.len();
+        lines.push_back(line);
+        while size > limit && lines.len() > 1 {
+            size -= lines.pop_front().map_or(0, |line| line.len());
+            whole = false;
+        }
+        if found {
+            let entries = lines
+                .iter()
+                .filter_map(|line| serde_json::from_slice(line).ok());
+            return Ok((entries.collect(), whole));
+        }
+    }
 }
 
 fn read_tail(file: &Path, limit: u64) -> Result<Vec<Value>> {
@@ -560,7 +650,7 @@ mod tests {
             fs::write(folder.join(format!("2026_{id}.jsonl")), content).unwrap();
         }
         let list = || {
-            let threads = sessions(&root, &HashSet::from(["c".to_string()])).unwrap();
+            let threads = sessions(&root, &HashSet::from(["c".to_string()]), &mut Vec::new());
             let listed = threads.into_iter();
             let listed = listed.map(|t| (t.session_id, t.title, t.project, t.active));
             listed.collect::<Vec<_>>()
@@ -579,6 +669,48 @@ mod tests {
             (unnamed, named),
             (vec![thread("Fix it")], vec![thread("Repair")])
         );
+    }
+
+    #[test]
+    fn unreadable_data_leaves_the_other_threads_in_the_list() {
+        let root = std::env::temp_dir().join(format!("vellkite-bad-{}", std::process::id()));
+        let folder = root.join("sessions/project");
+        // A folder in place of a file can't be read on any system.
+        fs::create_dir_all(folder.join("2026_bad.jsonl")).unwrap();
+        let source = concat!(
+            "{\"type\":\"session\",\"id\":\"a\",\"cwd\":\"/project\"}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Fix it\"}}\n"
+        );
+        fs::write(folder.join("2026_a.jsonl"), source).unwrap();
+        let notes = root.join("notes.json");
+        fs::write(&notes, "{").unwrap();
+        let app = Err(anyhow::anyhow!("no such column"));
+        let (threads, problems) = combine(app, &root.join("sessions"), &notes);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].title, "Fix it");
+        // Its real approval mode is unknown.
+        assert_eq!(threads[0].permission, Some("ask"));
+        assert_eq!(problems.len(), 3);
+    }
+
+    #[test]
+    fn reads_older_entries_in_parts() {
+        let file = std::env::temp_dir().join(format!("vellkite-older-{}", std::process::id()));
+        let line = |id: &str| format!("{{\"type\":\"message\",\"id\":\"{id}\"}}\n");
+        fs::write(&file, ["a", "b", "c", "d"].map(line).concat()).unwrap();
+        let read = |last: &str, limit: usize| {
+            let (entries, whole) = older(&file, last, limit).unwrap();
+            let ids = entries.iter().map(|entry| entry["id"].as_str().unwrap());
+            (ids.collect::<String>(), whole)
+        };
+        let size = line("a").len();
+        let parts = [read("c", 2 * size), read("a", 2 * size), read("c", 1)];
+        let missing = read("x", size);
+        fs::remove_file(&file).unwrap();
+        let expected = [("bc", false), ("a", true), ("c", false)];
+        assert_eq!(parts, expected.map(|(ids, whole)| (ids.into(), whole)));
+        assert_eq!(missing, ("abcd".into(), true));
     }
 
     #[test]
@@ -666,7 +798,9 @@ mod tests {
         );
         fs::write(&file, source).unwrap();
         let load = || {
-            let mut thread = sessions(&root, &HashSet::new()).unwrap().pop().unwrap();
+            let mut thread = sessions(&root, &HashSet::new(), &mut Vec::new())
+                .pop()
+                .unwrap();
             thread.apply_notes(&read_notes(&notes).unwrap()["a"], 0);
             thread
         };

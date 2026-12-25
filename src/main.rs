@@ -13,6 +13,7 @@ mod layout;
 mod menu;
 mod notify;
 mod picker;
+mod picture;
 #[cfg(windows)]
 mod pipe;
 mod prompts;
