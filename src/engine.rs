@@ -57,7 +57,13 @@ fn bundled_omo() -> Option<PathBuf> {
         let programs = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs");
         Some(programs.join(r"omo\resources\omo-runtime\win32-x64\omo.exe"))
     } else {
-        Some("/Applications/OmO.app/Contents/Resources/omo-runtime/darwin-arm64/omo".into())
+        let runtimes = Path::new("/Applications/OmO.app/Contents/Resources/omo-runtime");
+        let runtime = if cfg!(target_arch = "x86_64") {
+            "darwin-x64"
+        } else {
+            "darwin-arm64"
+        };
+        Some(runtimes.join(runtime).join("omo"))
     }
 }
 

@@ -12,7 +12,8 @@ app="${1:-/Applications}/$name.app"
 old="${1:-/Applications}/omo client.app"
 signing="$HOME/Library/Application Support/omo-client-gpui/signing"
 
-export PATH="$PATH:$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin"
+# Homebrew uses /opt/homebrew on Apple silicon and /usr/local on Intel.
+export PATH="$PATH:$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:/usr/local/opt/rustup/bin"
 built="target/release/$program"
 # An older build must not be installed if Cargo's settings put the new one elsewhere.
 rm -f "$built"

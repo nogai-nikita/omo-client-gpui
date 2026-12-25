@@ -15,7 +15,7 @@ You need Rust and an omo engine. Install the OmO desktop app in its usual locati
 | Platform | Build requirements |
 | --- | --- |
 | Windows x64 | Rust via `rustup` and [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++** |
-| macOS on Apple silicon | Rust via `rustup`. If you installed `rustup` with Homebrew, add `/opt/homebrew/opt/rustup/bin` to your `PATH`. |
+| macOS on Apple silicon or Intel | Rust via `rustup`. If you installed `rustup` with Homebrew, add `/opt/homebrew/opt/rustup/bin` (Apple silicon) or `/usr/local/opt/rustup/bin` (Intel) to your `PATH`. |
 
 > **Updating omo:** If Vellkite uses `omo` from your `PATH`, it shows **Check for omo updates** in the thread list. Selecting it runs `omo update`, which also updates the CLI you use in the terminal. Vellkite never updates omo by itself.
 
