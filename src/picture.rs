@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Image, IntoElement, ObjectFit, ParentElement as _,
-    Render, RenderImage, Styled as _, StyledImage as _, SvgRenderer, Task, Window, div, img,
-    prelude::FluentBuilder as _,
+    App, AppContext as _, Context, Entity, Image, InteractiveElement as _, IntoElement, ObjectFit,
+    ParentElement as _, Render, RenderImage, Styled as _, StyledImage as _, SvgRenderer, Task,
+    Window, base::TestSupportExt as _, div, img, prelude::FluentBuilder as _,
 };
 use image::{Frame, ImageBuffer, Rgba, imageops};
 
@@ -49,15 +49,22 @@ impl Picture {
 
 impl Render for Picture {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().map(|frame| match &self.decoded {
-            None => frame,
-            Some(Ok(image)) => frame.child(
-                img(image.clone())
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
-            ),
-            Some(Err(_)) => frame.child("Could not display image."),
-        })
+        div()
+            .relative()
+            .size_full()
+            .map(|frame| match &self.decoded {
+                None => frame,
+                // In the normal flow, the shape of a tall image would stretch it past the frame.
+                Some(Ok(image)) => frame.child(
+                    img(image.clone())
+                        .absolute()
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
+                        .id("picture")
+                        .test_support(),
+                ),
+                Some(Err(_)) => frame.child("Could not display image."),
+            })
     }
 }
 
@@ -81,15 +88,39 @@ fn decode(image: &Image, limit: Option<u32>, renderer: SvgRenderer) -> Result<Ar
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{ImageFormat, TestAppContext};
+    use gpui_kit::{ImageFormat, TestAppContext, px, size, test::TestWindowExt as _};
+
+    fn image(width: u32, height: u32) -> Arc<Image> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        ImageBuffer::from_pixel(width, height, Rgba([9_u8, 9, 9, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        Arc::new(Image::from_bytes(ImageFormat::Png, png.into_inner()))
+    }
+
+    struct Frame(Entity<Picture>);
+
+    impl Render for Frame {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(72.)).h(px(48.)).child(self.0.clone())
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_tall_image_stays_inside_its_frame(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|_, cx| Frame(Picture::new(image(100, 400), None, cx)));
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("picture").bounds().size, size(px(72.), px(48.)));
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn thumbnails_are_small_and_keep_their_shape(cx: &mut TestAppContext) {
-        let mut png = std::io::Cursor::new(Vec::new());
-        ImageBuffer::from_pixel(1024, 512, Rgba([9_u8, 9, 9, 255]))
-            .write_to(&mut png, image::ImageFormat::Png)
-            .unwrap();
-        let image = Arc::new(Image::from_bytes(ImageFormat::Png, png.into_inner()));
+        let image = image(1024, 512);
         let size = |limit, cx: &mut TestAppContext| {
             let picture = cx.update(|cx| Picture::new(image.clone(), limit, cx));
             cx.run_until_parked();
