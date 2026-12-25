@@ -202,6 +202,14 @@ impl From<Vec<Item>> for History {
     }
 }
 
+/// A message as you sent it.
+pub struct Sent {
+    pub text: String,
+    pub images: Vec<Arc<Image>>,
+    /// In milliseconds since 1970.
+    pub at: i64,
+}
+
 #[derive(Default)]
 pub struct Transcript {
     /// Where it says that the latest reply failed.
@@ -237,11 +245,32 @@ impl Transcript {
     }
 
     /// Shows a sent message right away instead of waiting for the engine.
-    pub fn push_sent(&mut self, text: String, images: Vec<Arc<Image>>) {
+    pub fn push_sent(&mut self, sent: &Sent) {
         self.failed = None;
-        self.unconfirmed.push_back(text.clone());
-        self.details.entry(self.items.len()).or_default().at = Some(Utc::now().timestamp_millis());
-        self.items.push(Item::User { text, images });
+        self.unconfirmed.push_back(sent.text.clone());
+        self.details.entry(self.items.len()).or_default().at = Some(sent.at);
+        self.items.push(Item::User {
+            text: sent.text.clone(),
+            images: sent.images.clone(),
+        });
+    }
+
+    /// Keeps only the messages that this thread doesn't have. Each stored message
+    /// stands for one sent message, so sending the same text twice counts twice.
+    pub fn retain_missing(&self, sent: &mut Vec<Sent>) {
+        let stored = self.items.iter().enumerate();
+        let mut stored: Vec<_> = stored
+            .filter_map(|(ix, item)| match item {
+                Item::User { text, .. } => Some((text, self.details.get(&ix)?.at?)),
+                _ => None,
+            })
+            .collect();
+        sent.retain(|sent| {
+            let found = stored
+                .iter()
+                .position(|(text, at)| **text == sent.text && *at >= sent.at);
+            found.map(|ix| stored.remove(ix)).is_none()
+        });
     }
 
     /// Forgets a sent message the engine refused, so a later echo is not matched to it.
@@ -765,13 +794,38 @@ mod tests {
     #[test]
     fn shows_a_sent_message_once() {
         let mut thread = Transcript::default();
-        thread.push_sent("hi".into(), Vec::new());
+        thread.push_sent(&Sent {
+            text: "hi".into(),
+            images: Vec::new(),
+            at: 1,
+        });
         let echo = json!({"type": "message_start", "message":
             {"role": "user", "content": [{"type": "text", "text": "hi"}]}});
         thread.apply(&echo);
         assert_eq!(thread.items(), [Item::user("hi")]);
         thread.apply(&echo);
         assert_eq!(thread.items().len(), 2);
+    }
+
+    #[test]
+    fn finds_sent_messages_that_are_not_stored() {
+        let entries = [("a", 5), ("b", 10)].map(|(id, at)| {
+            json!({"id": id, "parentId": if id == "b" { Some("a") } else { None }, "type": "message",
+                "message": {"role": "user", "timestamp": at,
+                    "content": [{"type": "text", "text": "yes"}]}})
+        });
+        let thread = Transcript::from_entries(&entries, None);
+        let mut sent: Vec<_> = [("yes", 9), ("yes", 9), ("no", 9)]
+            .map(|(text, at)| Sent {
+                text: text.into(),
+                images: Vec::new(),
+                at,
+            })
+            .into();
+        thread.retain_missing(&mut sent);
+        // The earlier "yes" is older than both, so it stands for neither.
+        let missing: Vec<_> = sent.iter().map(|sent| &*sent.text).collect();
+        assert_eq!(missing, ["yes", "no"]);
     }
 
     #[test]

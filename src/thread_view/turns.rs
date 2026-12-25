@@ -215,7 +215,11 @@ mod tests {
             view.update(cx, |this, cx| {
                 this.phase = Phase::Ready;
                 this.engine = Some(engine);
-                this.transcript.push_sent("original".into(), Vec::new());
+                this.transcript.push_sent(&Sent {
+                    text: "original".into(),
+                    images: Vec::new(),
+                    at: 1,
+                });
                 this.input
                     .update(cx, |input, cx| input.set_value("draft", window, cx));
                 this.reuse_message(0, false, window, cx);

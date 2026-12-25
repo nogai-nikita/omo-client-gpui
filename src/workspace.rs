@@ -88,6 +88,8 @@ pub fn bind_keys(cx: &mut App) {
 /// A line of the thread list.
 enum Row {
     Heading(String),
+    /// A new thread that you left before its first message was sent.
+    Draft(Entity<ThreadView>),
     /// A thread, and the text in it that was searched for.
     Thread(ThreadInfo, Option<String>),
     /// Shows or hides that many done threads.
@@ -96,6 +98,7 @@ enum Row {
 
 #[derive(Clone, PartialEq)]
 enum Target {
+    Draft(Entity<ThreadView>),
     Thread(String),
     Done,
 }
@@ -104,6 +107,7 @@ impl Row {
     fn matches_target(&self, target: &Target) -> bool {
         match (self, target) {
             (Self::Thread(thread, _), Target::Thread(id)) => thread.session_id == *id,
+            (Self::Draft(view), Target::Draft(target)) => view == target,
             (Self::Done(_), Target::Done) => true,
             _ => false,
         }
@@ -112,6 +116,7 @@ impl Row {
     fn target(&self) -> Option<Target> {
         match self {
             Self::Thread(thread, _) => Some(Target::Thread(thread.session_id.clone())),
+            Self::Draft(view) => Some(Target::Draft(view.clone())),
             Self::Done(_) => Some(Target::Done),
             Self::Heading(_) => None,
         }
@@ -145,6 +150,8 @@ pub struct Workspace {
     _clock: Task<()>,
     /// Every thread opened in this window by session id, so returning to one shows it at once.
     views: HashMap<String, Entity<ThreadView>>,
+    /// New threads that you left with an unsent message, latest first.
+    drafts: Vec<Entity<ThreadView>>,
     /// The selected thread's session id. None until a new thread has its first message.
     selected: Option<String>,
     current: Option<Entity<ThreadView>>,
@@ -202,6 +209,7 @@ impl Workspace {
                 }
             }),
             views: HashMap::new(),
+            drafts: Vec::new(),
             selected: None,
             current: None,
             _activation: cx.observe_window_activation(window, |this, window, cx| {
@@ -348,6 +356,7 @@ impl Workspace {
                     if this.current.as_ref() == Some(&view) {
                         this.selected = Some(session_id.clone());
                     }
+                    this.drafts.retain(|draft| *draft != view);
                     this.views.insert(session_id.clone(), view);
                     if let Err(error) = threads::mark_used(session_id) {
                         let text = format!("Could not save when the thread was used: {error:#}");
@@ -476,6 +485,10 @@ impl Workspace {
                 self.highlighted = None;
                 self.select(thread, window, cx);
             }
+            Some(Row::Draft(view)) => {
+                self.highlighted = None;
+                self.open_draft(view, window, cx);
+            }
             Some(Row::Done(_)) => {
                 self.show_done = !self.show_done;
                 cx.notify();
@@ -488,7 +501,13 @@ impl Workspace {
     fn rows(&self, cx: &App) -> Vec<Row> {
         let words = threads::words(&self.search.read(cx).value());
         if words.is_empty() {
-            return groups::rows(&self.threads, self.by_project, self.show_done);
+            let mut rows = Vec::new();
+            if !self.drafts.is_empty() {
+                rows.push(Row::Heading("Drafts".into()));
+                rows.extend(self.drafts.iter().cloned().map(Row::Draft));
+            }
+            rows.extend(groups::rows(&self.threads, self.by_project, self.show_done));
+            return rows;
         }
         let (named, others): (Vec<_>, Vec<_>) = self.threads.iter().partition(|thread| {
             let name = format!("{} {}", thread.title, thread.project).to_lowercase();
@@ -548,6 +567,21 @@ impl Workspace {
         .detach();
     }
 
+    fn open_draft(
+        &mut self,
+        view: Entity<ThreadView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The thread was started before it became a draft, so it knows how.
+        let Some(config) = view.read(cx).resume_config() else {
+            return;
+        };
+        self.drafts.retain(|draft| *draft != view);
+        self.selected = None;
+        self.show(view, config, window, cx);
+    }
+
     /// Replaces the shown thread and lets go of the previous one.
     fn show(
         &mut self,
@@ -557,6 +591,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Some(previous) = self.current.replace(view.clone()) {
+            // The list has no other way back to a thread without messages.
+            let listed = self.views.values().any(|view| *view == previous);
+            if !listed && previous.read(cx).has_draft(cx) {
+                self.drafts.insert(0, previous.clone());
+            }
             previous.update(cx, |previous, cx| previous.release(cx));
         }
         view.update(cx, |view, cx| {
@@ -648,6 +687,48 @@ impl Workspace {
             window,
             cx,
         );
+    }
+
+    fn render_draft(
+        &self,
+        view: &Entity<ThreadView>,
+        highlighted: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (title, folder) = view.read(cx).draft_label(cx);
+        let theme = cx.theme();
+        let (hover, ring) = (theme.muted, theme.ring);
+        let view = view.clone();
+        v_flex()
+            .id(("draft", view.entity_id()))
+            .role(Role::Button)
+            .aria_label(title.clone())
+            .w_full()
+            .h(rems(3.25))
+            .px_3()
+            .justify_center()
+            .gap_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
+            .hover(move |row| row.bg(hover))
+            .when(highlighted, |row| row.border_color(ring))
+            .cursor_pointer()
+            .child(div().w_full().text_sm().truncate().child(title))
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .truncate()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.muted_foreground)
+                    .child(folder),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.highlighted = None;
+                this.open_draft(view.clone(), window, cx);
+            }))
+            .into_any_element()
     }
 
     fn render_done(&self, count: usize, highlighted: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -1030,6 +1111,9 @@ impl Render for Workspace {
                                                     .child(text.to_uppercase()),
                                             )
                                             .into_any_element(),
+                                        Row::Draft(view) => {
+                                            this.render_draft(view, highlighted, cx)
+                                        }
                                         Row::Thread(thread, found) => this.render_row(
                                             thread.clone(),
                                             found.clone(),
@@ -1097,6 +1181,7 @@ mod tests {
                     Row::Heading(label) => label,
                     Row::Thread(thread, _) => thread.session_id,
                     Row::Done(count) => format!("Done {count}"),
+                    Row::Draft(_) => unreachable!("only the workspace adds drafts"),
                 })
                 .collect::<Vec<_>>()
         };
@@ -1180,6 +1265,66 @@ mod tests {
         view.update(cx, |view, _| {
             assert!(view.highlighted.is_none());
             assert_eq!(view.selected.as_deref(), Some("two"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn unsent_new_threads_stay_in_the_list(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let config = EngineConfig {
+            program: PathBuf::new(),
+            cwd: "/work/project".into(),
+            source: Source::New,
+            permission: None,
+        };
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let workspace = cx.new(|cx| {
+                let mut workspace = Workspace::new(None, window, cx);
+                workspace._refresh = Task::ready(());
+                workspace.threads = vec![thread("one")];
+                let listed = workspace.new_view(window, cx);
+                listed.update(cx, |view, cx| {
+                    drop(view.record(config.clone(), "", window, cx));
+                });
+                workspace.views.insert("one".into(), listed);
+                workspace
+            });
+            view = Some(workspace.clone());
+            Root::new(workspace, window, cx)
+        });
+        let view = view.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |this, cx| {
+                for text in ["", "Fix the build\nand test it"] {
+                    let new = this.new_view(window, cx);
+                    new.update(cx, |view, cx| {
+                        drop(view.record(config.clone(), text, window, cx));
+                    });
+                    this.show(new.clone(), config.clone(), window, cx);
+                    this.select(thread("one"), window, cx);
+                    // Only a thread with something in it is worth keeping.
+                    assert_eq!(this.drafts.len(), usize::from(!text.is_empty()));
+                    this.selected = None;
+                }
+                let rows = this.rows(cx);
+                let Row::Draft(draft) = &rows[1] else {
+                    panic!("the draft is not in the list");
+                };
+                let label = draft.read(cx).draft_label(cx);
+                assert_eq!(label, ("Fix the build".into(), "project".into()));
+                this.search
+                    .update(cx, |search, cx| search.focus(window, cx));
+            });
+            window.render_frame(cx);
+            window.press("down", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        view.update(cx, |view, cx| {
+            assert!(view.drafts.is_empty());
+            let current = view.current.as_ref().unwrap().read(cx);
+            assert_eq!(current.draft_label(cx).0, "Fix the build");
         });
     }
 

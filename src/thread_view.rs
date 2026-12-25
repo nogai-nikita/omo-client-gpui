@@ -48,7 +48,7 @@ use crate::{
     reveal::Reveal,
     subagents::{self, Subagent},
     threads, tools,
-    transcript::{Changed, Item, Task as Todo, TaskStatus, ToolStatus, Transcript},
+    transcript::{Changed, Item, Sent, Task as Todo, TaskStatus, ToolStatus, Transcript},
     usage::{self, Level, Usage},
 };
 
@@ -68,6 +68,8 @@ const READING_WIDTH: Pixels = px(1600.);
 /// Often enough to look continuous, because each bit also fades in.
 const REVEAL_INTERVAL: Duration = Duration::from_millis(30);
 
+const UNCERTAIN: &str = "The engine didn't confirm the last message. Check whether the agent got it before you send it again.";
+
 /// How often a thread that was left is checked for remaining work.
 const RELEASE_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -79,7 +81,7 @@ enum Request {
     SetModel,
     ThinkingLevels,
     SetThinking(String),
-    Prompt(String),
+    Prompt(Sent),
     Abort,
     Stats,
     Limits,
@@ -104,6 +106,14 @@ enum Phase {
     Opening,
     Ready,
     Stopped,
+}
+
+/// What the engine asks next after `/task-kill`.
+#[derive(Clone, Copy, PartialEq)]
+enum StopStep {
+    Select,
+    Confirm,
+    Answered,
 }
 
 #[derive(Clone)]
@@ -196,6 +206,8 @@ pub struct ThreadView {
     /// How to open the thread again.
     config: Option<EngineConfig>,
     requests: HashMap<String, Request>,
+    /// Messages that the engine hadn't accepted when the connection ended.
+    uncertain: Vec<Sent>,
     transcript: Transcript,
     rows: Vec<activity::Row>,
     open_groups: HashSet<usize>,
@@ -241,7 +253,7 @@ pub struct ThreadView {
     subagents: Vec<Subagent>,
     show_subagents: bool,
     /// The subagent to choose when the engine asks which one to stop.
-    stopping: Option<String>,
+    stopping: Option<(String, StopStep)>,
     goal: Option<Goal>,
     show_goal: bool,
     jobs: Vec<Job>,
@@ -338,6 +350,7 @@ impl ThreadView {
             provider: String::new(),
             config: None,
             requests: HashMap::new(),
+            uncertain: Vec::new(),
             transcript: Transcript::default(),
             rows: Vec::new(),
             open_groups: HashSet::new(),
@@ -685,15 +698,27 @@ impl ThreadView {
     }
 
     /// The answer if the engine asks which subagent to stop, and then whether to.
-    fn confirm_stop(&self, record: &Value) -> Option<Value> {
-        let id = self.stopping.as_ref()?;
-        let names = |text: &Value| text.as_str().is_some_and(|text| text.contains(id));
-        match record["method"].as_str()? {
-            "select" => {
+    /// Only the exact questions of `/task-kill` count, once each. You get to see any
+    /// other dialog, also one that names the same subagent.
+    fn confirm_stop(&mut self, record: &Value) -> Option<Value> {
+        let (id, step) = self.stopping.as_mut()?;
+        match (record["method"].as_str()?, *step) {
+            ("select", StopStep::Select) if record["title"] == "Cancel which task?" => {
+                // An option is the id or a title with the id, and then the status.
+                let named = format!("({id})");
                 let mut options = record["options"].as_array()?.iter();
-                Some(json!({"value": options.find(|option| names(option))?}))
+                let option = options.find(|option| {
+                    let task = option.as_str().and_then(|option| option.rsplit_once(' '));
+                    task.is_some_and(|(task, _)| task == *id || task.ends_with(&named))
+                })?;
+                *step = StopStep::Confirm;
+                Some(json!({"value": option}))
             }
-            "confirm" if names(&record["message"]) || names(&record["title"]) => {
+            ("confirm", StopStep::Confirm)
+                if record["title"] == "Cancel task"
+                    && record["message"] == format!("Cancel {id}?") =>
+            {
+                *step = StopStep::Answered;
                 Some(json!({"confirmed": true}))
             }
             _ => None,
@@ -701,7 +726,7 @@ impl ThreadView {
     }
 
     fn stop_subagent(&mut self, id: String, cx: &mut Context<Self>) {
-        self.stopping = Some(id);
+        self.stopping = Some((id, StopStep::Select));
         self.run_command("/task-kill", cx);
     }
 
@@ -752,6 +777,22 @@ impl ThreadView {
         });
     }
 
+    /// Runs without a process, with a draft. Returns what is sent to the engine.
+    #[cfg(test)]
+    pub fn record(
+        &mut self,
+        config: EngineConfig,
+        draft: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::sync::mpsc::Receiver<String> {
+        let (engine, sent) = Engine::recording();
+        self.config = Some(config);
+        self.opened(engine, false, cx);
+        self.insert_prompt(draft, window, cx);
+        sent
+    }
+
     pub fn session_id(&self) -> Option<&String> {
         self.session_id.as_ref()
     }
@@ -775,7 +816,14 @@ impl ThreadView {
         self._events = Task::ready(());
         self.busy = false;
         self.compacting = false;
-        self.requests.clear();
+        let requests = self.requests.drain();
+        self.uncertain
+            .extend(requests.filter_map(|(_, request)| match request {
+                Request::Prompt(sent) => Some(sent),
+                _ => None,
+            }));
+        self.uncertain.sort_by_key(|sent| sent.at);
+        self.stopping = None;
         self.dialogs.clear();
         self.jobs.clear();
         self.signing_in = None;
@@ -786,19 +834,73 @@ impl ThreadView {
     /// The engine closed the thread: it was idle for long, or omo was updated.
     fn reopen(&mut self, cx: &mut Context<Self>) {
         self.disconnect();
-        let Some(mut config) = self.config.clone().filter(|_| !self.releasing) else {
-            return;
-        };
+        if let Some(config) = self.resume_config().filter(|_| !self.releasing) {
+            self.start(config, cx);
+        }
+    }
+
+    /// How to open the thread again. A new thread without messages has no file yet,
+    /// but a copy does, and it must not be copied again.
+    pub fn resume_config(&self) -> Option<EngineConfig> {
+        let mut config = self.config.clone()?;
         if let (Some(file), Some(id)) = (self.file.clone(), self.session_id.clone())
-            && !self.unlisted
+            && (!self.unlisted || matches!(config.source, Source::Fork(_)) && file.exists())
         {
             config.source = Source::Session { file, id };
         }
-        self.start(config, cx);
+        Some(config)
+    }
+
+    /// Whether something here would be lost with this view.
+    pub fn has_draft(&self, cx: &App) -> bool {
+        !self.input.read(cx).value().trim().is_empty()
+            || !self.attachments.is_empty()
+            || self.reading_file.is_some()
+            || !self.uncertain.is_empty()
+            || self
+                .requests
+                .values()
+                .any(|request| matches!(request, Request::Prompt(_)))
+    }
+
+    /// The first line of the draft, and the name of its folder.
+    pub fn draft_label(&self, cx: &App) -> (String, String) {
+        let typed = self.input.read(cx).value();
+        let mut lines = typed
+            .lines()
+            .chain(self.transcript.last_sent())
+            .map(str::trim);
+        let title = lines.find(|line| !line.is_empty()).unwrap_or("Attachments");
+        let folder = self
+            .config
+            .as_ref()
+            .and_then(|config| config.cwd.file_name());
+        let folder = folder.unwrap_or_default().to_string_lossy();
+        (title.into(), folder.into())
+    }
+
+    /// Shows messages again that the engine may not have, so you can decide.
+    fn restore_uncertain(&mut self, cx: &mut Context<Self>) {
+        self.change(cx, |this| {
+            for sent in &this.uncertain {
+                this.transcript.push_sent(sent);
+            }
+            Vec::new()
+        });
+        self.warn_uncertain(cx);
+    }
+
+    fn warn_uncertain(&mut self, cx: &mut Context<Self>) {
+        let warned = matches!(self.transcript.items().last(),
+            Some(Item::Notice { text, .. }) if text == UNCERTAIN);
+        if !self.uncertain.is_empty() && !warned {
+            self.notice(UNCERTAIN, true, cx);
+        }
     }
 
     /// Replaces the thread. If everything is shown already, nothing moves.
     fn show(&mut self, transcript: Transcript, cx: &mut Context<Self>) {
+        transcript.retain_missing(&mut self.uncertain);
         if !self.transcript.contains(&transcript) {
             self.transcript = transcript;
             self.markdown.clear();
@@ -812,6 +914,7 @@ impl ThreadView {
                 scroller.reset(count, cx);
                 scroller.scroll_to_end(cx);
             });
+            self.restore_uncertain(cx);
             self.refresh_find(cx);
         } else {
             self.transcript.update_todos(transcript);
@@ -1091,11 +1194,16 @@ impl ThreadView {
                 .map(|image| attachments::encode(image))
                 .collect();
         }
-        self.request(command, Request::Prompt(text.clone()));
+        let sent = Sent {
+            text,
+            images,
+            at: chrono::Utc::now().timestamp_millis(),
+        };
         self.change(cx, |this| {
-            this.transcript.push_sent(text, images);
+            this.transcript.push_sent(&sent);
             Vec::new()
         });
+        self.request(command, Request::Prompt(sent));
         self.scroller
             .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
     }
@@ -1232,6 +1340,9 @@ impl ThreadView {
         if std::mem::take(&mut self.kept) {
             self.release_later(cx);
         }
+        if self.engine.is_none() {
+            self.warn_uncertain(cx);
+        }
     }
 
     fn receive_events(&mut self, batch: Vec<EngineEvent>, cx: &mut Context<Self>) {
@@ -1350,7 +1461,7 @@ impl ThreadView {
         };
         if record["success"] != true {
             let action = match request {
-                Request::Prompt(text) => {
+                Request::Prompt(Sent { text, .. }) => {
                     self.transcript.refuse_sent(&text);
                     let error = record["error"].as_str().unwrap_or_default();
                     if error.contains("is an interactive command") {
@@ -1423,6 +1534,7 @@ impl ThreadView {
             }
             Request::Prompt(_) => {
                 self.unlisted = false;
+                self.uncertain.clear();
                 self.events
                     .extend(self.session_id.clone().map(ThreadEvent::Used));
             }
@@ -2925,6 +3037,51 @@ mod tests {
         });
     }
 
+    #[gpui_kit::test]
+    fn unconfirmed_messages_survive_a_reconnect(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (engine, sent) = Engine::recording();
+        let mut view = None;
+        let _window = cx.add_window(|window, cx| {
+            let thread = cx.new(|cx| ThreadView::new(window, cx));
+            view = Some(thread.clone());
+            Root::new(thread, window, cx)
+        });
+        let user = |id: &str, text: &str, at: i64| {
+            json!({"id": id, "type": "message", "message": {"role": "user", "timestamp": at,
+                "content": [{"type": "text", "text": text}]}})
+        };
+        let warning = Item::Notice {
+            text: UNCERTAIN.into(),
+            error: true,
+        };
+        view.unwrap().update(cx, |view, cx| {
+            view.phase = Phase::Ready;
+            view.engine = Some(engine);
+            view.send("accepted".into(), Vec::new(), cx);
+            let request: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            let accepted = json!({"type": "response", "id": request["id"], "success": true});
+            view.receive(vec![EngineEvent::Record(accepted)], cx);
+            view.send("important".into(), Vec::new(), cx);
+            view.receive(vec![EngineEvent::Disconnected("gone".into())], cx);
+            assert_eq!(view.transcript.items().last(), Some(&warning));
+
+            // The engine never got it.
+            let first = user("a", "accepted", 1);
+            view.show_history(&json!({"entries": [first]}), cx);
+            let expected = [Item::user("accepted"), Item::user("important"), warning];
+            assert_eq!(view.transcript.items(), expected);
+            assert_eq!(view.rows.len(), 3);
+
+            // The engine got it after all.
+            let mut second = user("b", "important", i64::MAX);
+            second["parentId"] = json!("a");
+            view.show_history(&json!({"entries": [first, second]}), cx);
+            assert_eq!(view.transcript.items(), &expected[..2]);
+            assert!(view.uncertain.is_empty());
+        });
+    }
+
     /// Moves the cursor to the end of the text.
     const END: &str = if cfg!(target_os = "macos") {
         "cmd-down"
@@ -3111,6 +3268,20 @@ mod tests {
         act(&|window, cx| window.click(("stop-subagent", 0_usize), cx));
         assert_eq!(next()["message"], "/task-kill");
         act(&|_, cx| {
+            // These name the subagent, but don't ask whether to stop it.
+            for (id, method) in [("x", "select"), ("y", "confirm")] {
+                receive(
+                    json!({"type": "extension_ui_request", "id": id, "method": method,
+                        "title": "Run rm st_1?", "message": "Cancel st_1?",
+                        "options": ["Allow (st_1) once"]}),
+                    cx,
+                );
+            }
+            assert!(sent.try_recv().is_err());
+            view.update(cx, |view, _| {
+                assert_eq!(view.dialogs.len(), 2);
+                view.dialogs.clear();
+            });
             receive(
                 json!({"type": "extension_ui_request", "id": "k", "method": "select",
                 "title": "Cancel which task?", "options": ["Other (st_2)", "Look (st_1) running"]}),
@@ -3127,6 +3298,19 @@ mod tests {
             );
         });
         assert_eq!(next()["confirmed"], true);
+        act(&|_, cx| {
+            // The same question again is not the one you answered.
+            receive(
+                json!({"type": "extension_ui_request", "id": "m", "method": "confirm",
+                    "title": "Cancel task", "message": "Cancel st_1?"}),
+                cx,
+            );
+            assert!(sent.try_recv().is_err());
+            view.update(cx, |view, _| {
+                assert_eq!(view.dialogs.len(), 1);
+                view.dialogs.clear();
+            });
+        });
 
         act(&|_, cx| {
             let item = |id: &str| json!({"id": id, "label": id});

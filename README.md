@@ -67,6 +67,7 @@ The Graphite interface keeps the conversation in the center, threads on the left
 
 - **Search** matches titles, projects, and messages, including those in done threads. It skips tool output. Use ↑ and ↓ to highlight a result and Enter to open it. Escape clears the query; press it again to return to the composer.
 - **Find in messages** (the magnifying glass in the conversation header) searches this thread’s messages rather than the thread list. Use ↑ and ↓ to move between matches. Escape returns to the composer.
+- **Drafts** keeps new threads that you leave before sending the first message. Drafts are lost when you quit Vellkite.
 - **Group by project** with the folder button beside Search. The calendar button switches back to date groups. Pinned threads stay at the top.
 - Right-click a thread or select **…** to **Pin**, **Rename**, or mark it **Done**. **Reset title** restores the source title. Pins and custom titles are local to Vellkite.
 - To bring a done thread back, select **Reopen** or send it a message. Vellkite reads archived status from OmO, but marking a thread done in Vellkite doesn’t change it in OmO.
@@ -104,7 +105,7 @@ Select a **step count** to expand the activity between replies. Failed steps and
 
 Select a thumbnail to inspect an image. Use ← and → to browse, scroll to zoom, drag to pan, and press `0` to fit. The viewer also has **Copy** and **Save as…** controls. Press Escape to close it.
 
-Hover over your message to copy it, edit it as a new draft, or **Resend** it. These actions never rewrite the original conversation. Finish or clear an existing draft before editing another message. Hover over a reply or code block to copy it. If a reply fails, **Retry** continues without resending your message.
+Hover over your message to copy it, edit it as a new draft, or **Resend** it. These actions never rewrite the original conversation. Finish or clear an existing draft before editing another message. Hover over a reply or code block to copy it. If a reply fails, **Retry** continues without resending your message. If the connection ends before the engine confirms a message, Vellkite keeps the message visible and warns you instead of sending it again.
 
 ### Monitor a project
 
