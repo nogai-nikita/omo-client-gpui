@@ -26,6 +26,7 @@ use gpui_kit::{
         message_scroller::{MessageScroller, MessageScrollerState},
         switch::Switch,
         text::{TextView, TextViewState},
+        tooltip::Tooltip,
         v_flex,
     },
     div, img,
@@ -82,6 +83,8 @@ const RELEASE_INTERVAL: Duration = Duration::from_secs(5);
 /// What a pending command asked for, so its response can be handled.
 enum Request {
     State,
+    /// The state again, but only for the approval mode.
+    Approval,
     History,
     Models,
     SetModel,
@@ -257,6 +260,8 @@ pub struct ThreadView {
     /// How much the model thinks, and what else it can do.
     thinking: String,
     thinking_levels: Vec<String>,
+    /// What the agent may do without asking, in the engine's words. None if unknown.
+    approval: Option<String>,
     show_todos: bool,
     subagents: Vec<Subagent>,
     show_subagents: bool,
@@ -397,6 +402,7 @@ impl ThreadView {
             models: Vec::new(),
             thinking: String::new(),
             thinking_levels: Vec::new(),
+            approval: None,
             show_todos: false,
             subagents: Vec::new(),
             show_subagents: false,
@@ -776,11 +782,14 @@ impl ThreadView {
     /// of that, the engine closes the thread, so OmO can open it.
     pub fn release(&mut self, cx: &mut Context<Self>) {
         self.releasing = true;
-        if self.phase != Phase::Ready || !self.engine.as_ref().is_some_and(Engine::is_own) {
+        if self.phase != Phase::Ready || self.engine.is_none() {
             self.disconnect();
         } else if self.status().is_some() {
             // Closing the thread now would cancel an approval that waits for an answer.
             self.release_later(cx);
+        } else if !self.engine.as_ref().is_some_and(Engine::is_own) {
+            // OmO decides when its engine closes the thread.
+            self.disconnect();
         } else {
             self.request(json!({"type": "unload_session"}), Request::Unload);
         }
@@ -847,6 +856,7 @@ impl ThreadView {
             }));
         self.uncertain.sort_by_key(|sent| sent.at);
         self.stopping = None;
+        self.approval = None;
         self.dialogs.clear();
         self.jobs.clear();
         self.signing_in = None;
@@ -1441,6 +1451,12 @@ impl ThreadView {
                 let tasks = record["data"]["tasks"].as_array().into_iter().flatten();
                 subagents::update(&mut self.subagents, tasks);
             }
+            "extension_event" if record["name"] == "permission_preset_changed" => {
+                self.request_approval();
+            }
+            "entry_appended" if record["entry"]["customType"] == "permission_mode" => {
+                self.request_approval();
+            }
             "compaction_start" => self.compacting = true,
             "compaction_end" => self.finish_compaction(record),
             "session_parked" => self.closed = true,
@@ -1506,6 +1522,10 @@ impl ThreadView {
                 }
                 Request::Abort => "Could not stop",
                 Request::State => "Could not read the session state",
+                Request::Approval => {
+                    self.approval = None;
+                    "Could not read the approval mode"
+                }
                 Request::Models => "Could not list the models",
                 Request::SetModel => "Could not switch the model",
                 Request::ThinkingLevels => "Could not list the thinking levels",
@@ -1553,6 +1573,7 @@ impl ThreadView {
                 self.auto_compaction = data["autoCompactionEnabled"] != false;
                 self.show_model(&data["model"]);
                 self.show_thinking(&data["thinkingLevel"]);
+                self.show_approval(data);
                 self.file = data["sessionFile"]
                     .as_str()
                     .map(PathBuf::from)
@@ -1567,6 +1588,7 @@ impl ThreadView {
                 self.apply_auto_compaction();
                 self.read_goal();
             }
+            Request::Approval => self.show_approval(data),
             Request::Prompt(_) => {
                 self.unlisted = false;
                 self.uncertain.clear();
@@ -1633,6 +1655,19 @@ impl ThreadView {
         if let Some(level) = level.as_str() {
             self.thinking = level.into();
         }
+    }
+
+    fn request_approval(&mut self) {
+        self.request(json!({"type": "get_state"}), Request::Approval);
+    }
+
+    /// Older engines only name the mode that was asked for. The one that counts is null
+    /// if omo's settings are invalid.
+    fn show_approval(&mut self, state: &Value) {
+        let mode = state
+            .get("effectivePermissionPreset")
+            .unwrap_or(&state["permissionPreset"]);
+        self.approval = mode.as_str().map(str::to_string);
     }
 
     fn show_model(&mut self, model: &Value) {
@@ -1928,6 +1963,24 @@ impl ThreadView {
             window,
             cx,
         );
+    }
+
+    fn render_approval(&self, cx: &App) -> impl IntoElement + use<> {
+        let (label, meaning) = approval(self.approval.as_deref());
+        let color = match self.approval.as_deref() {
+            Some("full-access") | None => cx.theme().warning,
+            _ => cx.theme().muted_foreground,
+        };
+        div()
+            .id("approval")
+            .flex_none()
+            .px_1()
+            .text_sm()
+            .text_color(color)
+            .aria_label(format!("Approval mode: {label}. {meaning}"))
+            .tooltip(move |window, cx| Tooltip::new(meaning).build(window, cx))
+            .child(label)
+            .test_support()
     }
 
     /// The sign-in that runs, or the accounts that keep this thread's model from answering.
@@ -2621,6 +2674,41 @@ impl ThreadView {
     }
 }
 
+/// The name of an approval mode, and what the agent may do in it.
+fn approval(mode: Option<&str>) -> (SharedString, &'static str) {
+    let (label, meaning) = match mode {
+        Some("full-access") => (
+            "Full access",
+            "Runs commands and edits files without asking.",
+        ),
+        Some("workspace") => (
+            "Workspace",
+            "Runs commands and edits files without asking. Asks before it leaves the folder.",
+        ),
+        Some("accept-edits") => (
+            "Accept edits",
+            "Edits files without asking. Asks before it runs commands.",
+        ),
+        Some("read-only") => (
+            "Read only",
+            "Reads files without asking. Asks before edits and commands.",
+        ),
+        Some("ask") => ("Ask", "Asks before each action."),
+        Some("auto") => ("Auto", "The auto mode of omo."),
+        Some(other) => {
+            return (
+                other.to_string().into(),
+                "A mode that Vellkite doesn't know.",
+            );
+        }
+        None => (
+            "Approval unknown",
+            "The engine didn't name a valid approval mode. Check permissionPreset in omo's settings.",
+        ),
+    };
+    (label.into(), meaning)
+}
+
 fn missing() -> Item {
     Item::Notice {
         text: "Older messages are missing from the thread's file.".into(),
@@ -2927,6 +3015,9 @@ impl Render for ThreadView {
                                                 (self.thinking_levels.len() > 1)
                                                     .then(|| self.render_thinking(compact, cx)),
                                             )
+                                            .when(self.phase == Phase::Ready, |row| {
+                                                row.child(self.render_approval(cx))
+                                            })
                                             // The open panel shows it.
                                             .children(
                                                 (!open && !fit.tight)
@@ -3098,6 +3189,86 @@ mod tests {
             assert!(matches!(view.diffs.get(&2), Some(Preview::Ready(_, _))));
             assert!(!view.diffs.contains_key(&1));
         });
+    }
+
+    #[gpui_kit::test]
+    fn shows_the_approval_mode_that_counts(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (engine, sent) = Engine::recording();
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let thread = cx.new(|cx| ThreadView::new(window, cx));
+            view = Some(thread.clone());
+            Root::new(thread, window, cx)
+        });
+        let view = view.unwrap();
+        view.update(cx, |view, cx| {
+            view.phase = Phase::Ready;
+            view.engine = Some(engine);
+            let changed = json!({"type": "extension_event", "name": "permission_preset_changed"});
+            view.receive(vec![EngineEvent::Record(changed)], cx);
+        });
+        let request: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(request["type"], "get_state");
+        view.update(cx, |view, cx| {
+            let state =
+                json!({"permissionPreset": "full-access", "effectivePermissionPreset": "ask"});
+            let state =
+                json!({"type": "response", "id": request["id"], "success": true, "data": state});
+            view.receive(vec![EngineEvent::Record(state)], cx);
+            assert_eq!(view.approval.as_deref(), Some("ask"));
+            view.show_approval(
+                &json!({"permissionPreset": "x", "effectivePermissionPreset": null}),
+            );
+            assert_eq!(view.approval, None);
+            view.show_approval(&json!({"permissionPreset": "full-access"}));
+            assert_eq!(view.approval.as_deref(), Some("full-access"));
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("approval").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn follows_a_thread_in_omos_engine_until_its_work_ends(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (engine, sent) = Engine::recording_for_omo();
+        let mut view = None;
+        let _window = cx.add_window(|window, cx| {
+            let thread = cx.new(|cx| ThreadView::new(window, cx));
+            view = Some(thread.clone());
+            Root::new(thread, window, cx)
+        });
+        let view = view.unwrap();
+        let finished = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = finished.clone();
+        let _events = cx.update(|cx| {
+            cx.subscribe(&view, move |_, event, _| {
+                if matches!(event, ThreadEvent::Finished(_)) {
+                    seen.set(true);
+                }
+            })
+        });
+        view.update(cx, |view, cx| {
+            view.phase = Phase::Ready;
+            view.engine = Some(engine);
+            view.busy = true;
+            view.release(cx);
+            assert!(view.engine.is_some());
+            let settled = json!({"type": "agent_settled"});
+            view.receive(vec![EngineEvent::Record(settled)], cx);
+        });
+        cx.run_until_parked();
+        assert!(finished.get());
+        cx.executor().advance_clock(RELEASE_INTERVAL);
+        cx.run_until_parked();
+        view.update(cx, |view, _| assert!(view.engine.is_none()));
+        assert!(
+            sent.try_iter()
+                .all(|record| !record.contains("unload_session"))
+        );
     }
 
     #[gpui_kit::test]

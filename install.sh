@@ -13,7 +13,14 @@ old="${1:-/Applications}/omo client.app"
 signing="$HOME/Library/Application Support/omo-client-gpui/signing"
 
 export PATH="$PATH:$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin"
-cargo build --release --locked
+built="target/release/$program"
+# An older build must not be installed if Cargo's settings put the new one elsewhere.
+rm -f "$built"
+cargo build --release --locked --target-dir target
+if [ ! -f "$built" ]; then
+  echo "Cargo did not create $built. Check build.target in your Cargo settings." >&2
+  exit 1
+fi
 
 ours() {
   [ "$(plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist" 2>/dev/null)" = "$id" ]
@@ -65,7 +72,7 @@ fi
 new="target/$name.app"
 rm -rf "$new"
 mkdir -p "$new/Contents/MacOS" "$new/Contents/Resources"
-cp "target/release/$program" "$new/Contents/MacOS/"
+cp "$built" "$new/Contents/MacOS/"
 cp assets/AppIcon.icns "$new/Contents/Resources/"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 build=$(git rev-list --count HEAD 2>/dev/null || echo 1)

@@ -138,6 +138,19 @@ impl Engine {
         )
     }
 
+    /// The same, but as if OmO's engine runs the thread.
+    #[cfg(test)]
+    pub fn recording_for_omo() -> (Self, mpsc::Receiver<String>) {
+        let (engine, sent) = Self::recording();
+        (
+            Self {
+                own: false,
+                ..engine
+            },
+            sent,
+        )
+    }
+
     pub fn is_own(&self) -> bool {
         self.own
     }

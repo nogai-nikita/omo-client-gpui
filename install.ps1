@@ -13,11 +13,15 @@ $oldApp = Join-Path $oldFolder 'omo-client-gpui.exe'
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     $env:PATH += ";$HOME\.cargo\bin"
 }
+# An older build must not be installed if Cargo's settings put the new one elsewhere.
+$built = "target\release\$program.exe"
+if (Test-Path $built) { Remove-Item $built }
 # Cargo reports progress as errors, which would end the script if its output goes to a file.
 $ErrorActionPreference = 'Continue'
-cargo build --release --locked
+cargo build --release --locked --target-dir target
 $ErrorActionPreference = 'Stop'
 if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }
+if (-not (Test-Path $built)) { throw "Cargo did not create $built. Check build.target in your Cargo settings." }
 
 # Windows can't replace a program that is running. Threads keep working in the engine.
 $running = Get-Process $program, 'omo-client-gpui' -ErrorAction SilentlyContinue |
@@ -32,7 +36,7 @@ New-Item -ItemType Directory -Force $folder | Out-Null
 $deadline = (Get-Date).AddSeconds(10)
 while ($true) {
     try {
-        Copy-Item "target\release\$program.exe" $app -Force
+        Copy-Item $built $app -Force
         break
     } catch [IO.IOException] {
         if ((Get-Date) -gt $deadline) { throw }

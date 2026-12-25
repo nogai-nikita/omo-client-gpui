@@ -29,7 +29,7 @@ cargo run --release --locked
 
 Select an existing thread, or choose **New thread** and pick a project or folder. A new thread appears in the list after you send the first message.
 
-> **Check your approval mode before you start.** Threads from the OmO app keep the mode you chose there. Other threads use your omo settings. In `full-access` mode, the agent runs commands without asking.
+> **Check your approval mode before you start.** Threads from the OmO app keep the mode you chose there. Other threads use your omo settings. The mode in force appears below the message box. In **Full access** and **Workspace**, the agent runs commands without asking.
 
 ## Install and update
 
@@ -71,7 +71,7 @@ The Graphite interface keeps the conversation in the center, threads on the left
 - **Group by project** with the folder button beside Search. The calendar button switches back to date groups. Pinned threads stay at the top.
 - Right-click a thread or select **…** to **Pin**, **Rename**, or mark it **Done**. **Reset title** restores the source title. Pins and custom titles are local to Vellkite.
 - To bring a done thread back, select **Reopen** or send it a message. Vellkite reads archived status from OmO, but marking a thread done in Vellkite doesn’t change it in OmO.
-- **Notifications** tell you when another thread finishes or needs an answer. Select a notification to open the thread, or look for a bold title in the list. Notifications stop when you quit Vellkite.
+- **Notifications** tell you when a thread that was working when you left it finishes or needs an answer, also if OmO runs it. Select a notification to open the thread, or look for a bold title in the list. Notifications stop when you quit Vellkite.
 
 On macOS, allow notifications when prompted. When running from Cargo rather than the installed app, notifications may appear under **Script Editor** and won’t open the thread when clicked.
 
