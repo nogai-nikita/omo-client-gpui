@@ -81,7 +81,7 @@ fn main() -> Result<()> {
             gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| {
                     let mut workspace = Workspace::new(config, window, cx);
-                    workspace.update_omo(cx);
+                    workspace.offer_update();
                     workspace
                 })
             })

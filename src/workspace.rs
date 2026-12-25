@@ -149,6 +149,8 @@ pub struct Workspace {
     list_error: Option<SharedString>,
     /// News about omo or a problem with saving, and whether it is an error.
     notice: Option<(SharedString, bool)>,
+    /// Whether to offer an update of omo.
+    updatable: bool,
     _refresh: Task<()>,
     _clock: Task<()>,
     /// Threads opened in this window by session id, so returning to one shows it at once.
@@ -202,6 +204,7 @@ impl Workspace {
                 let text = format!("Could not read the panel's state: {error:#}");
                 (text.into(), true)
             }),
+            updatable: false,
             _refresh: Task::ready(()),
             _clock: cx.spawn(async move |this, cx| {
                 loop {
@@ -291,12 +294,15 @@ impl Workspace {
         self.apply_layout(layout, window, cx);
     }
 
-    /// Updates omo if the client runs on the one of the terminal.
-    pub fn update_omo(&mut self, cx: &mut Context<Self>) {
+    /// Offers to update omo if the client runs on the one of the terminal. That one
+    /// isn't only used here, so it changes only if you ask for it.
+    pub fn offer_update(&mut self) {
+        self.updatable = engine::updates_here(&engine::default_program());
+    }
+
+    fn update_omo(&mut self, cx: &mut Context<Self>) {
+        self.updatable = false;
         let program = engine::default_program();
-        if !engine::updates_here(&program) {
-            return;
-        }
         self.notice = Some(("Checking for omo updates…".into(), false));
         let updating = cx.background_spawn(async move { host::update(&program) });
         cx.spawn(async move |this, cx| {
@@ -304,7 +310,10 @@ impl Workspace {
             // Fails only if the window closed meanwhile.
             let _ = this.update(cx, |this, cx| {
                 this.notice = match updated {
-                    Ok(change) => change.map(|change| (change.into(), false)),
+                    Ok(change) => {
+                        let text = change.unwrap_or("omo is up to date.".into());
+                        Some((text.into(), false))
+                    }
                     Err(error) => Some((format!("Could not update omo: {error:#}").into(), true)),
                 };
                 cx.notify();
@@ -1118,6 +1127,16 @@ impl Render for Workspace {
                     .children(self.notice.clone().map(|(text, error)| {
                         let color = if error { danger } else { muted };
                         div().px_3().pb_2().text_xs().text_color(color).child(text)
+                    }))
+                    .children(self.updatable.then(|| {
+                        div().px_2().pb_2().child(
+                            Button::new("update-omo")
+                                .ghost()
+                                .small()
+                                .label("Check for omo updates")
+                                .tooltip("Updates the omo that your terminal uses")
+                                .on_click(cx.listener(|this, _, _, cx| this.update_omo(cx))),
+                        )
                     }))
                     .children(
                         nothing.map(|text| {

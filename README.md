@@ -17,7 +17,7 @@ You need Rust and an omo engine. Install the OmO desktop app in its usual locati
 | Windows x64 | Rust via `rustup` and [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++** |
 | macOS on Apple silicon | Rust via `rustup`. If you installed `rustup` with Homebrew, add `/opt/homebrew/opt/rustup/bin` to your `PATH`. |
 
-> **Before the first launch:** If Vellkite uses `omo` from your `PATH`, it runs `omo update` at startup. This can update the CLI you use in the terminal. To prevent that, [set `OMO_BIN` to an absolute executable path](#choose-an-engine).
+> **Updating omo:** If Vellkite uses `omo` from your `PATH`, it shows **Check for omo updates** in the thread list. Selecting it runs `omo update`, which also updates the CLI you use in the terminal. Vellkite never updates omo by itself.
 
 To try Vellkite without installing it, run these commands in PowerShell or a macOS terminal:
 
@@ -171,7 +171,7 @@ cargo run --release --locked
 OMO_BIN=omo cargo run --release --locked
 ```
 
-Replace `omo` with an absolute executable path to use a specific build. Vellkite doesn’t update that build or the engine bundled with OmO. When an update is available while work is running, Vellkite keeps the active engine until that work ends. If the selected engine lacks a thread’s previous model, Vellkite tells you when it switches models.
+Replace `omo` with an absolute executable path to use a specific build. Vellkite doesn’t offer updates for that build or the engine bundled with OmO. If omo is updated while work is running, Vellkite keeps the active engine until that work ends. If the selected engine lacks a thread’s previous model, Vellkite tells you when it switches models.
 
 ### Share threads with OmO
 
