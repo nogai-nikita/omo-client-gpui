@@ -13,13 +13,13 @@ use std::{
 use gpui_kit::{
     Anchor, AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, Focusable as _,
     FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, PathPromptOptions, Render, Role, ScrollStrategy, SharedString,
+    ParentElement as _, PathPromptOptions, PromptLevel, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification, Task,
     UniformListScrollHandle, Window, actions,
     assets::IconName,
     base::StyledExt as _,
     component::{
-        ActiveTheme as _, Sizable as _, TitleBar,
+        ActiveTheme as _, Disableable as _, Sizable as _, TitleBar,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp},
@@ -33,14 +33,14 @@ use gpui_kit::{
 };
 
 use crate::{
-    bundle,
-    engine::{self, EngineConfig, Source},
+    app_menu, bundle,
+    engine::{self, EngineConfig, Source, Updates},
     host,
     layout::{self, Layout, Side},
     menu::Menu,
     notify, theme,
     thread_view::{self, ThreadEvent, ThreadView},
-    threads::{self, ThreadInfo},
+    threads::{self, AutoTitle, ThreadInfo},
 };
 
 actions!(
@@ -55,7 +55,8 @@ actions!(
         FocusMode,
         ZoomIn,
         ZoomOut,
-        ZoomReset
+        ZoomReset,
+        CheckForUpdates
     ]
 );
 
@@ -149,8 +150,13 @@ pub struct Workspace {
     list_error: Option<SharedString>,
     /// News about omo or a problem with saving, and whether it is an error.
     notice: Option<(SharedString, bool)>,
-    /// Whether to offer an update of omo.
-    updatable: bool,
+    updates: Updates,
+    checking_updates: bool,
+    /// The OmO app is older than its latest release.
+    app_outdated: bool,
+    /// The threads that a model was asked to title, with their goals and how many
+    /// messages they had, so a failed request isn't repeated before the next message.
+    titled: HashSet<(String, Option<String>, usize)>,
     _refresh: Task<()>,
     _clock: Task<()>,
     /// Threads opened in this window by session id, so returning to one shows it at once.
@@ -204,7 +210,10 @@ impl Workspace {
                 let text = format!("Could not read the panel's state: {error:#}");
                 (text.into(), true)
             }),
-            updatable: false,
+            updates: Updates::Never,
+            checking_updates: false,
+            app_outdated: false,
+            titled: HashSet::new(),
             _refresh: Task::ready(()),
             _clock: cx.spawn(async move |this, cx| {
                 loop {
@@ -294,23 +303,53 @@ impl Workspace {
         self.apply_layout(layout, window, cx);
     }
 
-    /// Offers to update omo if the client runs on the one of the terminal. That one
-    /// isn't only used here, so it changes only if you ask for it.
+    /// Offers to update omo. It isn't only used here, so it changes only if you ask
+    /// for it.
     pub fn offer_update(&mut self) {
-        self.updatable = engine::updates_here(&engine::default_program());
+        self.updates = engine::updates(&engine::default_program());
     }
 
+    /// Updates the omo of the terminal. The OmO app updates itself, so this only looks
+    /// for a new version, and then opens the app.
     fn update_omo(&mut self, cx: &mut Context<Self>) {
-        self.updatable = false;
-        let program = engine::default_program();
+        if self.checking_updates {
+            return;
+        }
+        let app = match &self.updates {
+            Updates::App(app) => Some(app.clone()),
+            Updates::Terminal => None,
+            Updates::Never => {
+                let text = "OMO_BIN names the omo to use, so Vellkite doesn't update it.";
+                self.notice = Some((text.into(), false));
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(app) = app.as_ref().filter(|_| self.app_outdated) {
+            self.app_outdated = false;
+            self.notice = None;
+            cx.open_with_system(app);
+            cx.notify();
+            return;
+        }
+        self.checking_updates = true;
         self.notice = Some(("Checking for omo updates…".into(), false));
-        let updating = cx.background_spawn(async move { host::update(&program) });
+        let in_app = app.is_some();
+        let checking = cx.background_spawn(async move {
+            match app {
+                Some(app) => Ok(host::newer_app(&app)?
+                    .map(|version| format!("OmO {version} is available. Open OmO to update."))),
+                None => host::update(&engine::default_program()),
+            }
+        });
         cx.spawn(async move |this, cx| {
-            let updated = updating.await;
+            let checked: anyhow::Result<_> = checking.await;
             // Fails only if the window closed meanwhile.
             let _ = this.update(cx, |this, cx| {
-                this.notice = match updated {
+                this.checking_updates = false;
+                this.notice = match checked {
                     Ok(change) => {
+                        this.app_outdated = in_app && change.is_some();
                         let text = change.unwrap_or("omo is up to date.".into());
                         Some((text.into(), false))
                     }
@@ -321,6 +360,57 @@ impl Workspace {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Lets a model title the thread once it has a goal or a few messages.
+    fn title_thread(&mut self, view: &Entity<ThreadView>, cx: &mut Context<Self>) {
+        let view = view.read(cx);
+        let Some(id) = view.session_id().cloned() else {
+            return;
+        };
+        let goal = view.goal().map(str::to_string);
+        let wants = |thread: &&ThreadInfo| {
+            thread.session_id == id && thread.wants_title(view.sent_count(), goal.as_deref())
+        };
+        let Some(thread) = self.threads.iter().find(wants) else {
+            return;
+        };
+        let asked = (id.clone(), goal.clone(), view.sent_count());
+        if self.titled.contains(&asked) {
+            return;
+        }
+        let Some(request) = view.oneoff() else {
+            return;
+        };
+        let replaced = match &thread.auto_title {
+            Some(auto) => auto.replaced.clone(),
+            None => thread.title.clone(),
+        };
+        self.titled.insert(asked);
+        let writing = cx.background_spawn(async move {
+            let text = request.title(goal.as_deref())?;
+            anyhow::Ok(text.map(|text| AutoTitle {
+                text: Some(text),
+                replaced,
+                goal,
+            }))
+        });
+        cx.spawn(async move |this, cx| {
+            let written = writing.await;
+            // Fails only if the window closed meanwhile.
+            let _ = this.update(cx, |this, cx| {
+                let saved = written.and_then(|title| match title {
+                    Some(title) => threads::set_auto_title(&id, &title),
+                    None => Ok(()),
+                });
+                if let Err(error) = saved {
+                    let text = format!("Could not title the thread: {error:#}");
+                    this.notice = Some((text.into(), true));
+                }
+                this.refresh(cx);
+            });
+        })
+        .detach();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -368,18 +458,22 @@ impl Workspace {
                 ThreadEvent::Asks(question) => {
                     this.tell(&view, &format!("Needs an answer: {question}"), cx);
                 }
+                ThreadEvent::Problem(text) => {
+                    this.notice = Some((text.clone().into(), true));
+                }
                 ThreadEvent::Used(session_id) => {
                     if this.current.as_ref() == Some(&view) {
                         this.selected = Some(session_id.clone());
                     }
                     this.drafts.retain(|draft| *draft != view);
-                    this.keep_view(session_id.clone(), view);
+                    this.keep_view(session_id.clone(), view.clone());
                     if let Err(error) = threads::mark_used(session_id) {
                         let text = format!("Could not save when the thread was used: {error:#}");
                         this.notice = Some((text.into(), true));
                     }
                 }
             }
+            this.title_thread(&view, cx);
             this.refresh(cx);
         })
         .detach();
@@ -980,6 +1074,20 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ZoomIn, window, cx| this.zoom(1, window, cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, window, cx| this.zoom(-1, window, cx)))
             .on_action(cx.listener(|this, _: &ZoomReset, window, cx| this.zoom(0, window, cx)))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| {
+                // The result appears above the threads.
+                this.set_list(true, window, cx);
+                this.update_omo(cx);
+            }))
+            .on_action(|_: &app_menu::Close, window, _| window.remove_window())
+            .on_action(|_: &app_menu::Minimize, window, _| window.minimize_window())
+            .on_action(|_: &app_menu::Zoom, window, _| window.zoom_window())
+            .on_action(|_: &app_menu::FullScreen, window, _| window.toggle_fullscreen())
+            .on_action(|_: &app_menu::About, window, cx| {
+                let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+                // Nobody waits for the only answer.
+                drop(window.prompt(PromptLevel::Info, "Vellkite", Some(version), &["OK"], cx));
+            })
             .on_action(cx.listener(|this, _: &StopTurn, window, cx| {
                 let searching = this.search.read(cx).focus_handle(cx).is_focused(window);
                 if let Some(thread) = this.current.as_ref().filter(|_| !searching) {
@@ -1128,13 +1236,27 @@ impl Render for Workspace {
                         let color = if error { danger } else { muted };
                         div().px_3().pb_2().text_xs().text_color(color).child(text)
                     }))
-                    .children(self.updatable.then(|| {
+                    .children((self.updates != Updates::Never).then(|| {
+                        let (label, tooltip) = match self.updates {
+                            Updates::App(_) if self.app_outdated => {
+                                ("Open OmO to update", "The OmO app installs its own updates")
+                            }
+                            Updates::App(_) => (
+                                "Check for omo updates",
+                                "Looks for a new version of the OmO app",
+                            ),
+                            _ => (
+                                "Check for omo updates",
+                                "Updates the omo that your terminal uses",
+                            ),
+                        };
                         div().px_2().pb_2().child(
                             Button::new("update-omo")
                                 .ghost()
                                 .small()
-                                .label("Check for omo updates")
-                                .tooltip("Updates the omo that your terminal uses")
+                                .label(label)
+                                .tooltip(tooltip)
+                                .disabled(self.checking_updates)
                                 .on_click(cx.listener(|this, _, _, cx| this.update_omo(cx))),
                         )
                     }))
@@ -1221,6 +1343,7 @@ mod tests {
             done: false,
             pinned: false,
             renamed: false,
+            auto_title: None,
         }
     }
 

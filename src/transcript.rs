@@ -375,6 +375,37 @@ impl Transcript {
         })
     }
 
+    /// How many messages you sent.
+    pub fn sent_count(&self) -> usize {
+        let sent = |item: &&Item| matches!(item, Item::User { .. });
+        self.items.iter().filter(sent).count()
+    }
+
+    /// The latest messages and replies as text. Long ones only have their end, which
+    /// is where a reply asks something.
+    pub fn conversation(&self) -> String {
+        const MESSAGE: usize = 1500;
+        const TOTAL: usize = 6000;
+        let mut parts = Vec::new();
+        let mut size = 0;
+        for item in self.items.iter().rev() {
+            let (who, text) = match item {
+                Item::User { text, .. } => ("User", text),
+                Item::Assistant(text) => ("Agent", text),
+                _ => continue,
+            };
+            let skipped = text.chars().count().saturating_sub(MESSAGE);
+            let end: String = text.chars().skip(skipped).collect();
+            size += end.chars().count();
+            if size > TOTAL {
+                break;
+            }
+            parts.push(format!("{who}: {}", end.trim()));
+        }
+        parts.reverse();
+        parts.join("\n\n")
+    }
+
     /// The first line of the last reply.
     pub fn last_reply(&self) -> Option<&str> {
         let reply = self.items.iter().rev().find_map(|item| match item {

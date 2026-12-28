@@ -43,6 +43,7 @@ use crate::{
     folder::{self, Git},
     goal::{self, Goal},
     menu::Menu,
+    oneoff,
     picker::{self, Entry},
     picture::{self, Picture},
     prompts,
@@ -123,6 +124,7 @@ pub struct ThreadView {
     inspector: Option<inspector::Inspector>,
     find: Option<find::Find>,
     composer_layout: Option<ComposerLayout>,
+    placeholder: SharedString,
     rows: Vec<activity::Row>,
     open_groups: HashSet<usize>,
     scroller: Entity<MessageScrollerState>,
@@ -157,6 +159,9 @@ pub struct ThreadView {
     picked: usize,
     /// The text for which you closed the list of commands.
     unpicked: Option<String>,
+    /// What you may want to say next, shown in the empty message box.
+    proposal: Option<String>,
+    _proposing: Task<()>,
     picker_scroll: ScrollHandle,
     model_picker: Option<Entity<models::ModelPicker>>,
     thinking_menu: Menu,
@@ -222,6 +227,7 @@ impl ThreadView {
             inspector: None,
             find: None,
             composer_layout: None,
+            placeholder: SharedString::default(),
             rows: Vec::new(),
             open_groups: HashSet::new(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
@@ -252,6 +258,8 @@ impl ThreadView {
             show_goal: false,
             picked: 0,
             unpicked: None,
+            proposal: None,
+            _proposing: Task::ready(()),
             picker_scroll: ScrollHandle::new(),
             model_picker: None,
             thinking_menu: Menu::default(),
@@ -561,6 +569,72 @@ impl ThreadView {
 
     pub fn session_id(&self) -> Option<&String> {
         self.session.session_id.as_ref()
+    }
+
+    pub fn goal(&self) -> Option<&str> {
+        self.session.goal.as_ref().map(|goal| &*goal.objective)
+    }
+
+    pub fn sent_count(&self) -> usize {
+        self.session.transcript.sent_count()
+    }
+
+    /// Lets the thread's own model write about it. None while a turn runs, unless
+    /// there is a goal, which says enough.
+    pub fn oneoff(&self) -> Option<oneoff::Request> {
+        if self.session.busy && self.session.goal.is_none() {
+            return None;
+        }
+        Some(oneoff::Request {
+            program: self.session.config.as_ref()?.program.clone(),
+            provider: self.session.provider.clone(),
+            model: self.session.model_id.clone()?,
+            conversation: self.session.transcript.conversation(),
+        })
+    }
+
+    /// Finds out what you may want to say next, unless you are already writing.
+    fn propose(&mut self, cx: &mut Context<Self>) {
+        let waits = !self.releasing
+            && self.session.status().is_none()
+            && self.session.transcript.failed().is_none()
+            && !self.has_draft(cx);
+        let Some(request) = self.oneoff().filter(|_| waits) else {
+            return;
+        };
+        let asking = cx.background_spawn(async move { request.next_message() });
+        self._proposing = cx.spawn(async move |this, cx| {
+            let proposal = asking.await;
+            // Fails only if the window closed meanwhile.
+            let _ = this.update(cx, |this, cx| {
+                match proposal {
+                    Ok(proposal) => this.proposal = proposal,
+                    Err(error) => cx.emit(ThreadEvent::Problem(format!(
+                        "Could not suggest a message: {error:#}"
+                    ))),
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn drop_proposal(&mut self) {
+        self.proposal = None;
+        self._proposing = Task::ready(());
+    }
+
+    /// Puts the proposal in the empty message box. False if there is none.
+    fn accept_proposal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.input.read(cx).value().is_empty() {
+            return false;
+        }
+        let Some(text) = self.proposal.take() else {
+            return false;
+        };
+        self.input
+            .update(cx, |input, cx| input.insert(text, window, cx));
+        cx.notify();
+        true
     }
 
     /// The engine closed the thread: it was idle for long, or omo was updated.
@@ -908,6 +982,7 @@ impl ThreadView {
     }
 
     fn send(&mut self, text: String, images: Vec<Arc<Image>>, cx: &mut Context<Self>) {
+        self.drop_proposal();
         let mut command = json!({"type": "prompt", "message": text});
         if self.session.busy {
             command["streamingBehavior"] = json!("steer");
@@ -1057,6 +1132,12 @@ impl ThreadView {
         self.receive_events(events, cx);
         if self.session.engine.is_none() {
             self.disconnect();
+        }
+        let finished = |event: &ThreadEvent| matches!(event, ThreadEvent::Finished(_));
+        if self.session.busy {
+            self.drop_proposal();
+        } else if self.session.events.iter().any(finished) {
+            self.propose(cx);
         }
         for event in self.session.events.drain(..) {
             cx.emit(event);
@@ -2113,15 +2194,17 @@ impl Render for ThreadView {
             self.composer_layout = Some(fit);
             self.input.update(cx, |input, cx| {
                 input.set_auto_grow(1, fit.rows, cx);
-                input.set_placeholder(
-                    if fit.tight {
-                        "Message…"
-                    } else {
-                        "Message · $ skills · / commands"
-                    },
-                    window,
-                    cx,
-                );
+            });
+        }
+        let placeholder: SharedString = match &self.proposal {
+            Some(proposal) => format!("{proposal}  (Tab)").into(),
+            None if fit.tight => "Message…".into(),
+            None => "Message · $ skills · / commands".into(),
+        };
+        if self.placeholder != placeholder {
+            self.placeholder = placeholder.clone();
+            self.input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx);
             });
         }
         let mac_inset = cfg!(target_os = "macos") && !layout.list_open(width);
@@ -2278,7 +2361,9 @@ impl Render for ThreadView {
                                     }))
                                     .capture_action(cx.listener(
                                         |this, _: &IndentInline, window, cx| {
-                                            if this.pick(window, cx) {
+                                            if this.pick(window, cx)
+                                                || this.accept_proposal(window, cx)
+                                            {
                                                 cx.stop_propagation();
                                             }
                                         },
@@ -2475,6 +2560,45 @@ mod tests {
             let text = view.input.read(cx).value().to_string();
             assert!(text.contains("draft"));
             assert!(text.find("Cargo.toml").unwrap() < text.find("README.md").unwrap());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn tab_accepts_a_proposal_only_in_an_empty_box(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let thread = cx.new(|cx| ThreadView::new(window, cx));
+            view = Some(thread.clone());
+            Root::new(thread, window, cx)
+        });
+        let view = view.unwrap();
+        let mut press_tab = |typed: &str| {
+            cx.update_window(window.into(), |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.session.phase = Phase::Ready;
+                    view.proposal = Some("run the tests".into());
+                    view.input
+                        .update(cx, |input, cx| input.set_value(typed, window, cx));
+                    view.focus(window, cx);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                assert_eq!(view.read(cx).placeholder, "run the tests  (Tab)");
+                window.press("tab", cx);
+                view.read(cx).input.read(cx).value().to_string()
+            })
+            .unwrap()
+        };
+        assert_eq!(press_tab(""), "run the tests");
+        assert!(!press_tab("wait").contains("run the tests"));
+        let (engine, _sent) = Engine::recording();
+        view.update(cx, |view, cx| {
+            assert!(view.proposal.is_some());
+            view.session.engine = Some(engine);
+            let start = json!({"type": "agent_start"});
+            view.receive(vec![EngineEvent::Record(start)], cx);
+            assert!(view.session.busy && view.proposal.is_none());
         });
     }
 

@@ -37,14 +37,63 @@ pub struct ThreadInfo {
     pub done: bool,
     pub pinned: bool,
     pub renamed: bool,
+    pub auto_title: Option<Box<AutoTitle>>,
 }
 
+/// A title that a model wrote.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoTitle {
+    /// None if you reset it, or if the thread got another title in OmO or the terminal.
+    pub text: Option<String>,
+    /// The title from OmO or the session file at that time.
+    pub replaced: String,
+    /// The goal that the thread had.
+    pub goal: Option<String>,
+}
+
+/// How many messages it takes until a thread without a goal gets a title.
+const TITLE_AFTER: usize = 3;
+
 impl ThreadInfo {
+    /// Whether a model should write a title. One that you chose always stays.
+    pub fn wants_title(&self, messages: usize, goal: Option<&str>) -> bool {
+        if self.renamed {
+            return false;
+        }
+        match &self.auto_title {
+            None => goal.is_some() || messages >= TITLE_AFTER,
+            Some(auto) => auto.text.is_some() && goal.is_some() && goal != auto.goal.as_deref(),
+        }
+    }
+
+    /// Whether Vellkite shows another title than OmO or the terminal.
+    pub fn has_own_title(&self) -> bool {
+        self.renamed
+            || self
+                .auto_title
+                .as_ref()
+                .is_some_and(|auto| auto.text.is_some())
+    }
+
     /// Apply local preferences to a fresh title from OmO or the session file.
     fn apply_notes(&mut self, note: &Value, done_in_app: i64) {
         self.active = self.active.max(note["used"].as_i64().unwrap_or_default());
         self.done = is_done(self.active, done_in_app, note);
         self.pinned = note["pinned"] == true;
+        let auto = &note["autoTitle"];
+        if auto.is_object() {
+            let field = |key: &str| auto[key].as_str().map(str::to_string);
+            let replaced = field("replaced").unwrap_or_default();
+            let text = field("text").filter(|_| replaced == self.title);
+            if let Some(text) = &text {
+                self.title.clone_from(text);
+            }
+            self.auto_title = Some(Box::new(AutoTitle {
+                text,
+                replaced,
+                goal: field("goal"),
+            }));
+        }
         if let Some(title) = note["title"].as_str().filter(|s| !s.trim().is_empty()) {
             self.title = title.to_owned();
             self.renamed = true;
@@ -137,6 +186,7 @@ fn app_threads() -> Result<Vec<AppThread>> {
             done: false,
             pinned: false,
             renamed: false,
+            auto_title: None,
         };
         Ok((thread, row.get(7)?, row.get(8)?))
     })?;
@@ -265,9 +315,27 @@ pub fn set_pinned(session_id: &str, pinned: bool) -> Result<()> {
     note(&notes_file()?, session_id, "pinned", json!(pinned))
 }
 
-/// Resetting the title lets the next refresh pick up even a changed source title.
-pub fn set_title(session_id: &str, title: Option<&str>) -> Result<()> {
+pub fn set_title(session_id: &str, title: &str) -> Result<()> {
     note(&notes_file()?, session_id, "title", json!(title))
+}
+
+pub fn set_auto_title(session_id: &str, title: &AutoTitle) -> Result<()> {
+    note_auto_title(&notes_file()?, session_id, title)
+}
+
+fn note_auto_title(path: &Path, session_id: &str, title: &AutoTitle) -> Result<()> {
+    let value = json!({"text": title.text, "replaced": title.replaced, "goal": title.goal});
+    note(path, session_id, "autoTitle", value)
+}
+
+/// Lets the next refresh pick up even a changed source title, which then stays.
+pub fn reset_title(session_id: &str) -> Result<()> {
+    reset_title_in(&notes_file()?, session_id)
+}
+
+fn reset_title_in(path: &Path, session_id: &str) -> Result<()> {
+    note(path, session_id, "title", Value::Null)?;
+    note(path, session_id, "autoTitle", json!({"text": null}))
 }
 
 pub fn set_done(session_id: &str, done: bool) -> Result<()> {
@@ -437,6 +505,7 @@ fn sessions(folder: &Path, known: &HashSet<String>, problems: &mut Vec<String>) 
             done: false,
             pinned: false,
             renamed: false,
+            auto_title: None,
         });
     }
     threads
@@ -811,13 +880,63 @@ mod tests {
         assert!(custom.pinned && custom.renamed);
         assert_eq!(custom.title, "Personal");
         note(&notes, "a", "pinned", json!(false)).unwrap();
-        note(&notes, "a", "title", Value::Null).unwrap();
+        reset_title_in(&notes, "a").unwrap();
         let restored = load();
-        assert!(!restored.pinned && !restored.renamed);
+        assert!(!restored.pinned && !restored.has_own_title());
         assert_eq!(restored.title, "Original");
         assert_eq!(restored.active, 7);
-        assert_eq!(fs::read_to_string(file).unwrap(), source);
+        assert_eq!(fs::read_to_string(&file).unwrap(), source);
+        // A reset title stays, whatever happens in the thread.
+        assert!(!restored.wants_title(9, Some("Ship")));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_model_titles_a_thread_until_someone_else_does() {
+        let root = std::env::temp_dir().join(format!("vellkite-titles-{}", std::process::id()));
+        let notes = root.join("notes.json");
+        let load = |source: &str| {
+            let mut thread = ThreadInfo {
+                title: source.into(),
+                project: String::new(),
+                cwd: PathBuf::new(),
+                file: PathBuf::new(),
+                session_id: "a".into(),
+                permission: None,
+                active: 0,
+                done: false,
+                pinned: false,
+                renamed: false,
+                auto_title: None,
+            };
+            thread.apply_notes(&read_notes(&notes).unwrap()["a"], 0);
+            thread
+        };
+        let new = load("hi");
+        assert!(!new.wants_title(2, None));
+        assert!(new.wants_title(3, None) && new.wants_title(1, Some("Ship")));
+
+        let title = AutoTitle {
+            text: Some("Ship the app".into()),
+            replaced: "hi".into(),
+            goal: Some("Ship".into()),
+        };
+        note_auto_title(&notes, "a", &title).unwrap();
+        let titled = load("hi");
+        assert_eq!(titled.title, "Ship the app");
+        assert!(titled.has_own_title());
+        assert!(!titled.wants_title(9, None) && !titled.wants_title(9, Some("Ship")));
+        assert!(titled.wants_title(9, Some("Test")));
+
+        let renamed_in_omo = load("Release");
+        assert_eq!(renamed_in_omo.title, "Release");
+        assert!(!renamed_in_omo.wants_title(9, Some("Test")));
+
+        note(&notes, "a", "title", json!("Mine")).unwrap();
+        let renamed_here = load("hi");
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(renamed_here.title, "Mine");
+        assert!(!renamed_here.wants_title(9, Some("Test")));
     }
 
     #[test]

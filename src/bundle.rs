@@ -3,7 +3,7 @@
 use std::{
     env,
     ffi::{OsStr, OsString},
-    io::{self, Read},
+    io::{self, Read, Write as _},
     process::{Command, Output, Stdio},
     sync::{LazyLock, mpsc},
     thread,
@@ -48,13 +48,17 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
-/// Runs a command to its end, or stops it if that takes too long.
-pub fn output_within(mut command: Command, limit: Duration) -> io::Result<Output> {
+/// Runs a command with this input to its end, or stops it if that takes too long.
+pub fn output_within(mut command: Command, input: Vec<u8>, limit: Duration) -> io::Result<Output> {
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // Fails only if the command ends without reading it, and then its status counts.
+        thread::spawn(move || stdin.write_all(&input));
+    }
     let (stdout, stderr) = (read_all(child.stdout.take()), read_all(child.stderr.take()));
     let deadline = Instant::now() + limit;
     let late = || io::Error::new(io::ErrorKind::TimedOut, "it took too long");
@@ -153,14 +157,19 @@ mod tests {
             command.args(["-c", script]);
             command
         };
-        let done = output_within(shell("echo out; echo err >&2; exit 3"), Duration::MAX / 4);
+        let done = output_within(
+            shell("cat; echo err >&2; exit 3"),
+            b"out\n".into(),
+            Duration::MAX / 4,
+        );
         let done = done.unwrap();
         assert_eq!(
             (&*done.stdout, &*done.stderr),
             (&b"out\n"[..], &b"err\n"[..])
         );
         assert_eq!(done.status.code(), Some(3));
-        let late = output_within(shell("exec sleep 600"), Duration::ZERO).unwrap_err();
+        let late = output_within(shell("exec sleep 600"), Vec::new(), Duration::ZERO);
+        let late = late.unwrap_err();
         assert_eq!(late.kind(), io::ErrorKind::TimedOut);
     }
 

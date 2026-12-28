@@ -7,7 +7,7 @@ use std::{
     fs,
     io::{BufRead as _, BufReader, Write as _},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Command, Stdio},
     sync::Mutex,
     time::Duration,
 };
@@ -33,6 +33,10 @@ static INSTALL: Mutex<()> = Mutex::new(());
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const START_TIMEOUT: Duration = Duration::from_secs(60);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Where the OmO app for macOS looks for its updates.
+const APP_RELEASE: &str = "https://get.omo.dev/stable/latest-mac.yml";
 
 pub struct Connection {
     pub reader: BufReader<Socket>,
@@ -163,6 +167,41 @@ fn updated(output: &str) -> Option<String> {
     Some(format!("Updated omo from {before} to {after}"))
 }
 
+/// The newest version of the OmO app if the one at this path is older. This blocks.
+pub fn newer_app(app: &Path) -> Result<Option<String>> {
+    let mut installed = bundle::command("/usr/bin/plutil");
+    installed
+        .args(["-extract", "CFBundleShortVersionString", "raw"])
+        .arg(app.join("Contents/Info.plist"));
+    let mut release = bundle::command("/usr/bin/curl");
+    release.args(["-fsSL", APP_RELEASE]);
+    newer(&checked(release)?, &checked(installed)?)
+}
+
+fn checked(command: Command) -> Result<String> {
+    let output = bundle::output_within(command, Vec::new(), CHECK_TIMEOUT)?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{}", stderr.trim());
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The version that a release names as `version: '1.2.3'`, if it is newer.
+fn newer(release: &str, installed: &str) -> Result<Option<String>> {
+    let numbers = |version: &str| -> Result<Vec<u64>> {
+        let parts = version.split('.').map(str::parse);
+        parts
+            .collect::<Result<_, _>>()
+            .with_context(|| format!("unknown version {version}"))
+    };
+    let latest = release
+        .lines()
+        .find_map(|line| line.strip_prefix("version:"))
+        .context("the release has no version")?;
+    let latest = latest.trim().trim_matches(['\'', '"']);
+    let is_newer = numbers(latest)? > numbers(installed.trim())?;
+    Ok(is_newer.then(|| latest.into()))
+}
+
 /// Connects to this app's host if it has to keep running as it is. A host of a new
 /// version takes over the threads, but that ends their background commands and
 /// questions, so it has to wait for them.
@@ -219,7 +258,7 @@ fn start_host(dir: &Path, socket: &Path, program: &Path) -> Result<()> {
         .args(["host", "ensure", "--socket"])
         .arg(socket)
         .current_dir(dir);
-    let output = bundle::output_within(command, START_TIMEOUT)
+    let output = bundle::output_within(command, Vec::new(), START_TIMEOUT)
         .with_context(|| format!("could not start {}. Is omo installed?", program.display()))?;
     if output.status.success() {
         return Ok(());
@@ -387,6 +426,15 @@ mod tests {
             updated("omo 5.1.2 is up to date (omo-ai@latest is 5.1.2)"),
             None
         );
+    }
+
+    #[test]
+    fn compares_versions_by_number() {
+        let release = "version: '0.0.100'\nfiles:\n";
+        assert_eq!(newer(release, "0.0.87\n").unwrap(), Some("0.0.100".into()));
+        assert_eq!(newer(release, "0.0.100").unwrap(), None);
+        assert_eq!(newer(release, "0.1.0").unwrap(), None);
+        assert!(newer("<html>", "0.0.87").is_err());
     }
 
     #[test]

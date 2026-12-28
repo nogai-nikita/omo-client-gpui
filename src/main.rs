@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod accounts;
+mod app_menu;
 mod attachments;
 mod background;
 mod bundle;
@@ -12,6 +13,7 @@ mod host;
 mod layout;
 mod menu;
 mod notify;
+mod oneoff;
 mod picker;
 mod picture;
 #[cfg(windows)]
@@ -60,6 +62,9 @@ fn main() -> Result<()> {
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([KeyBinding::new(bundle::shortcut!("q"), Quit, None)]);
             workspace::bind_keys(cx);
+            if cfg!(target_os = "macos") {
+                app_menu::show(cx);
+            }
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();

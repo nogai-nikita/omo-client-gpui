@@ -12,7 +12,7 @@ pub(super) fn builder(
     let workspace = cx.entity();
     let id = thread.session_id.clone();
     let title = thread.title.clone();
-    let (pinned, renamed, done) = (thread.pinned, thread.renamed, thread.done);
+    let (pinned, renamed, done) = (thread.pinned, thread.has_own_title(), thread.done);
     move |menu, _, _| {
         let pin = {
             let (workspace, id) = (workspace.clone(), id.clone());
@@ -35,7 +35,7 @@ pub(super) fn builder(
             let (workspace, id) = (workspace.clone(), id.clone());
             menu.item(PopupMenuItem::new("Reset title").on_click(move |_, _, cx| {
                 workspace.update(cx, |this, cx| {
-                    this.saved_note(threads::set_title(&id, None), cx);
+                    this.saved_note(threads::reset_title(&id), cx);
                 });
             }))
         });
@@ -82,7 +82,7 @@ fn rename_dialog(
                     return false;
                 }
                 workspace.update(cx, |this, cx| {
-                    this.saved_note(threads::set_title(&id, Some(title)), cx);
+                    this.saved_note(threads::set_title(&id, title), cx);
                 });
                 true
             })

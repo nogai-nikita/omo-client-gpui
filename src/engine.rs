@@ -15,6 +15,20 @@ use crate::host;
 /// The `omo` of the terminal, found on PATH.
 const TERMINAL_OMO: &str = "omo";
 
+/// The OmO app on macOS.
+const OMO_APP: &str = "/Applications/OmO.app";
+
+/// How the omo that runs the threads gets updates.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Updates {
+    /// With `omo update`.
+    Terminal,
+    /// Together with the OmO app at this path, which installs its own updates.
+    App(PathBuf),
+    /// Not from here.
+    Never,
+}
+
 #[derive(Clone)]
 pub enum Source {
     New,
@@ -57,7 +71,7 @@ fn bundled_omo() -> Option<PathBuf> {
         let programs = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs");
         Some(programs.join(r"omo\resources\omo-runtime\win32-x64\omo.exe"))
     } else {
-        let runtimes = Path::new("/Applications/OmO.app/Contents/Resources/omo-runtime");
+        let runtimes = Path::new(OMO_APP).join("Contents/Resources/omo-runtime");
         let runtime = if cfg!(target_arch = "x86_64") {
             "darwin-x64"
         } else {
@@ -78,9 +92,15 @@ pub fn default_program() -> PathBuf {
         .unwrap_or(TERMINAL_OMO.into())
 }
 
-/// The OmO app updates its own engine, and a path in `OMO_BIN` names a certain one.
-pub fn updates_here(program: &Path) -> bool {
-    program == Path::new(TERMINAL_OMO)
+/// Any other path in `OMO_BIN` names a certain omo, which has to stay as it is.
+pub fn updates(program: &Path) -> Updates {
+    if program == Path::new(TERMINAL_OMO) {
+        Updates::Terminal
+    } else if program.starts_with(OMO_APP) {
+        Updates::App(OMO_APP.into())
+    } else {
+        Updates::Never
+    }
 }
 
 impl Engine {

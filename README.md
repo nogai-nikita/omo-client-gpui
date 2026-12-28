@@ -17,7 +17,7 @@ You need Rust and an omo engine. Install the OmO desktop app in its usual locati
 | Windows x64 | Rust via `rustup` and [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++** |
 | macOS on Apple silicon or Intel | Rust via `rustup`. If you installed `rustup` with Homebrew, add `/opt/homebrew/opt/rustup/bin` (Apple silicon) or `/usr/local/opt/rustup/bin` (Intel) to your `PATH`. |
 
-> **Updating omo:** If Vellkite uses `omo` from your `PATH`, it shows **Check for omo updates** in the thread list. Selecting it runs `omo update`, which also updates the CLI you use in the terminal. Vellkite never updates omo by itself.
+> **Updating omo:** Select **Check for omo updates** in the thread list. If Vellkite uses `omo` from your `PATH`, this runs `omo update`, which also updates the CLI you use in the terminal. If Vellkite uses the engine of the OmO app on macOS, this looks for a new version of the app, and **Open OmO to update** opens the app so it can install the version. Vellkite never updates omo by itself.
 
 To try Vellkite without installing it, run these commands in PowerShell or a macOS terminal:
 
@@ -70,6 +70,7 @@ The Graphite interface keeps the conversation in the center, threads on the left
 - **Drafts** keeps new threads that you leave before sending the first message. Drafts are lost when you quit Vellkite.
 - **Group by project** with the folder button beside Search. The calendar button switches back to date groups. Pinned threads stay at the top.
 - Right-click a thread or select **…** to **Pin**, **Rename**, or mark it **Done**. **Reset title** restores the source title. Pins and custom titles are local to Vellkite.
+- **Automatic titles** replace the first message as the title after your third message, or as soon as the thread has a goal. A new goal brings a new title. Titles that you choose stay, and after **Reset title** the thread keeps its source title. Automatic titles are local to Vellkite too.
 - To bring a done thread back, select **Reopen** or send it a message. Vellkite reads archived status from OmO, but marking a thread done in Vellkite doesn’t change it in OmO.
 - **Notifications** tell you when a thread that was working when you left it finishes or needs an answer, also if OmO runs it. Select a notification to open the thread, or look for a bold title in the list. Notifications stop when you quit Vellkite.
 
@@ -89,6 +90,10 @@ Open the model picker to search by model or provider. Star a model to keep it in
 Images can total up to **11 MiB per message** across PNG, JPEG, GIF, and WebP files. For other files and folders, Vellkite inserts a local path for the agent to read. You can keep typing while files load. **Cancel** stops pending reads and keeps completed attachments.
 
 Type `$` to choose a skill or `/` at the start of a message to choose a command. Press Tab or Enter to accept a suggestion.
+
+When the agent finishes, the empty message box proposes what you may want to say next. Press Tab to use the proposal, or type your own message.
+
+> **Usage:** Each proposal and automatic title is a short extra request to the thread’s model, with up to 6,000 characters from the end of the conversation. These requests count toward your usage.
 
 | Example | Action |
 | --- | --- |
@@ -144,6 +149,8 @@ To move the window, drag the conversation header or an empty area at the top of 
 | Reset text size to 18 px | `Ctrl+0` | `⌘0` |
 | Quit | `Ctrl+Q` | `⌘Q` |
 
+On macOS, the menu bar lists these actions too.
+
 In the composer, **Enter** sends, **Shift+Enter** inserts a line break, and **↑** recalls your last message when the box is empty. **Escape** dismisses an open menu or suggestion list; in the composer it can also stop the current turn. On a focused activity group or step, **Space** or **Enter** toggles details.
 
 ## Engine and sessions
@@ -171,7 +178,7 @@ cargo run --release --locked
 OMO_BIN=omo cargo run --release --locked
 ```
 
-Replace `omo` with an absolute executable path to use a specific build. Vellkite doesn’t offer updates for that build or the engine bundled with OmO. If omo is updated while work is running, Vellkite keeps the active engine until that work ends. If the selected engine lacks a thread’s previous model, Vellkite tells you when it switches models.
+Replace `omo` with an absolute executable path to use a specific build. Vellkite doesn’t offer updates for that build, or for the engine bundled with OmO on Windows. If omo is updated while work is running, Vellkite keeps the active engine until that work ends. If the selected engine lacks a thread’s previous model, Vellkite tells you when it switches models.
 
 ### Share threads with OmO
 

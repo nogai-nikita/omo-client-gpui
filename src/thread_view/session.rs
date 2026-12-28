@@ -88,6 +88,8 @@ pub enum ThreadEvent {
     Finished(String),
     /// The agent needs an answer or approval.
     Asks(String),
+    /// Something went wrong that doesn't belong in the thread.
+    Problem(String),
 }
 
 /// The thread as far as the engine and its files know it.
@@ -262,7 +264,11 @@ impl Session {
             return;
         };
         match goal::read(file, id) {
-            Ok(goal) => self.goal = goal,
+            Ok(goal) if goal != self.goal => {
+                self.goal = goal;
+                self.events.push(ThreadEvent::Changed);
+            }
+            Ok(_) => {}
             Err(error) => self
                 .transcript
                 .push_notice(format!("Could not read the goal: {error:#}"), true),
