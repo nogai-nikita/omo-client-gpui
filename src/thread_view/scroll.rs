@@ -187,6 +187,7 @@ impl Scroll {
     pub fn follow(&mut self) {
         self.following = true;
         self.passed = None;
+        self.fresh = None;
         self.goal = None;
     }
 
@@ -227,7 +228,7 @@ impl Scroll {
     fn reset(&mut self, rows: usize) {
         self.list.reset(rows);
         self.follow();
-        (self.fresh, self.unread, self.line) = (None, None, None);
+        (self.unread, self.line) = (None, None);
     }
 }
 
@@ -575,7 +576,7 @@ impl ThreadView {
             |row: usize| shown(row).is_some_and(|row| row.bottom() <= bounds.bottom() + px(1.));
         let at_end = self.rows.len().checked_sub(1).is_none_or(ends);
         if self.scroll.moves.way.take() == Some(Way::Down) && at_end {
-            self.scroll.following = true;
+            self.scroll.follow();
             self.scroll.passed = last_reply(&self.session.transcript);
         }
 

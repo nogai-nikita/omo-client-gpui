@@ -652,6 +652,59 @@ fn a_new_task_returns_to_live_work(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_reply_you_went_past_does_not_come_back(cx: &mut TestAppContext) {
+    let returns: [Event; 2] = [
+        ("scroll down", |rig| rig.wheel(-9000.)),
+        ("button", |rig| {
+            rig.window(|window, cx| window.click("jump", cx))
+        }),
+    ];
+    let before: [Event; 2] = [
+        ("reply", |rig| rig.end_reply("stop")),
+        ("reply and a step", |rig| {
+            rig.end_reply("toolUse");
+            rig.run_tool("t");
+        }),
+    ];
+    let after: [Event; 3] = [
+        ("nothing", |_| {}),
+        ("a step", |rig| rig.run_tool("u")),
+        ("your next message", |rig| {
+            rig.receive(json!({"type": "agent_settled"}));
+            rig.update(|view, cx| view.send("next".into(), Vec::new(), cx));
+        }),
+    ];
+    let mut failures = Vec::new();
+    for (first, start) in before {
+        for (how, go) in returns {
+            for (what, event) in after {
+                let mut rig = Rig::new(cx);
+                rig.open([answer("a", 10)]);
+                rig.ask();
+                for n in 0..12 {
+                    rig.say(&prose("long", n * 5..n * 5 + 5));
+                    rig.frames(4);
+                }
+                start(&mut rig);
+                rig.settle();
+                go(&mut rig);
+                let mut frames = rig.frames(5);
+                event(&mut rig);
+                frames.extend(rig.frames(10));
+                let lost = |frame: &Vec<Line>| top_of(frame, "long-059").is_none();
+                if let Some(n) = frames.iter().position(lost) {
+                    failures.push(format!(
+                        "{first}, {how}, {what}: frame {n} starts with {:?}",
+                        frames[n].first()
+                    ));
+                }
+            }
+        }
+    }
+    report(failures);
+}
+
+#[gpui_kit::test]
 fn a_thread_opens_where_reading_starts(cx: &mut TestAppContext) {
     let mut failures = Vec::new();
     let mut check = |what: &str, busy: bool, messages: Vec<Value>, word: &str, most: f32| {
