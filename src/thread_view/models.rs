@@ -447,7 +447,7 @@ mod tests {
             window.hover(("model-choice", 0_usize), cx);
             let mut samples = Vec::new();
             for i in 1..=40_usize {
-                let start = Instant::now();
+                let start = std::time::Instant::now();
                 window.hover(("model-choice", i % 4), cx);
                 samples.push(start.elapsed());
             }

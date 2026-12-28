@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::Result;
@@ -23,9 +23,8 @@ use gpui_kit::{
         h_flex,
         input::{Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenuItem},
-        message_scroller::{MessageScroller, MessageScrollerState},
         switch::Switch,
-        text::{TextView, TextViewState},
+        text::{CaretAffinity, TextView, TextViewState},
         tooltip::Tooltip,
         v_flex,
     },
@@ -59,10 +58,14 @@ mod find;
 mod inspector;
 mod models;
 mod panel;
+mod scroll;
+#[cfg(test)]
+mod scroll_tests;
 mod session;
 mod turns;
 
 pub use panel::window_bar;
+pub use scroll::Place;
 pub use session::ThreadEvent;
 use session::{Dialog, Model, Phase, Question, Request, Session, StopStep};
 
@@ -127,7 +130,7 @@ pub struct ThreadView {
     placeholder: SharedString,
     rows: Vec<activity::Row>,
     open_groups: HashSet<usize>,
-    scroller: Entity<MessageScrollerState>,
+    scroll: scroll::Scroll,
     /// Parsed Markdown, created when a reply first scrolls into view.
     markdown: HashMap<usize, Entity<TextViewState>>,
     /// Live replies that are not fully shown yet.
@@ -183,8 +186,7 @@ impl ThreadView {
 
     pub fn layout_changed(&mut self, cx: &mut Context<Self>) {
         self.peeking = false;
-        self.scroller
-            .update(cx, |scroller, cx| scroller.remeasure(cx));
+        self.scroll.remeasure_all();
         cx.notify();
     }
 
@@ -230,7 +232,7 @@ impl ThreadView {
             placeholder: SharedString::default(),
             rows: Vec::new(),
             open_groups: HashSet::new(),
-            scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
+            scroll: scroll::Scroll::new(cx),
             markdown: HashMap::new(),
             reveals: HashMap::new(),
             revealing: false,
@@ -700,23 +702,28 @@ impl ThreadView {
     }
 
     /// Replaces the thread. If everything is shown already, nothing moves.
-    fn show(&mut self, transcript: Transcript, cx: &mut Context<Self>) {
+    fn show(&mut self, mut transcript: Transcript, cx: &mut Context<Self>) {
         transcript.retain_missing(&mut self.session.uncertain);
         if !self.session.transcript.contains(&transcript) {
+            let kept = transcript.continue_from(std::mem::take(&mut self.session.transcript));
             self.session.transcript = transcript;
-            self.markdown.clear();
-            self.reveals.clear();
-            self.expanded.clear();
-            self.diffs.clear();
-            self.open_groups.clear();
-            self.rows = activity::rows(self.session.transcript.items(), &self.open_groups);
-            let count = self.rows.len();
-            self.scroller.update(cx, |scroller, cx| {
-                scroller.reset(count, cx);
-                scroller.scroll_to_end(cx);
-            });
-            self.restore_uncertain(cx);
-            self.refresh_find(cx);
+            self.markdown.retain(|ix, _| *ix < kept);
+            self.reveals.retain(|ix, _| *ix < kept);
+            self.expanded.retain(|ix| *ix < kept);
+            self.diffs.retain(|ix, _| *ix < kept);
+            self.open_groups.retain(|ix| *ix < kept);
+            if kept == 0 {
+                self.rows = activity::rows(self.session.transcript.items(), &self.open_groups);
+                self.open_scroll(cx);
+                self.restore_uncertain(cx);
+                self.refresh_find(cx);
+            } else {
+                let changed = (kept..self.session.transcript.items().len()).collect();
+                self.sync_rows(None);
+                self.arrived(kept, &changed);
+                self.restore_uncertain(cx);
+                self.follow_find(&changed, cx);
+            }
         } else {
             self.session.transcript.update_todos(transcript);
         }
@@ -758,12 +765,36 @@ impl ThreadView {
         older: Result<impl Into<crate::transcript::History>>,
         cx: &mut Context<Self>,
     ) {
+        let older = older.map(Into::into);
+        let parsed = older
+            .as_ref()
+            .ok()
+            .and_then(|older| self.parse_ends(&older.items, cx));
+        let Some(parsed) = parsed else {
+            return self.insert_older(leaf, older, HashMap::new(), cx);
+        };
+        let leaf = leaf.to_string();
+        cx.spawn(async move |this, cx| {
+            let states = parsed.finish().await;
+            // Fails only if the thread closed meanwhile.
+            let _ = this.update(cx, |this, cx| this.insert_older(&leaf, older, states, cx));
+        })
+        .detach();
+    }
+
+    fn insert_older(
+        &mut self,
+        leaf: &str,
+        older: Result<crate::transcript::History>,
+        states: HashMap<usize, Entity<TextViewState>>,
+        cx: &mut Context<Self>,
+    ) {
         self.loading_older = false;
         // The thread may have been replaced while the file was being read.
         if !matches!(self.session.transcript.items().first(), Some(Item::Older(id)) if id == leaf) {
             return;
         }
-        let mut older = older.map(Into::into).unwrap_or_else(|error| {
+        let mut older = older.unwrap_or_else(|error| {
             let text = format!("Could not read older messages: {error:#}");
             vec![Item::Notice { text, error: true }].into()
         });
@@ -778,6 +809,7 @@ impl ThreadView {
             .markdown
             .drain()
             .map(|(ix, state)| (moved(ix), state))
+            .chain(states)
             .collect();
         self.diffs = self
             .diffs
@@ -791,7 +823,8 @@ impl ThreadView {
             .collect();
         self.expanded = self.expanded.drain().map(moved).collect();
         self.open_groups = self.open_groups.drain().map(moved).collect();
-        self.sync_rows(Some(count), cx);
+        self.sync_rows(Some(count));
+        self.scroll.shift(count - 1);
         self.extend_find(cx);
         cx.notify();
     }
@@ -986,6 +1019,8 @@ impl ThreadView {
         let mut command = json!({"type": "prompt", "message": text});
         if self.session.busy {
             command["streamingBehavior"] = json!("steer");
+        } else {
+            self.scroll.follow();
         }
         if !images.is_empty() {
             command["images"] = images
@@ -1003,8 +1038,6 @@ impl ThreadView {
             Vec::new()
         });
         self.session.request(command, Request::Prompt(sent));
-        self.scroller
-            .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
     }
 
     fn queue_files(
@@ -1572,16 +1605,15 @@ impl ThreadView {
                 .iter()
                 .any(|&ix| activity::pinned(&self.session.transcript.items()[ix]))
         {
-            self.sync_rows(None, cx);
+            self.sync_rows(None);
         }
         self.follow_find(&changed, cx);
-        self.scroller.update(cx, |scroller, cx| {
-            for ix in changed.into_iter().filter(|ix| *ix < known) {
-                if let Some(row) = activity::position(&self.rows, ix) {
-                    scroller.remeasure_items(row..row + 1, cx);
-                }
+        self.arrived(known, &changed);
+        for ix in changed.into_iter().filter(|ix| *ix < known) {
+            if let Some(row) = activity::position(&self.rows, ix) {
+                self.scroll.remeasure(row..row + 1);
             }
-        });
+        }
         if !self.reveals.is_empty() && !self.revealing {
             self.reveal(cx);
         }
@@ -1592,11 +1624,12 @@ impl ThreadView {
     fn reveal(&mut self, cx: &mut Context<Self>) {
         self.revealing = true;
         self._revealing = cx.spawn(async move |this, cx| {
-            let mut last = Instant::now();
+            let mut last = cx.background_executor().now();
             loop {
                 cx.background_executor().timer(REVEAL_INTERVAL).await;
-                let elapsed = last.elapsed();
-                last = Instant::now();
+                let now = cx.background_executor().now();
+                let elapsed = now - last;
+                last = now;
                 let more = this.update(cx, |this, cx| this.reveal_more(elapsed, cx));
                 if !more.unwrap_or(false) {
                     break;
@@ -1607,10 +1640,10 @@ impl ThreadView {
 
     /// Returns whether text is still waiting.
     fn reveal_more(&mut self, elapsed: Duration, cx: &mut Context<Self>) -> bool {
-        let (items, markdown, scroller) = (
+        let (items, markdown, scroll) = (
             self.session.transcript.items(),
             &self.markdown,
-            &self.scroller,
+            &self.scroll,
         );
         let streaming = self.session.transcript.streaming();
         self.reveals.retain(|ix, reveal| {
@@ -1623,9 +1656,7 @@ impl ThreadView {
                     state.update(cx, |state, cx| state.push_str(next, cx));
                 }
                 if let Some(row) = activity::position(&self.rows, *ix) {
-                    scroller.update(cx, |scroller, cx| {
-                        scroller.remeasure_items(row..row + 1, cx);
-                    });
+                    scroll.remeasure(row..row + 1);
                 }
             }
             // A reply that may still grow keeps its place.
@@ -1644,13 +1675,8 @@ impl ThreadView {
             self.expanded.insert(ix);
         }
         if let Some(row) = activity::position(&self.rows, ix) {
-            self.scroller.update(cx, |scroller, cx| {
-                let top = scroller.logical_scroll_top();
-                if self.expanded.contains(&ix) && top.item_ix <= row {
-                    scroller.scroll_to_offset(top, cx);
-                }
-                scroller.remeasure_items(row..row + 1, cx);
-            });
+            self.scroll.pin_click();
+            self.scroll.remeasure(row..row + 1);
         }
         cx.notify();
     }
@@ -1690,9 +1716,7 @@ impl ThreadView {
                 };
                 this.diffs.insert(ix, preview);
                 if let Some(row) = activity::position(&this.rows, ix) {
-                    this.scroller.update(cx, |scroller, cx| {
-                        scroller.remeasure_items(row..row + 1, cx);
-                    });
+                    this.scroll.remeasure(row..row + 1);
                 }
                 cx.notify();
             });
@@ -1761,11 +1785,17 @@ impl ThreadView {
                     .transcript
                     .details(ix)
                     .is_some_and(|info| info.progress);
-                let shown = self.reveals.get(&ix).map_or(text.as_str(), Reveal::shown);
-                let state = self
-                    .markdown
-                    .entry(ix)
-                    .or_insert_with(|| cx.new(|cx| TextViewState::markdown(shown, cx)));
+                let text = text.clone();
+                let state = match self.markdown.get(&ix) {
+                    Some(state) => state.clone(),
+                    None => {
+                        let shown = self
+                            .reveals
+                            .get(&ix)
+                            .map(|reveal| reveal.shown().to_string());
+                        self.markdown_state(ix, shown.as_ref().unwrap_or(&text), cx)
+                    }
+                };
                 let copy_control = move |button: Clipboard| {
                     let hover = |style: StyleRefinement| style.visible();
                     div()
@@ -1776,7 +1806,7 @@ impl ThreadView {
                     && !self.session.transcript.streaming().contains(&ix);
                 let copy = Clipboard::new(("copy", ix))
                     .tooltip("Copy the reply")
-                    .value(text.clone());
+                    .value(text);
                 row.group("reply")
                     .when(progress, |row| {
                         row.py_1().text_sm().text_color(cx.theme().muted_foreground)
@@ -1786,7 +1816,7 @@ impl ThreadView {
                     // Leaves room for the button, so it never covers text.
                     .pr(rems(3.))
                     .child(
-                        TextView::new(state)
+                        TextView::new(&state)
                             .selectable(true)
                             .stream_fade(!cx.reduce_motion())
                             .code_block_actions(move |code, _, _| {
@@ -2244,22 +2274,12 @@ impl Render for ThreadView {
                 }),
             )
             .child(
-                div().flex_1().min_h_0().child(
-                    MessageScroller::new("thread", self.scroller.clone(), move |ix, window, cx| {
-                        let item = view.update(cx, |this, cx| {
-                            let keyboard = window.last_input_was_keyboard()
-                                && !this.input.focus_handle(cx).is_focused(window);
-                            let body = this.render_turn_row(ix, keyboard, cx);
-                            this.highlight_match(ix, body, cx)
-                        });
-                        div().w_full().max_w(READING_WIDTH).mx_auto().child(item)
-                    })
-                    // Each item has the space that suits it.
-                    .with_row_style(StyleRefinement::default().p_0())
-                    .with_jump_button_renderer(|button| button.small().label("Jump to latest"))
-                    .with_jump_button_transition(Duration::from_millis(140))
-                    .size_full(),
-                ),
+                div()
+                    .id("transcript")
+                    .flex_1()
+                    .min_h_0()
+                    .test_support()
+                    .child(self.render_transcript(cx)),
             )
             .child(
                 v_flex()
@@ -2512,6 +2532,8 @@ impl Render for ThreadView {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use gpui_kit::{App, TestAppContext, base::Root, test::TestWindowExt as _};
 
     use super::*;

@@ -345,6 +345,32 @@ impl Transcript {
         self.items.ends_with(shown)
     }
 
+    /// Puts what `old`, an earlier state of the same thread, shows of the time before
+    /// this in front. Returns how many of the first items are where they were.
+    pub fn continue_from(&mut self, old: Self) -> usize {
+        let partial = matches!(self.items.first(), Some(Item::Older(_)));
+        let shown = &self.items[usize::from(partial)..];
+        let same = |from: usize| {
+            let pairs = old.items[from..].iter().zip(shown);
+            pairs.take_while(|(old, new)| old == new).count()
+        };
+        let Some((from, same)) = (0..old.items.len())
+            .map(|from| (from, same(from)))
+            .max_by_key(|(_, same)| *same)
+            .filter(|(from, same)| *same > 0 && (*from > 0) == partial)
+        else {
+            return 0;
+        };
+        if partial {
+            let mut items = old.items;
+            items.truncate(from);
+            let mut details = old.details;
+            details.retain(|ix, _| *ix < from);
+            self.prepend(History { items, details });
+        }
+        from + same
+    }
+
     pub fn todos(&self) -> &[Phase] {
         &self.todos
     }
@@ -1023,6 +1049,34 @@ mod tests {
             Item::user("two"),
         ];
         assert_eq!(thread.items(), shown);
+    }
+
+    #[test]
+    fn a_later_history_keeps_the_older_messages_shown() {
+        let thread = |items: &[&str], partial: bool| {
+            let mut thread = Transcript::default();
+            thread
+                .items
+                .extend(partial.then(|| Item::Older("before".into())));
+            thread
+                .items
+                .extend(items.iter().map(|text| Item::user(text)));
+            thread
+        };
+        let mut later = thread(&["c", "d", "e"], true);
+        assert_eq!(later.continue_from(thread(&["a", "b", "c", "d"], true)), 5);
+        assert_eq!(
+            later.items(),
+            thread(&["a", "b", "c", "d", "e"], true).items()
+        );
+
+        let mut whole = thread(&["a", "b", "c"], false);
+        assert_eq!(whole.continue_from(thread(&["a", "b"], false)), 2);
+        assert_eq!(whole.items().len(), 3);
+
+        let mut other = thread(&["x"], true);
+        assert_eq!(other.continue_from(thread(&["a", "b"], true)), 0);
+        assert_eq!(other.items(), thread(&["x"], true).items());
     }
 
     #[test]

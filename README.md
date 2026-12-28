@@ -104,7 +104,7 @@ When the agent finishes, the empty message box proposes what you may want to say
 
 ### Review the agent’s work
 
-Each assistant turn starts with the kite logo. Progress updates use quieter text than final answers. Expand the timing line below a reply to see token usage, caching and speed when available. **Jump to latest** returns to live output after you scroll back.
+Each assistant turn starts with the kite logo. Progress updates use quieter text than final answers. Expand the timing line below a reply to see token usage, caching and speed when available. The view follows live work until a reply outgrows it, then stops with the start of the reply at the top. After that, it moves only when you do. **Jump to latest** returns to live output. If a new reply came in the meantime, the button reads **New reply** and goes to its start.
 
 Select a **step count** to expand the activity between replies. Failed steps and a compact image gallery stay visible when the group is closed. Select a step for its command, output or diff. **Open** shows the available text in a full-window viewer.
 

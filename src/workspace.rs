@@ -39,7 +39,7 @@ use crate::{
     layout::{self, Layout, Side},
     menu::Menu,
     notify, theme,
-    thread_view::{self, ThreadEvent, ThreadView},
+    thread_view::{self, Place, ThreadEvent, ThreadView},
     threads::{self, AutoTitle, ThreadInfo},
 };
 
@@ -161,6 +161,8 @@ pub struct Workspace {
     _clock: Task<()>,
     /// Threads opened in this window by session id, so returning to one shows it at once.
     views: HashMap<String, Entity<ThreadView>>,
+    /// Where you were in threads that are not in `views` anymore.
+    places: HashMap<String, Place>,
     /// The session ids of these views, latest last.
     recent: Vec<String>,
     /// New threads that you left with an unsent message, latest first.
@@ -226,6 +228,7 @@ impl Workspace {
                 }
             }),
             views: HashMap::new(),
+            places: HashMap::new(),
             recent: Vec::new(),
             drafts: Vec::new(),
             selected: None,
@@ -722,6 +725,26 @@ impl Workspace {
         self.views.insert(session_id, view);
     }
 
+    fn view_of(
+        &mut self,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ThreadView> {
+        let view = match self.views.get(session_id) {
+            Some(view) => view.clone(),
+            None => {
+                let view = self.new_view(window, cx);
+                if let Some(place) = self.places.remove(session_id) {
+                    view.update(cx, |view, _| view.resume(place));
+                }
+                view
+            }
+        };
+        self.keep_view(session_id.into(), view.clone());
+        view
+    }
+
     /// Frees threads that you left a while ago. Ones with a draft or work stay.
     fn unload_views(&mut self, cx: &App) {
         let mut idle = 0;
@@ -733,6 +756,9 @@ impl Workspace {
             }
             idle += 1;
             if idle > IDLE_VIEWS {
+                if let Some(place) = view.read(cx).place() {
+                    self.places.insert(id.clone(), place);
+                }
                 self.views.remove(id);
             }
             idle <= IDLE_VIEWS
@@ -748,11 +774,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let view = match self.views.get(&thread.session_id) {
-            Some(view) => view.clone(),
-            None => self.new_view(window, cx),
-        };
-        self.keep_view(thread.session_id.clone(), view.clone());
+        let view = self.view_of(&thread.session_id, window, cx);
         self.selected = Some(thread.session_id.clone());
         self.mark_read(&thread.session_id, cx);
         let config = EngineConfig {
@@ -1489,6 +1511,33 @@ mod tests {
         let mut expected = vec![true; IDLE_VIEWS + 3];
         expected[2] = false;
         assert_eq!(loaded, expected);
+    }
+
+    #[gpui_kit::test]
+    fn unloaded_threads_keep_your_place(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::new(None, window, cx));
+            view = Some(workspace.clone());
+            Root::new(workspace, window, cx)
+        });
+        let view = view.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |this, cx| {
+                let left = this.view_of("left", window, cx);
+                left.update(cx, |view, _| view.resume(Place::default()));
+                for ix in 0..IDLE_VIEWS {
+                    this.view_of(&ix.to_string(), window, cx);
+                }
+                this.unload_views(cx);
+                assert!(!this.views.contains_key("left"));
+                let back = this.view_of("left", window, cx);
+                assert_eq!(back.read(cx).place(), Some(Place::default()));
+                assert!(this.places.is_empty());
+            });
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

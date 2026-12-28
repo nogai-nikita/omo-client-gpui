@@ -27,12 +27,24 @@ fn matches(item: &Item, query: &str) -> bool {
     !query.is_empty() && text.to_lowercase().contains(query)
 }
 
+/// Where the text, which must be in lowercase, first is in a message.
+fn passage(text: &str, query: &str) -> Option<usize> {
+    let starts = |from: usize| {
+        let mut letters = text[from..].chars().flat_map(char::to_lowercase);
+        query.chars().all(|letter| letters.next() == Some(letter))
+    };
+    text.char_indices()
+        .map(|(from, _)| from)
+        .find(|from| starts(*from))
+}
+
 impl ThreadView {
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.inspector.is_some() {
             return;
         }
         self.peeking = false;
+        self.scroll.hold();
         if self.find.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in messages"));
             let events = cx.subscribe(&input, |this, _, event, cx| match event {
@@ -77,7 +89,7 @@ impl ThreadView {
     /// Counts the matches in older messages, and stays at the match you are at.
     pub(super) fn extend_find(&mut self, cx: &mut Context<Self>) {
         let Some(find) = &mut self.find else { return };
-        if find.hits.is_empty() {
+        if find.hits.is_empty() && !self.scroll.strayed {
             return self.refresh_find(cx);
         }
         let newer = find.hits.len() - find.active;
@@ -118,13 +130,17 @@ impl ThreadView {
         }
     }
 
-    fn scroll_match(&self, cx: &mut Context<Self>) {
+    fn scroll_match(&mut self, cx: &mut Context<Self>) {
+        self.scroll.strayed = false;
         if let Some(find) = &self.find
-            && let Some(ix) = find.hits.get(find.active)
-            && let Some(row) = activity::position(&self.rows, *ix)
+            && let Some(&ix) = find.hits.get(find.active)
         {
-            self.scroller
-                .update(cx, |scroller, cx| scroller.scroll_to_item(row, cx));
+            let query = find.input.read(cx).value().trim().to_lowercase();
+            let at = match &self.session.transcript.items()[ix] {
+                Item::Assistant(text) => passage(text, &query).unwrap_or_default(),
+                _ => 0,
+            };
+            self.show_passage(ix, at, cx);
         }
         cx.notify();
     }

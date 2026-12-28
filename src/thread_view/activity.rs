@@ -191,7 +191,7 @@ fn summary(steps: &[Item], live: bool, streaming: bool) -> (String, usize, bool)
 impl ThreadView {
     /// Splice only the changed rows. On prepend the old loading sentinel disappears,
     /// and the first visible activity may join a group from the previous page.
-    pub(super) fn sync_rows(&mut self, prepended: Option<usize>, cx: &mut Context<Self>) {
+    pub(super) fn sync_rows(&mut self, prepended: Option<usize>) {
         let items = self.session.transcript.items();
         if let Some(count) = prepended
             && self.open_groups.remove(&count)
@@ -218,15 +218,11 @@ impl ThreadView {
             .count();
         let end = old.len() - suffix;
         let count = next.len() - prefix - suffix;
-        if prefix != end || count != 0 {
-            self.scroller.update(cx, |scroller, cx| {
-                if prepended.is_some() {
-                    scroller.prepend(count, cx);
-                    scroller.splice(count..count + end, 0, cx);
-                } else {
-                    scroller.splice(prefix..end, count, cx);
-                }
-            });
+        if prepended.is_some() {
+            self.scroll.splice(0..0, count);
+            self.scroll.splice(count..count + end, 0);
+        } else if prefix != end || count != 0 {
+            self.scroll.splice(prefix..end, count);
         }
         self.rows = next;
     }
@@ -309,19 +305,16 @@ impl ThreadView {
                 }),
             )
             .on_click(cx.listener(move |view, _, _, cx| {
+                view.scroll.pin_click();
                 if !view.open_groups.remove(&start) {
-                    view.scroller.update(cx, |scroller, cx| {
-                        scroller.scroll_to_offset(scroller.logical_scroll_top(), cx);
-                    });
                     view.open_groups.insert(start);
                 }
-                view.sync_rows(None, cx);
+                view.sync_rows(None);
                 let row = view.rows.partition_point(|r| match r {
                     Row::Group(i) | Row::Item(i) => *i < start,
                 });
-                view.scroller.update(cx, |scroller, cx| {
-                    scroller.remeasure_items(row..(row + count + 1).min(view.rows.len()), cx);
-                });
+                let last = (row + count + 1).min(view.rows.len());
+                view.scroll.remeasure(row..last);
                 cx.notify();
             }));
         div().px_5().child(row.test_support()).into_any_element()
