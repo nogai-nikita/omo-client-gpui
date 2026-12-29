@@ -364,6 +364,7 @@ impl ThreadView {
             .request(json!({"type": "get_subscription_limits"}), Request::Limits);
         self.session
             .request(json!({"type": "get_commands"}), Request::Commands);
+        self.session.request_trust(false);
         self.session.request_accounts();
         self.load_subagents(cx);
         self.read_git(cx);
@@ -911,6 +912,7 @@ impl ThreadView {
             "/compact" => self.compact(rest.trim(), cx),
             "/model" => self.open_models(window, cx),
             "/thinking" => self.open_thinking(window, cx),
+            "/trust" => self.session.request_trust(true),
             _ => return false,
         }
         true
@@ -1432,6 +1434,63 @@ impl ThreadView {
             .tooltip(move |window, cx| Tooltip::new(meaning).build(window, cx))
             .child(label)
             .test_support()
+    }
+
+    /// Saves an answer for this folder, also for omo in the terminal.
+    fn answer_trust(&mut self, choice: &str, cx: &mut Context<Self>) {
+        if let Some(trust) = &self.session.trust {
+            let command =
+                json!({"type": "set_project_trust", "choice": choice, "expectedCwd": trust.cwd});
+            self.session.request(command, Request::SetTrust);
+        }
+        cx.notify();
+    }
+
+    /// Asks whether to trust the project. An answer reloads the thread's skills and
+    /// settings, so this waits for the end of a turn.
+    fn render_trust(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let trust = self.session.trust.as_ref();
+        let trust = trust.filter(|_| !self.session.busy)?;
+        let question = if trust.trusted {
+            "omo trusts this project and loads these files:"
+        } else {
+            "Do you trust this project? omo skips or limits these files until you do:"
+        };
+        let choices = trust
+            .choices
+            .iter()
+            .enumerate()
+            .map(|(ix, (choice, label))| {
+                let choice = choice.clone();
+                Button::new(("trust", ix))
+                    .outline()
+                    .label(label.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| this.answer_trust(&choice, cx)))
+            });
+        let later = Button::new("trust-later")
+            .ghost()
+            .label("Not now")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.session.trust = None;
+                cx.notify();
+            }));
+        Some(
+            v_flex()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().border)
+                .text_sm()
+                .child(question)
+                .child(trust.files.join("\n"))
+                .child(
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("They can run commands on your computer without asking."),
+                )
+                .child(h_flex().flex_wrap().gap_2().children(choices).child(later)),
+        )
     }
 
     /// That the thread is paused, and how to continue it.
@@ -2340,6 +2399,7 @@ impl Render for ThreadView {
                             }),
                     )
                     .children(self.render_accounts(cx))
+                    .children(self.render_trust(cx))
                     .children(self.render_paused(cx))
                     .children(self.session.retry.clone().map(|text| {
                         div()
@@ -2751,6 +2811,61 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn trusts_a_project_when_asked_between_turns(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (engine, sent) = Engine::recording();
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let thread = cx.new(|cx| ThreadView::new(window, cx));
+            view = Some(thread.clone());
+            Root::new(thread, window, cx)
+        });
+        let view = view.unwrap();
+        let next = || -> Value { serde_json::from_str(&sent.try_recv().unwrap()).unwrap() };
+        let answer = |request: &Value, data: Value| {
+            let answer =
+                json!({"type": "response", "id": request["id"], "success": true, "data": data});
+            vec![EngineEvent::Record(answer)]
+        };
+        view.update(cx, |view, cx| {
+            view.session.phase = Phase::Ready;
+            view.session.engine = Some(engine);
+            view.session.busy = true;
+            view.session.request_trust(false);
+            let data = json!({"cwd": "/p", "projectTrusted": false, "basis": "untrusted",
+                "requiresTrust": true, "saved": null, "locked": false,
+                "trustGatedPaths": ["/p/.agents/skills"],
+                "choices": [{"choice": "trust", "label": "Trust"}]});
+            view.receive(answer(&next(), data), cx);
+        });
+        let button = ("trust", 0_usize);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(button).is_none());
+            view.update(cx, |view, cx| {
+                view.session.busy = false;
+                cx.notify();
+            });
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(button, cx);
+        })
+        .unwrap();
+        let set = next();
+        assert_eq!(
+            (&set["type"], &set["choice"], &set["expectedCwd"]),
+            (&json!("set_project_trust"), &json!("trust"), &json!("/p"))
+        );
+        view.update(cx, |view, cx| {
+            view.receive(answer(&set, json!({"projectTrusted": true})), cx);
+            assert!(view.session.trust.is_none());
+        });
+        assert_eq!(next()["type"], "get_commands");
+    }
+
+    #[gpui_kit::test]
     fn a_paused_thread_offers_to_resume_once_its_turn_ended(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (engine, sent) = Engine::recording();
@@ -2929,6 +3044,7 @@ mod tests {
             "get_session_stats",
             "get_subscription_limits",
             "get_commands",
+            "get_project_trust",
             "get_provider_accounts",
             "get_provider_accounts",
         ] {

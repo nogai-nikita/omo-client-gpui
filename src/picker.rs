@@ -6,7 +6,7 @@ use serde_json::Value;
 const TERMINAL_ONLY: [&str; 6] = ["tui", "redraw", "keybindings", "history", "answer", "help"];
 
 /// The engine leaves these to its clients.
-const OWN: [(&str, &str); 3] = [
+const OWN: [(&str, &str); 4] = [
     (
         "/compact",
         "Compact the thread. You can add what the summary should keep.",
@@ -15,6 +15,10 @@ const OWN: [(&str, &str); 3] = [
     (
         "/thinking",
         "Change how much the model thinks in this thread",
+    ),
+    (
+        "/trust",
+        "Choose whether omo loads the skills and settings of this project",
     ),
 ];
 
@@ -101,7 +105,14 @@ mod tests {
         };
         assert_eq!(
             find("/"),
-            ["/compact", "/diff", "/goal", "/model", "/thinking"]
+            [
+                "/compact",
+                "/diff",
+                "/goal",
+                "/model",
+                "/thinking",
+                "/trust"
+            ]
         );
         assert_eq!(find("$"), ["$git", "$github", "$ulw-plan"]);
         assert_eq!(find("use $plan"), ["$ulw-plan"]);

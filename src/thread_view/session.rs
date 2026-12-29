@@ -1,6 +1,8 @@
 //! What the engine says about a thread, and what was asked of it. Nothing here draws
 //! or needs a window.
 
+use std::path::Path;
+
 use chrono::{DateTime, Local, TimeDelta};
 
 use super::*;
@@ -32,6 +34,11 @@ pub(super) enum Request {
     CancelSignIn,
     StopJob,
     Commands,
+    /// Whether the project is trusted, and whether you asked to see it.
+    Trust {
+        asked: bool,
+    },
+    SetTrust,
     Unload,
 }
 
@@ -80,6 +87,15 @@ pub(super) struct Dialog {
     pub(super) typed: Option<String>,
     /// Each button's label and the answer it sends.
     pub(super) choices: Vec<(SharedString, Value)>,
+}
+
+/// A project with files that omo loads only if you trust it.
+pub(super) struct Trust {
+    pub(super) cwd: String,
+    pub(super) trusted: bool,
+    pub(super) files: Vec<String>,
+    /// Each answer as the engine calls it, and its label.
+    pub(super) choices: Vec<(String, SharedString)>,
 }
 
 pub enum ThreadEvent {
@@ -140,6 +156,8 @@ pub(super) struct Session {
     /// A sign-in page to open.
     pub(super) page: Option<String>,
     pub(super) commands: Vec<Entry>,
+    /// Asks whether you trust the project.
+    pub(super) trust: Option<Trust>,
     /// The model, or what the engine is doing.
     pub(super) label: SharedString,
     pub(super) phase: Phase,
@@ -195,6 +213,7 @@ impl Session {
             signing_in: None,
             page: None,
             commands: Vec::new(),
+            trust: None,
             label: "Starting…".into(),
             phase: Phase::Opening,
             busy: false,
@@ -528,6 +547,8 @@ impl Session {
                 Request::CancelSignIn => "Could not cancel the sign-in",
                 Request::StopJob => "Could not stop the background job",
                 Request::Commands => "Could not list the skills and commands",
+                Request::Trust { .. } => "Could not read whether the project is trusted",
+                Request::SetTrust => "Could not save whether the project is trusted",
                 Request::AutoCompaction(_) => "Could not change automatic compaction",
                 Request::Unload => {
                     self.kept = true;
@@ -609,6 +630,17 @@ impl Session {
                 }
             }
             Request::Commands => self.commands = picker::entries(&data["commands"]),
+            Request::Trust { asked } => self.ask_trust(data, asked),
+            Request::SetTrust => {
+                self.trust = None;
+                let text = if data["projectTrusted"] == true {
+                    "You trust this project. omo loaded its files."
+                } else {
+                    "You don't trust this project. To change that, use /trust."
+                };
+                self.transcript.push_notice(text, false);
+                self.request(json!({"type": "get_commands"}), Request::Commands);
+            }
             Request::SignIn | Request::CancelSignIn => {}
             Request::Stats => self.usage.set_stats(data),
             Request::Limits => self.usage.set_accounts(&data["accounts"]),
@@ -636,6 +668,48 @@ impl Session {
             Request::Compact | Request::Retry => {}
             Request::Unload => self.kept = true,
         }
+    }
+
+    pub(super) fn request_trust(&mut self, asked: bool) {
+        self.request(
+            json!({"type": "get_project_trust"}),
+            Request::Trust { asked },
+        );
+    }
+
+    /// The engine never asks this by itself. It skips the files until someone decides.
+    fn ask_trust(&mut self, data: &Value, asked: bool) {
+        let undecided = data["basis"] == "untrusted" && data["saved"].is_null();
+        let locked = data["locked"] == true;
+        if !asked && (locked || !undecided) {
+            return;
+        }
+        if locked || data["requiresTrust"] != true {
+            let text = if locked {
+                "omo was started with a fixed answer to whether it trusts projects."
+            } else {
+                "This project has no files that need your trust."
+            };
+            self.transcript.push_notice(text, false);
+            return;
+        }
+        let cwd = data["cwd"].as_str().unwrap_or_default();
+        let files = data["trustGatedPaths"].as_array().into_iter().flatten();
+        let files = files.filter_map(Value::as_str).map(|file| {
+            let inside = Path::new(file).strip_prefix(cwd);
+            inside.map_or(file.into(), |inside| inside.display().to_string())
+        });
+        let choices = data["choices"].as_array().into_iter().flatten();
+        let choices = choices.filter_map(|choice| {
+            let label = choice["label"].as_str()?.to_string();
+            Some((choice["choice"].as_str()?.to_string(), label.into()))
+        });
+        self.trust = Some(Trust {
+            trusted: data["projectTrusted"] == true,
+            files: files.collect(),
+            choices: choices.collect(),
+            cwd: cwd.into(),
+        });
     }
 
     /// Keeps when the engine tries again. It switches to another model without a wait.
@@ -805,6 +879,7 @@ impl Session {
         self.busy = false;
         self.paused = None;
         self.retry = None;
+        self.trust = None;
         self.unsaved = false;
         self.compacting = false;
         let requests = self.requests.drain();
@@ -905,6 +980,44 @@ mod tests {
         switch["delayMs"] = json!(0);
         session.receive_record(&switch);
         assert_eq!(session.retry, None);
+    }
+
+    #[test]
+    fn asks_about_trust_only_if_nobody_decided() {
+        let ask = |asked: bool, change: Value| {
+            let (mut session, _sent) = session();
+            let mut data = json!({"cwd": "/p", "projectTrusted": false, "basis": "untrusted",
+                "requiresTrust": true, "saved": null, "locked": false,
+                "trustGatedPaths": ["/p/.agents/skills", "/.agents/skills"],
+                "choices": [{"choice": "trust", "label": "Trust"}]});
+            for (key, value) in change.as_object().unwrap() {
+                data[key] = value.clone();
+            }
+            session.request_trust(asked);
+            let id = session.requests.keys().next().unwrap().clone();
+            session.receive_record(
+                &json!({"type": "response", "id": id, "success": true, "data": data}),
+            );
+            (session.trust, session.transcript.items().len())
+        };
+        let (trust, _) = ask(false, json!({}));
+        let trust = trust.unwrap();
+        assert_eq!(trust.files, [".agents/skills", "/.agents/skills"]);
+        assert_eq!(trust.choices, [("trust".into(), "Trust".into())]);
+
+        let refused = json!({"saved": {"trusted": false}});
+        let full_access = json!({"basis": "decided", "projectTrusted": true});
+        for decided in [refused, full_access] {
+            assert!(ask(false, decided.clone()).0.is_none());
+            assert!(ask(true, decided).0.is_some());
+        }
+        let nothing = json!({"basis": "vacuous", "requiresTrust": false});
+        for fixed in [nothing, json!({"locked": true})] {
+            let (trust, notices) = ask(false, fixed.clone());
+            assert!(trust.is_none() && notices == 0);
+            let (trust, notices) = ask(true, fixed);
+            assert!(trust.is_none() && notices == 1);
+        }
     }
 
     #[test]

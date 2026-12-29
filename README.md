@@ -45,6 +45,8 @@ Select an existing thread, or choose **New thread** and pick a project or folder
 
 > **Check your approval mode before you start.** Threads from the OmO app keep the mode you chose there. Other threads use your omo settings. The mode in force appears below the message box. In **Full access** and **Workspace**, the agent runs commands without asking.
 
+> **Trust only projects you know.** If a project brings its own skills, settings, or extensions, Vellkite asks whether you trust it. Until you do, omo skips or limits these files, because they can run commands on your computer. Your answer also applies to omo in the terminal. To change it, use `/trust`. In **Full access**, omo trusts projects without asking unless you refused.
+
 ## Install and update
 
 Run the installer from the repository root. Both scripts build a release version and open the installed app.
@@ -116,6 +118,7 @@ When the agent finishes, the empty message box proposes what you may want to say
 | --- | --- |
 | `/model` | Choose a model. |
 | `/thinking` | Choose a thinking level. |
+| `/trust` | Choose whether omo loads the skills and settings of this project. |
 | `/compact keep the API decisions` | Summarize the thread and specify what to preserve. |
 | `/goal get the test suite passing` | Give the agent a goal to work toward. |
 
