@@ -31,12 +31,12 @@ Vellkite sends 36 of the engine's 147 commands. Don't treat that as a score: man
 
 ## v1 criteria
 
-Proposed: Vellkite is ready for v1 when both of these are true.
+Vellkite was ready for v1 when both of these were true.
 
 - [x] Every **Must** feature has full support (now 9 of 9).
 - [x] **Approval mode** and **Safe resend** have full support (now 2 of 2).
 
-**Current verdict: the criteria are met.** The approval dialogs, the approval mode menu, and the paused and retry messages were also checked on screen, on macOS in dark mode.
+**Vellkite 1.0.0 meets the criteria.** The approval dialogs, the approval mode menu, and the paused and retry messages were also checked on screen, on macOS in dark mode.
 
 ## Roadmap
 
