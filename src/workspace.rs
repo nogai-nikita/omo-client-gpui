@@ -308,8 +308,19 @@ impl Workspace {
 
     /// Offers to update omo. It isn't only used here, so it changes only if you ask
     /// for it.
-    pub fn offer_update(&mut self) {
-        self.updates = engine::updates(&engine::default_program());
+    pub fn offer_update(&mut self, cx: &mut Context<Self>) {
+        let updates = cx.background_spawn(async {
+            engine::updates(&engine::installed(&engine::default_program()))
+        });
+        cx.spawn(async move |this, cx| {
+            let updates = updates.await;
+            // Fails only if the window closed meanwhile.
+            let _ = this.update(cx, |this, cx| {
+                this.updates = updates;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Updates the omo of the terminal. The OmO app updates itself, so this only looks

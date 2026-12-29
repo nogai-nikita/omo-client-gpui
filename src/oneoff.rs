@@ -5,7 +5,7 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context as _, Result, bail};
 
-use crate::bundle;
+use crate::{bundle, engine};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -46,7 +46,8 @@ impl Request {
     }
 
     fn ask(&self, system: &str, input: String) -> Result<String> {
-        let mut command = bundle::command(&self.program);
+        let program = engine::installed(&self.program);
+        let mut command = bundle::command(&program);
         command
             .envs(bundle::environment().iter().cloned())
             .args(["--print", "--no-session", "--no-tools", "--no-extensions"])
@@ -57,7 +58,7 @@ impl Request {
             // The thread's folder could have settings of its own.
             .current_dir(std::env::temp_dir());
         let output = bundle::output_within(command, input.into(), TIMEOUT)
-            .with_context(|| format!("could not run {}", self.program.display()))?;
+            .with_context(|| format!("could not run {}", program.display()))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             bail!(

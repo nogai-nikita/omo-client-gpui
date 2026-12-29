@@ -127,6 +127,17 @@ pub fn environment() -> &'static [(OsString, OsString)] {
     &[]
 }
 
+/// Whether a new terminal finds this program. This blocks.
+pub fn on_path(program: &str) -> bool {
+    let path = environment()
+        .iter()
+        .find(|(name, _)| name == "PATH")
+        .map(|(_, path)| path.clone())
+        .or_else(|| env::var_os("PATH"));
+    let file = format!("{program}{}", env::consts::EXE_SUFFIX);
+    path.is_some_and(|path| env::split_paths(&path).any(|folder| folder.join(&file).is_file()))
+}
+
 /// A shell can print greetings first, so the variables start after a marker.
 #[cfg(unix)]
 fn parse(output: &[u8]) -> Vec<(OsString, OsString)> {

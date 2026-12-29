@@ -24,7 +24,7 @@ use sha2::{Digest as _, Sha256};
 use crate::pipe::Pipe as Socket;
 use crate::{
     bundle,
-    engine::{EngineConfig, Source},
+    engine::{self, EngineConfig, Source},
     threads,
 };
 
@@ -37,6 +37,9 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Where the OmO app for macOS looks for its updates.
 const APP_RELEASE: &str = "https://get.omo.dev/stable/latest-mac.yml";
+
+/// Names the newest version of the `omo` of the terminal.
+const TERMINAL_RELEASE: &str = "https://get.omo.dev/channels/latest";
 
 pub struct Connection {
     pub reader: BufReader<Socket>,
@@ -137,8 +140,8 @@ fn attach(dir: &Path, own: &Path, file: &Path, id: &str) -> Result<Option<Connec
     failed.map_or(Ok(None), Err)
 }
 
-/// Updates omo. Returns what changed, or None if omo is up to date. Engines that
-/// are running keep working. This blocks.
+/// Updates omo. Returns what changed or what keeps omo old, or None if it is up to
+/// date. Engines that are running keep working. This blocks.
 pub fn update(program: &Path) -> Result<Option<String>> {
     let _installing = INSTALL.lock().unwrap();
     let output = bundle::command(program)
@@ -154,15 +157,41 @@ pub fn update(program: &Path) -> Result<Option<String>> {
             stderr.trim().lines().last().unwrap_or("unknown error")
         );
     }
-    Ok(updated(&String::from_utf8_lossy(&output.stdout)))
+    let output = String::from_utf8_lossy(&output.stdout);
+    let Some(installed) = newest_package(&output) else {
+        return Ok(updated(&output));
+    };
+    let mut release = bundle::command("curl");
+    release.args(["-fsSL", TERMINAL_RELEASE]);
+    let latest = checked(release)?;
+    let latest = latest.trim();
+    Ok(is_newer(latest, installed)?.then(|| {
+        format!(
+            "omo {latest} is available, but npm and Bun only have {installed}. \
+             To update, install omo from get.omo.dev."
+        )
+    }))
 }
 
-/// The change that `omo update` reports as `omo 1.0 -> 1.1 (engine: …)`.
+/// The version of an omo from npm or Bun if `omo update` found no newer package. The
+/// releases on get.omo.dev can be ahead of the packages.
+fn newest_package(output: &str) -> Option<&str> {
+    output.lines().find_map(|line| {
+        let (version, _) = line
+            .strip_prefix("omo ")?
+            .split_once(" is up to date (omo-ai@latest ")?;
+        Some(version)
+    })
+}
+
+/// The change that `omo update` reports as `omo 1.0 -> 1.1 (engine: …)`, or as
+/// `omo updated 1.0 -> 1.1` if omo is from get.omo.dev.
 fn updated(output: &str) -> Option<String> {
     let change = output
         .lines()
         .find_map(|line| line.strip_prefix("omo ")?.split_once(" -> "));
     let (before, after) = change?;
+    let before = before.strip_prefix("updated ").unwrap_or(before);
     let after = after.split(' ').next()?;
     Some(format!("Updated omo from {before} to {after}"))
 }
@@ -187,19 +216,22 @@ fn checked(command: Command) -> Result<String> {
 
 /// The version that a release names as `version: '1.2.3'`, if it is newer.
 fn newer(release: &str, installed: &str) -> Result<Option<String>> {
+    let latest = release
+        .lines()
+        .find_map(|line| line.strip_prefix("version:"))
+        .context("the release has no version")?;
+    let latest = latest.trim().trim_matches(['\'', '"']);
+    Ok(is_newer(latest, installed.trim())?.then(|| latest.into()))
+}
+
+fn is_newer(latest: &str, installed: &str) -> Result<bool> {
     let numbers = |version: &str| -> Result<Vec<u64>> {
         let parts = version.split('.').map(str::parse);
         parts
             .collect::<Result<_, _>>()
             .with_context(|| format!("unknown version {version}"))
     };
-    let latest = release
-        .lines()
-        .find_map(|line| line.strip_prefix("version:"))
-        .context("the release has no version")?;
-    let latest = latest.trim().trim_matches(['\'', '"']);
-    let is_newer = numbers(latest)? > numbers(installed.trim())?;
-    Ok(is_newer.then(|| latest.into()))
+    Ok(numbers(latest)? > numbers(installed)?)
 }
 
 /// Connects to this app's host if it has to keep running as it is. A host of a new
@@ -252,7 +284,8 @@ fn own_socket() -> Result<PathBuf> {
 /// idle threads to a host of the new version.
 fn start_host(dir: &Path, socket: &Path, program: &Path) -> Result<()> {
     let _installed = INSTALL.lock().unwrap();
-    let mut command = bundle::command(program);
+    let program = engine::installed(program);
+    let mut command = bundle::command(&program);
     command
         .envs(bundle::environment().iter().cloned())
         .args(["host", "ensure", "--socket"])
@@ -422,8 +455,17 @@ mod tests {
         let output = "omo is updated via bun: bun add\nomo 5.1.1 -> 5.1.2 (engine: senpi 7)\n";
         let change = updated(output);
         assert_eq!(change.as_deref(), Some("Updated omo from 5.1.1 to 5.1.2"));
+        let change = updated("omo updated 5.1.1 -> 5.1.2\n");
+        assert_eq!(change.as_deref(), Some("Updated omo from 5.1.1 to 5.1.2"));
+        assert_eq!(updated("omo 5.1.2 is the newest stable release"), None);
+    }
+
+    #[test]
+    fn tells_packages_from_other_installs() {
+        let package = "omo 5.1.2 is up to date (omo-ai@latest is 5.1.2)\n";
+        assert_eq!(newest_package(package), Some("5.1.2"));
         assert_eq!(
-            updated("omo 5.1.2 is up to date (omo-ai@latest is 5.1.2)"),
+            newest_package("omo 5.1.2 is the newest stable release"),
             None
         );
     }

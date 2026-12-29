@@ -10,14 +10,28 @@ Vellkite is built with Rust and [GPUI](https://github.com/zed-industries/gpui). 
 
 ## Quick start
 
-You need Rust and an omo engine. Install the OmO desktop app in its usual location or make `omo` available on your `PATH`. If you use Bun, you can install the CLI with `bun add -g --trust omo-ai`.
+You need Rust and an omo engine. To install the `omo` CLI, use its installer:
+
+**PowerShell**
+
+```powershell
+irm https://get.omo.dev/install.ps1 | iex
+```
+
+**macOS**
+
+```sh
+curl -fsSL https://get.omo.dev/install.sh | bash
+```
+
+If you don’t have the CLI, Vellkite uses the engine of the OmO desktop app.
 
 | Platform | Build requirements |
 | --- | --- |
 | Windows x64 | Rust via `rustup` and [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++** |
 | macOS on Apple silicon or Intel | Rust via `rustup`. If you installed `rustup` with Homebrew, add `/opt/homebrew/opt/rustup/bin` (Apple silicon) or `/usr/local/opt/rustup/bin` (Intel) to your `PATH`. |
 
-> **Updating omo:** Select **Check for omo updates** in the thread list. If Vellkite uses `omo` from your `PATH`, this runs `omo update`, which also updates the CLI you use in the terminal. If Vellkite uses the engine of the OmO app on macOS, this looks for a new version of the app, and **Open OmO to update** opens the app so it can install the version. Vellkite never updates omo by itself.
+> **Updating omo:** Select **Check for omo updates** in the thread list. If Vellkite uses `omo` from your `PATH`, this runs `omo update`, which also updates the CLI you use in the terminal. The `omo-ai` package on npm and Bun can be older than the version from the installer. In that case, Vellkite tells you to install omo from `get.omo.dev`. If Vellkite uses the engine of the OmO app on macOS, this looks for a new version of the app, and **Open OmO to update** opens the app so it can install the version. Vellkite never updates omo by itself.
 
 To try Vellkite without installing it, run these commands in PowerShell or a macOS terminal:
 
@@ -160,25 +174,25 @@ In the composer, **Enter** sends, **Shift+Enter** inserts a line break, and **�
 Vellkite checks these locations in order:
 
 1. The executable specified by `OMO_BIN`.
-2. The engine bundled with the OmO desktop app.
-3. The `omo` executable on your `PATH`.
+2. The `omo` executable on your `PATH`.
+3. The engine bundled with the OmO desktop app.
 
-To prefer the terminal version even when OmO is installed:
+To use a specific build, set `OMO_BIN` to its absolute path:
 
 **PowerShell**
 
 ```powershell
-$env:OMO_BIN = 'omo'
+$env:OMO_BIN = 'C:\path\to\omo.exe'
 cargo run --release --locked
 ```
 
 **macOS**
 
 ```sh
-OMO_BIN=omo cargo run --release --locked
+OMO_BIN=/path/to/omo cargo run --release --locked
 ```
 
-Replace `omo` with an absolute executable path to use a specific build. Vellkite doesn’t offer updates for that build, or for the engine bundled with OmO on Windows. If omo is updated while work is running, Vellkite keeps the active engine until that work ends. If the selected engine lacks a thread’s previous model, Vellkite tells you when it switches models.
+Vellkite doesn’t offer updates for that build, or for the engine bundled with OmO on Windows. If omo is updated while work is running, Vellkite keeps the active engine until that work ends. If the selected engine lacks a thread’s previous model, Vellkite tells you when it switches models.
 
 ### Share threads with OmO
 

@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 
-use crate::host;
+use crate::{bundle, host};
 
 /// The `omo` of the terminal, found on PATH.
 const TERMINAL_OMO: &str = "omo";
@@ -81,15 +81,20 @@ fn bundled_omo() -> Option<PathBuf> {
     }
 }
 
-/// The `OMO_BIN` override, then the engine inside the OmO app, which can offer newer
-/// models, then the `omo` of the terminal.
+/// The `OMO_BIN` override, then the `omo` of the terminal.
 pub fn default_program() -> PathBuf {
-    if let Some(program) = std::env::var_os("OMO_BIN") {
+    std::env::var_os("OMO_BIN").map_or(TERMINAL_OMO.into(), PathBuf::from)
+}
+
+/// What to run for this program. The engine inside the OmO app stands in for the `omo`
+/// of the terminal if there is none. This blocks.
+pub fn installed(program: &Path) -> PathBuf {
+    if program != Path::new(TERMINAL_OMO) || bundle::on_path(TERMINAL_OMO) {
         return program.into();
     }
     bundled_omo()
         .filter(|bundled| bundled.exists())
-        .unwrap_or(TERMINAL_OMO.into())
+        .unwrap_or(program.into())
 }
 
 /// Any other path in `OMO_BIN` names a certain omo, which has to stay as it is.
