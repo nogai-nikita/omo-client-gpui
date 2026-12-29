@@ -39,6 +39,8 @@ pub struct ThreadInfo {
     /// When the thread was last used, in seconds since 1970.
     pub active: i64,
     pub done: bool,
+    /// Hidden from the list in omo.
+    pub archived: bool,
     /// When someone last marked it done or reopened it in omo or the OmO app.
     pub done_in_omo: i64,
     pub reopened_in_omo: i64,
@@ -81,8 +83,8 @@ impl ThreadInfo {
         self.original.as_ref().unwrap_or(&self.omo_title)
     }
 
-    /// Adds what omo's own file says. Returns whether the thread is archived there.
-    fn apply_session(&mut self, session: &Session) -> bool {
+    /// Adds what omo's own file says.
+    fn apply_session(&mut self, session: &Session) {
         if let Some(name) = &session.name {
             self.title.clone_from(name);
             self.renamed = true;
@@ -93,7 +95,7 @@ impl ThreadInfo {
             Some((false, at)) => self.reopened_in_omo = at,
             None => {}
         }
-        session.archived
+        self.archived = session.archived;
     }
 
     /// Uses the approval mode you chose here, unless the thread's mode in the OmO app
@@ -150,8 +152,8 @@ impl ThreadInfo {
 type AppThread = (ThreadInfo, bool, i64);
 
 /// The threads in omo's session files, and what couldn't be read. If the OmO app was
-/// used here, its titles and approval modes count, and threads it archived or deleted
-/// are left out.
+/// used here, its titles and approval modes count, and threads that only it archived or
+/// deleted are left out.
 pub fn list() -> Result<(Vec<ThreadInfo>, Vec<String>)> {
     let folder = host::agent_dir()?.join("sessions");
     Ok(combine(app_threads(), &folder, &notes_file()?))
@@ -170,16 +172,13 @@ fn combine(
         Ok(app) => {
             for (mut thread, visible, changed) in app {
                 known.insert(thread.session_id.clone());
-                let mut archived = false;
                 // The app doesn't notice what happens elsewhere.
                 if visible && modified(&thread.file) > changed {
                     let file = thread.file.clone();
-                    let read = with_session(&file, |session| {
-                        archived = thread.apply_session(session);
-                    });
+                    let read = with_session(&file, |session| thread.apply_session(session));
                     problems.extend(read.err().map(|error| format!("{error:#}")));
                 }
-                if visible && !archived {
+                if visible {
                     threads.push(thread);
                 }
             }
@@ -613,9 +612,8 @@ fn sessions(folder: &Path, known: &HashSet<String>, problems: &mut Vec<String>) 
                 session_id: session.id.clone(),
                 ..ThreadInfo::default()
             };
-            if !thread.apply_session(session) {
-                threads.push(thread);
-            }
+            thread.apply_session(session);
+            threads.push(thread);
         });
         problems.extend(read.err().map(|error| format!("{error:#}")));
     }
@@ -882,7 +880,7 @@ mod tests {
                 let (threads, _) = combine(Ok(app), &root, &root.join("notes.json"));
                 let listed = threads.into_iter();
                 listed
-                    .map(|t| (t.title, t.active, t.done))
+                    .map(|t| (t.title, t.active, t.done || t.archived))
                     .collect::<Vec<_>>()
             };
             list_after(r#"{"type":"session","id":"a","cwd":"/project"}"#);
@@ -897,7 +895,9 @@ mod tests {
             // A copy has the marks of its original.
             assert_eq!(list_after(&settled("original", true)), named(false));
             let archived = mark("session_archived", "a", json!({"archived": true}));
-            assert_eq!(list_after(&archived), []);
+            assert_eq!(list_after(&archived), named(true));
+            let archived = mark("session_archived", "a", json!({"archived": false}));
+            assert_eq!(list_after(&archived), named(false));
             fs::remove_dir_all(&root).unwrap();
         }
     }

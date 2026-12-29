@@ -83,12 +83,12 @@ The Graphite interface keeps the conversation in the center, threads on the left
 - **Find in messages** (the magnifying glass in the conversation header) searches this thread’s messages rather than the thread list. Use ↑ and ↓ to move between matches. Escape returns to the composer.
 - **Drafts** keeps new threads that you leave before sending the first message. Drafts are lost when you quit Vellkite.
 - **Group by project** with the folder button beside Search. The calendar button switches back to date groups. Pinned threads stay at the top.
-- Right-click a thread or select **…** to **Pin**, **Rename**, or mark it **Done**. **Reset title** restores the original title. Pins are local to Vellkite.
+- Right-click a thread or select **…** to **Pin**, **Rename**, or **Archive** it, or mark it **Done**. **Reset title** restores the original title. Pins are local to Vellkite.
 - **Automatic titles** replace the first message as the title after your third message, or as soon as the thread has a goal. A new goal brings a new title. Titles that you choose stay, here or in the terminal, and after **Reset title** the thread keeps its original title.
-- To bring a done thread back, select **Reopen** or send it a message.
-- **Titles and Done are shared with omo.** Vellkite saves them in omo’s own files, and shows changes that you make in the terminal. If omo can’t save a change, Vellkite tells you and keeps it for itself. Titles that you chose before Vellkite shared them stay local until you rename the thread again. Threads that are archived in omo don’t appear.
+- To bring a thread back, select **Reopen** or **Unarchive**, or send it a message. Done and archived threads are at the end of the list.
+- **Titles, Done, and archived threads are shared with omo.** Vellkite saves them in omo’s own files, and shows changes that you make in the terminal. If omo can’t save a title or **Done**, Vellkite tells you and keeps it for itself. Titles that you chose before Vellkite shared them stay local until you rename the thread again.
 - **Status** shows which threads are working, waiting, or need an answer, also if they run in a terminal or in another app. A new engine can take a few seconds to appear.
-- **Notifications** tell you when a thread that was working when you left it finishes or needs an answer, also if OmO runs it. Select a notification to open the thread, or look for a bold title in the list. Notifications stop when you quit Vellkite.
+- **Notifications** tell you when a thread that you aren’t looking at finishes or needs an answer, also if another app runs it. For threads in a terminal, look there. Select a notification to open the thread, or look for a bold title in the list. Notifications stop when you quit Vellkite.
 
 On macOS, allow notifications when prompted. When running from Cargo rather than the installed app, notifications may appear under **Script Editor** and won’t open the thread when clicked.
 
@@ -106,7 +106,7 @@ Open the model picker to search by model or provider. Star a model to keep it in
 
 Images can total up to **11 MiB per message** across PNG, JPEG, GIF, and WebP files. For other files and folders, Vellkite inserts a local path for the agent to read. You can keep typing while files load. **Cancel** stops pending reads and keeps completed attachments.
 
-The agent gets a follow-up after its current step. Until then, the message waits above the message box, where you can edit or remove it. It joins the conversation once the agent has it. If you select **Stop**, queued messages wait until you continue the thread.
+The agent gets a follow-up after its current step. Until then, the message waits above the message box, where you can edit or remove it. You also see the images that you sent with it from this window. It joins the conversation once the agent has it. If you select **Stop**, queued messages wait until you continue the thread.
 
 While a thread is paused, background commands and goals can’t start the agent. Their updates wait, and the agent gets them when you send a message or select **Resume**.
 
@@ -121,6 +121,7 @@ When the agent finishes, the empty message box proposes what you may want to say
 | `/model` | Choose a model. |
 | `/thinking` | Choose a thinking level. |
 | `/trust` | Choose whether omo loads the skills and settings of this project. |
+| `/login` | Manage accounts and API keys. |
 | `/compact keep the API decisions` | Summarize the thread and specify what to preserve. |
 | `/goal get the test suite passing` | Give the agent a goal to work toward. |
 
@@ -158,7 +159,8 @@ Hover over your message to copy it, edit it as a new draft, or **Resend** it. Th
 ### Recover from problems
 
 - **A model request fails:** omo may repeat it or switch to a fallback model. The thread shows when the next try starts and which model answers. If the reply still fails, **Retry** continues without resending your message.
-- **The connection ends:** select **Reconnect**. If the engine didn’t confirm your last message, Vellkite asks whether the engine has it and sends it again only if it’s missing. If the engine can’t tell, Vellkite warns you, and you decide. Reconnect before you quit Vellkite, because it forgets unconfirmed messages when it closes.
+- **The connection ends:** select **Reconnect**. If the engine didn’t confirm your last message, Vellkite asks whether the engine has it and sends it again only if it’s missing. If the engine can’t tell, Vellkite warns you, and you decide.
+- **Vellkite closes before the engine confirms a message:** open the thread again. If the engine didn’t get the message, it’s back in the message box, and Vellkite doesn’t send it by itself.
 - **omo can’t save messages:** the thread warns you, for example if the disk is full.
 
 ### Monitor a project
@@ -170,11 +172,20 @@ The right panel shows the working folder, Git branch, and changed file count. Th
 | **Context** | Compare the current context with cumulative token totals. The API equivalent is an estimate, not a bill. Expand **Compact context** to specify what to keep or change automatic compaction. |
 | **Goal** | Pause, resume, or clear the current goal. |
 | **To-do** | Follow open tasks and reveal completed ones. |
-| **Subagents** | Inspect or stop individual agents started by the main agent. |
-| **In the background** | Track commands and watches that keep a thread in **Waiting**. **Stop** ends one job. **Ask to stop** sends the agent a request instead. |
-| **Limits used** | Check subscription usage across threads or choose **Sign in** to connect an account. |
+| **Subagents** | Stop individual agents started by the main agent, or select **Output** to read what they wrote. |
+| **In the background** | Track commands and watches that keep a thread in **Waiting**. **Stop** ends one job. omo can’t end one of several commands alone, so **Ask to stop** sends the agent a request instead. **Stop all** ends all commands and running code. For running code, **Output** shows what it printed. |
+| **Limits used** | Check subscription usage across threads or select **Accounts** to sign in and manage accounts and API keys. |
 
 **Connected** with **Limits unavailable** means the engine hasn’t supplied usage figures. It doesn’t mean your quota is exhausted. If a sign-in is rejected, select **Sign in** and continue in your browser. After a blocked account’s limit resets, select **Unblock** and resend your message.
+
+### Manage accounts and API keys
+
+In the right panel, select **Accounts** > **Accounts and API keys…**, or use `/login`. Your changes apply to all of omo on this computer, also in the terminal.
+
+- **Sign in…** connects a subscription. The thread shows what the sign-in asks.
+- The arrow moves an account up, so omo tries it earlier.
+- **Sign out** disconnects an account. Vellkite asks first.
+- **Add an API key…** saves a key in omo. If the provider rejects the key, Vellkite doesn’t save it. You can remove keys that omo saved, but not keys from `models.json` or environment variables.
 
 ### Adjust the layout
 

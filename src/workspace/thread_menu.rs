@@ -12,7 +12,8 @@ pub(super) fn builder(
     let workspace = cx.entity();
     let id = thread.session_id.clone();
     let thread = thread.clone();
-    let (pinned, renamed, done) = (thread.pinned, thread.original.is_some(), thread.done);
+    let (pinned, renamed) = (thread.pinned, thread.original.is_some());
+    let (done, archived) = (thread.done, thread.archived);
     move |menu, _, _| {
         let pin = {
             let (workspace, id) = (workspace.clone(), id.clone());
@@ -40,12 +41,23 @@ pub(super) fn builder(
                 });
             }))
         });
+        let archive = {
+            let (workspace, thread) = (workspace.clone(), thread.clone());
+            let label = if archived { "Unarchive" } else { "Archive" };
+            PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                workspace.update(cx, |this, cx| this.set_archived(&thread, !archived, cx));
+            })
+        };
         let (workspace, thread) = (workspace.clone(), thread.clone());
-        menu.separator().item(
-            PopupMenuItem::new(if done { "Reopen" } else { "Done" }).on_click(move |_, _, cx| {
-                workspace.update(cx, |this, cx| this.set_done(&thread, !done, cx));
-            }),
-        )
+        menu.separator()
+            .item(
+                PopupMenuItem::new(if done { "Reopen" } else { "Done" }).on_click(
+                    move |_, _, cx| {
+                        workspace.update(cx, |this, cx| this.set_done(&thread, !done, cx));
+                    },
+                ),
+            )
+            .item(archive)
     }
 }
 

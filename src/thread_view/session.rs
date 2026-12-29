@@ -38,6 +38,11 @@ pub(super) enum Request {
     SignIn,
     CancelSignIn,
     StopJob,
+    Subagents,
+    StopSubagent(String),
+    Providers,
+    /// Whoever asked gets the whole answer, also if it is a refusal.
+    Reply(async_channel::Sender<Value>),
     Commands,
     /// Whether the project is trusted, and whether you asked to see it.
     Trust {
@@ -56,14 +61,6 @@ pub(super) enum Phase {
     Opening,
     Ready,
     Stopped,
-}
-
-/// What the engine asks next after `/task-kill`.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum StopStep {
-    Select,
-    Confirm,
-    Answered,
 }
 
 #[derive(Clone)]
@@ -140,6 +137,15 @@ pub(super) struct Session {
     pub(super) requests: HashMap<String, Request>,
     /// Messages that the engine hadn't accepted when the connection ended.
     pub(super) uncertain: Vec<Sent>,
+    /// Where these are kept in case Vellkite quits, and the ids of the ones there.
+    pub(super) outbox: Option<PathBuf>,
+    pub(super) kept_messages: Vec<String>,
+    /// The ids of messages from before Vellkite quit.
+    pub(super) restored: HashSet<String>,
+    /// Messages that the engine doesn't have, to put back in the message box.
+    pub(super) returned: Vec<Sent>,
+    /// The images of messages that you sent, by the message's id. The queue lacks them.
+    pub(super) sent_images: HashMap<String, Vec<Arc<Image>>>,
     pub(super) transcript: Transcript,
     /// Where the engine stores the thread, once known.
     pub(super) file: Option<PathBuf>,
@@ -162,11 +168,17 @@ pub(super) struct Session {
     /// What the agent may do without asking, in the engine's words. None if unknown.
     pub(super) approval: Option<String>,
     pub(super) subagents: Vec<Subagent>,
-    /// The subagent to choose when the engine asks which one to stop.
-    pub(super) stopping: Option<(String, StopStep)>,
+    /// The subagents that the engine was asked to stop.
+    pub(super) stopping: HashSet<String>,
     pub(super) goal: Option<Goal>,
+    /// The goal waits for you, so the agent doesn't work on it.
+    pub(super) goal_waits: bool,
     pub(super) jobs: Vec<Job>,
     pub(super) problems: Vec<Problem>,
+    /// The ways to sign in, once you managed the accounts.
+    pub(super) providers: Vec<Provider>,
+    /// The accounts of each provider, in the engine's order.
+    pub(super) accounts: HashMap<String, Vec<Account>>,
     /// The providers with an account that is signed in.
     pub(super) signed_in: HashSet<String>,
     /// The accounts that made the latest reply fail.
@@ -210,6 +222,11 @@ impl Session {
             config: None,
             requests: HashMap::new(),
             uncertain: Vec::new(),
+            outbox: None,
+            kept_messages: Vec::new(),
+            restored: HashSet::new(),
+            returned: Vec::new(),
+            sent_images: HashMap::new(),
             transcript: Transcript::default(),
             file: None,
             session_id: None,
@@ -226,10 +243,13 @@ impl Session {
             thinking_levels: Vec::new(),
             approval: None,
             subagents: Vec::new(),
-            stopping: None,
+            stopping: HashSet::new(),
             goal: None,
+            goal_waits: false,
             jobs: Vec::new(),
             problems: Vec::new(),
+            providers: Vec::new(),
+            accounts: HashMap::new(),
             signed_in: HashSet::new(),
             failure: Vec::new(),
             signing_in: None,
@@ -252,11 +272,35 @@ impl Session {
 
     pub(super) fn request_accounts(&mut self) {
         for provider in accounts::PROVIDERS {
-            self.request(
-                json!({"type": "get_provider_accounts", "provider": provider}),
-                Request::Accounts(provider.into()),
-            );
+            self.request_accounts_of(provider);
         }
+    }
+
+    fn request_accounts_of(&mut self, provider: &str) {
+        self.request(
+            json!({"type": "get_provider_accounts", "provider": provider}),
+            Request::Accounts(provider.into()),
+        );
+    }
+
+    pub(super) fn request_providers(&mut self) {
+        self.request(json!({"type": "get_auth_providers"}), Request::Providers);
+    }
+
+    /// Reads everything that depends on accounts and keys.
+    pub(super) fn reload_accounts(&mut self) {
+        self.request_accounts();
+        self.request_providers();
+        self.request(json!({"type": "get_available_models"}), Request::Models);
+        self.request(json!({"type": "get_subscription_limits"}), Request::Limits);
+    }
+
+    /// Sends a command whose answer isn't for the thread. Without a connection, the
+    /// answer never comes and the channel closes.
+    pub(super) fn ask(&mut self, command: Value) -> async_channel::Receiver<Value> {
+        let (asker, answer) = async_channel::bounded(1);
+        self.request(command, Request::Reply(asker));
+        answer
     }
 
     /// Follows a sign-in that started here. Other apps can start one too.
@@ -315,11 +359,44 @@ impl Session {
         }
     }
 
-    pub(super) fn read_goal(&mut self) {
+    /// Stops all commands and code. The engine would also stop a running turn.
+    pub(super) fn stops_together(&self) -> bool {
+        let stoppable = self.jobs.iter().filter(|job| job.kind != Kind::Watch);
+        !self.busy && stoppable.count() > 1
+    }
+
+    fn show_activity(&mut self, lifecycle: &Value) {
+        self.jobs = background::jobs(lifecycle);
+        let waits = lifecycle["waitingOn"]["human"].as_array();
+        self.goal_waits = waits.into_iter().flatten().any(|wait| {
+            let kind = wait["kind"].as_str();
+            matches!(kind, Some("goal_paused" | "goal_blocked"))
+        });
+    }
+
+    pub(super) fn request_subagents(&mut self, parent: &str) {
+        let command = json!({"type": "extension_request", "name": "omo.task.list",
+            "data": {"parent_session_id": parent}});
+        self.request(command, Request::Subagents);
+    }
+
+    pub(super) fn stop_subagent(&mut self, id: String) {
+        self.stopping.insert(id.clone());
+        let command = json!({"type": "extension_request", "name": "omo.task.cancel",
+            "data": {"task_id": id}});
+        self.request(command, Request::StopSubagent(id));
+    }
+
+    /// Reads the goal from omo's file. The engine's own words count if that fails.
+    pub(super) fn read_goal(&mut self, reported: Option<&str>) {
         let (Some(file), Some(id)) = (&self.file, &self.session_id) else {
             return;
         };
-        match goal::read(file, id) {
+        let goal = match (goal::read(file, id), reported) {
+            (Err(_), Some(status)) => Ok(Some(Goal::reported(status))),
+            (goal, _) => goal,
+        };
+        match goal {
             Ok(goal) if goal != self.goal => {
                 self.goal = goal;
                 self.events.push(ThreadEvent::Changed);
@@ -328,34 +405,6 @@ impl Session {
             Err(error) => self
                 .transcript
                 .push_notice(format!("Could not read the goal: {error:#}"), true),
-        }
-    }
-
-    /// The answer if the engine asks which subagent to stop, and then whether to.
-    /// Only the exact questions of `/task-kill` count, once each. You get to see any
-    /// other dialog, also one that names the same subagent.
-    pub(super) fn confirm_stop(&mut self, record: &Value) -> Option<Value> {
-        let (id, step) = self.stopping.as_mut()?;
-        match (record["method"].as_str()?, *step) {
-            ("select", StopStep::Select) if record["title"] == "Cancel which task?" => {
-                // An option is the id or a title with the id, and then the status.
-                let named = format!("({id})");
-                let mut options = record["options"].as_array()?.iter();
-                let option = options.find(|option| {
-                    let task = option.as_str().and_then(|option| option.rsplit_once(' '));
-                    task.is_some_and(|(task, _)| task == *id || task.ends_with(&named))
-                })?;
-                *step = StopStep::Confirm;
-                Some(json!({"value": option}))
-            }
-            ("confirm", StopStep::Confirm)
-                if record["title"] == "Cancel task"
-                    && record["message"] == format!("Cancel {id}?") =>
-            {
-                *step = StopStep::Answered;
-                Some(json!({"confirmed": true}))
-            }
-            _ => None,
         }
     }
 
@@ -413,8 +462,58 @@ impl Session {
         if !sent.images.is_empty() {
             let images = sent.images.iter();
             command["images"] = images.map(|image| attachments::encode(image)).collect();
+            self.sent_images
+                .insert(sent.id.clone(), sent.images.clone());
         }
         self.request(command, Request::Prompt(sent));
+        self.keep_unconfirmed();
+    }
+
+    /// Takes over the messages that weren't confirmed when Vellkite quit.
+    pub(super) fn restore_unconfirmed(&mut self, folder: PathBuf, thread: &str) {
+        match outbox::load(&folder, thread) {
+            Ok(messages) => {
+                for sent in messages {
+                    if !self.uncertain.iter().any(|known| known.id == sent.id) {
+                        self.restored.insert(sent.id.clone());
+                        self.uncertain.push(sent);
+                    }
+                }
+            }
+            Err(error) => {
+                let text = format!("Could not read your unconfirmed messages: {error:#}");
+                self.transcript.push_notice(text, true);
+            }
+        }
+        self.kept_messages = self.uncertain.iter().map(|sent| sent.id.clone()).collect();
+        self.outbox = Some(folder);
+    }
+
+    fn keep_unconfirmed(&mut self) {
+        let (Some(folder), Some(thread)) = (&self.outbox, &self.session_id) else {
+            return;
+        };
+        let pending = self.requests.values().filter_map(|request| match request {
+            Request::Prompt(sent) | Request::Delivery(sent) => Some(sent),
+            _ => None,
+        });
+        let pending = pending.chain(&self.uncertain);
+        let mut pending: Vec<_> = pending
+            .filter(|sent| sent.thread.as_ref() == Some(thread))
+            .collect();
+        pending.sort_by_key(|sent| sent.at);
+        let ids: Vec<_> = pending.iter().map(|sent| sent.id.clone()).collect();
+        if ids == self.kept_messages {
+            return;
+        }
+        let saved = outbox::save(folder, thread, &pending);
+        self.kept_messages = ids;
+        if let Err(error) = saved {
+            let text = format!(
+                "If you quit now, Vellkite forgets which messages are unconfirmed: {error:#}"
+            );
+            self.transcript.push_once(text, true);
+        }
     }
 
     /// Finds out which unconfirmed messages the engine has. Only the thread that they
@@ -454,7 +553,19 @@ impl Session {
     fn receive_delivery(&mut self, mut sent: Sent, record: &Value) {
         let data = &record["data"];
         let effect = &data["effect"];
-        if record["success"] == true && data["found"] == false {
+        let missing = data["found"] != true || effect["state"] == "failed";
+        // You may not want an old message to be sent anymore.
+        if self.restored.remove(&sent.id) && missing {
+            let text = if record["success"] == true && data["found"] == false {
+                "The engine didn't get your last message before Vellkite closed. The message is back in the message box."
+            } else if data["found"] == true {
+                "The agent didn't get your last message before Vellkite closed. The message is back in the message box."
+            } else {
+                "Vellkite can't tell whether the agent got the message that is back in the message box. Check before you send it again."
+            };
+            self.transcript.push_notice(text, true);
+            self.returned.push(sent);
+        } else if record["success"] == true && data["found"] == false {
             // Without a turn, the engine takes a steering message as a normal one.
             self.deliver(sent, true);
             let text = "The engine didn't have your last message, so Vellkite sent it again.";
@@ -493,6 +604,7 @@ impl Session {
             "response" => {
                 self.receive_response(record);
                 self.check_next();
+                self.keep_unconfirmed();
             }
             "agent_start" => {
                 self.busy = true;
@@ -562,7 +674,7 @@ impl Session {
                 self.dialogs.retain(|dialog| record["id"] != *dialog.id);
             }
             "session_lifecycle" => {
-                self.jobs = background::jobs(&record["lifecycle"]);
+                self.show_activity(&record["lifecycle"]);
                 self.events.push(ThreadEvent::Changed);
             }
             "commands_changed" => self.commands = picker::entries(&record["commands"]),
@@ -633,6 +745,10 @@ impl Session {
         else {
             return;
         };
+        if let Request::Reply(asker) = &request {
+            // Fails only if whoever asked is gone.
+            let _ = asker.try_send(record.clone());
+        }
         if record["success"] != true {
             let action = match request {
                 Request::Delivery(sent) => return self.receive_delivery(sent, record),
@@ -676,10 +792,16 @@ impl Session {
                     "Could not compact"
                 }
                 Request::Retry => "Could not retry",
-                Request::Command => {
-                    self.stopping = None;
-                    "The engine refused the command"
+                Request::Command => "The engine refused the command",
+                // This omo runs without subagents.
+                Request::Subagents if is_unknown(record) => return,
+                Request::Subagents => "Could not list the subagents",
+                Request::StopSubagent(id) => {
+                    self.stopping.remove(&id);
+                    "Could not stop the subagent"
                 }
+                Request::Providers => "Could not list the ways to sign in",
+                Request::Reply(_) => return,
                 Request::Accounts(_) => "Could not list the accounts",
                 Request::Unblock(_) => "Could not unblock the account",
                 Request::SignIn => {
@@ -742,9 +864,9 @@ impl Session {
                         self.receive_ui_request(record);
                     }
                 }
-                self.jobs = background::jobs(&data["lifecycle"]);
+                self.show_activity(&data["lifecycle"]);
                 self.apply_auto_compaction();
-                self.read_goal();
+                self.read_goal(None);
             }
             Request::Approval => self.show_approval(data),
             Request::Resume if data["resumed"] != true => {
@@ -770,11 +892,39 @@ impl Session {
                 self.events
                     .extend(self.session_id.clone().map(ThreadEvent::Used));
             }
-            Request::Command => self.stopping = None,
+            Request::Command => {}
+            Request::Subagents => {
+                let tasks = data["tasks"].as_array().into_iter().flatten();
+                subagents::update(&mut self.subagents, tasks);
+            }
+            Request::StopSubagent(id) => {
+                self.stopping.remove(&id);
+                let kind = data["kind"].as_str();
+                if !matches!(kind, Some("cancelled" | "noop")) {
+                    let reason = data["reason"].as_str().or(data["error"].as_str());
+                    let reason = reason.unwrap_or("unknown reason");
+                    let text = format!("Could not stop the subagent: {reason}");
+                    self.transcript.push_notice(text, true);
+                }
+            }
+            Request::Providers => {
+                self.providers = accounts::providers(data);
+                let others = self.providers.iter().filter(|provider| {
+                    let known = accounts::PROVIDERS.contains(&&*provider.id);
+                    provider.subscription && provider.configured && !known
+                });
+                let others: Vec<_> = others.map(|provider| provider.id.clone()).collect();
+                for provider in others {
+                    self.request_accounts_of(&provider);
+                }
+            }
+            Request::Reply(_) => {}
             Request::Accounts(provider) => {
                 self.problems.retain(|known| known.provider != provider);
                 self.problems
                     .extend(accounts::problems(&provider, &data["accounts"]));
+                self.accounts
+                    .insert(provider.clone(), accounts::accounts(data));
                 if accounts::signed_in(&data["accounts"]) {
                     self.signed_in.insert(provider);
                 } else {
@@ -1002,18 +1152,12 @@ impl Session {
             return;
         }
         let text = |key: &str| record[key].as_str().unwrap_or_default().to_string();
-        if let Some(answer) = self.confirm_stop(record)
-            && let Some(engine) = &self.engine
-        {
-            engine.answer(&text("id"), answer);
-            return;
-        }
         let cancel = || ("Cancel".into(), json!({"cancelled": true}));
         let choices = match record["method"].as_str() {
             Some("setStatus") => {
                 // The engine sends this whenever the goal changes.
                 if record["statusKey"] == "goal" {
-                    self.read_goal();
+                    self.read_goal(record["statusText"].as_str());
                 }
                 return;
             }
@@ -1115,7 +1259,7 @@ impl Session {
                 _ => None,
             }));
         self.uncertain.sort_by_key(|sent| sent.at);
-        self.stopping = None;
+        self.stopping.clear();
         self.approval = None;
         self.dialogs.clear();
         self.queue.clear();
@@ -1135,6 +1279,11 @@ pub(super) struct Queued {
     pub(super) text: SharedString,
     /// Tells whether another app changed it meanwhile.
     pub(super) revision: Option<u64>,
+}
+
+fn is_unknown(refusal: &Value) -> bool {
+    let error = refusal["error"].as_str().unwrap_or_default();
+    error.starts_with("Unknown extension RPC request")
 }
 
 fn queued(ordered: &Value) -> Vec<Queued> {
@@ -1206,6 +1355,8 @@ impl Question {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn session() -> (Session, std::sync::mpsc::Receiver<String>) {
@@ -1409,7 +1560,7 @@ mod tests {
         session.busy = true;
         session.paused = Some(1);
         session.compacting = true;
-        session.stopping = Some(("st_1".into(), StopStep::Select));
+        session.stopping.insert("st_1".into());
         session.approval = Some("ask".into());
         let sent = Sent {
             id: "m".into(),
@@ -1421,11 +1572,65 @@ mod tests {
         session.request(json!({"type": "prompt"}), Request::Prompt(sent));
         session.request(json!({"type": "compact"}), Request::Compact);
         session.lose("gone");
-        assert!(session.requests.is_empty() && session.stopping.is_none());
+        assert!(session.requests.is_empty() && session.stopping.is_empty());
         assert!(!session.busy && !session.compacting && session.paused.is_none());
         assert_eq!((session.status(), session.approval), (None, None));
         let uncertain: Vec<_> = session.uncertain.iter().map(|sent| &*sent.text).collect();
         assert_eq!(uncertain, ["hi"]);
+    }
+
+    #[test]
+    fn a_message_from_before_quitting_comes_back_instead_of_being_sent() {
+        let folder = std::env::temp_dir().join(format!("vk-restored-{}", std::process::id()));
+        let config = EngineConfig {
+            program: "omo".into(),
+            cwd: PathBuf::new(),
+            source: Source::Session {
+                file: PathBuf::new(),
+                id: "t".into(),
+            },
+            permission: None,
+        };
+        let kept = || outbox::load(&folder, "t").unwrap().len();
+        let (mut before, _sent) = session();
+        before.session_id = Some("t".into());
+        before.restore_unconfirmed(folder.clone(), "t");
+        for id in ["lost", "got"] {
+            let sent = Sent {
+                id: id.into(),
+                thread: Some("t".into()),
+                text: id.into(),
+                images: Vec::new(),
+                at: 1,
+            };
+            before.deliver(sent, false);
+        }
+        assert_eq!(kept(), 2);
+        drop(before);
+
+        let (mut session, sent) = session();
+        let next = || serde_json::from_str::<Value>(&sent.try_recv().unwrap()).unwrap();
+        session.config = Some(config);
+        session.session_id = Some("t".into());
+        session.restore_unconfirmed(folder.clone(), "t");
+        session.check_uncertain();
+        for _ in 0..2 {
+            let asked = next();
+            assert_eq!(asked["type"], "get_effect_status");
+            let data = if asked["effectId"] == "got" {
+                json!({"found": true, "effect": {"state": "done"}})
+            } else {
+                json!({"found": false})
+            };
+            session.receive_record(
+                &json!({"type": "response", "id": asked["id"], "success": true, "data": data}),
+            );
+        }
+        assert!(sent.try_recv().is_err());
+        let left = kept();
+        fs::remove_dir_all(&folder).unwrap();
+        let returned: Vec<_> = session.returned.iter().map(|sent| &*sent.text).collect();
+        assert_eq!((returned, left), (vec!["lost"], 0));
     }
 
     #[test]

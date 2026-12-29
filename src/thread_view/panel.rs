@@ -372,7 +372,7 @@ impl ThreadView {
 
     fn render_goal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let goal = self.session.goal.as_ref()?;
-        let (label, command) = if goal.active {
+        let (label, command) = if goal.active && !self.session.goal_waits {
             ("Pause", "/goal pause")
         } else {
             ("Resume", "/goal resume")
@@ -555,6 +555,9 @@ impl ThreadView {
             .filter(|(_, agent)| agent.running || self.show_subagents)
             .map(|(ix, agent)| {
                 let id = agent.id.clone();
+                let read = json!({"type": "extension_request", "name": "omo.task.output",
+                    "data": {"task_id": agent.id, "mode": "full"}});
+                let output = self.output_button(("subagent-output", ix), &agent.title, read, cx);
                 let details = div()
                     .text_xs()
                     .text_color(if agent.failed { danger } else { muted })
@@ -564,12 +567,14 @@ impl ThreadView {
                         .small()
                         .outline()
                         .label("Stop")
-                        .disabled(!ready || self.session.stopping.is_some())
+                        .disabled(!ready || self.session.stopping.contains(&agent.id))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.stop_subagent(id.clone(), cx);
                         }))
                 });
-                entry(agent.title.clone(), details).children(stop)
+                entry(agent.title.clone(), details)
+                    .child(output)
+                    .children(stop)
             });
         let rows = v_flex().gap_2().children(rows);
         let count = div()
@@ -603,7 +608,11 @@ impl ThreadView {
             let alone = self.session.stops_alone(job);
             let stopped = job.clone();
             let details = div().text_xs().text_color(muted).child(job.details());
-            entry(job.title.clone(), details).child(
+            let output = (job.kind == Kind::Cell).then(|| {
+                let read = json!({"type": "eval_cells.peek", "cellId": job.id, "tailBytes": 65536});
+                self.output_button(("job-output", ix), &job.title, read, cx)
+            });
+            entry(job.title.clone(), details).children(output).child(
                 Button::new(("stop-job", ix))
                     .small()
                     .outline()
@@ -614,7 +623,35 @@ impl ThreadView {
                     })),
             )
         });
-        Some(section("In the background", None, cx).child(v_flex().gap_2().children(rows)))
+        let rows = v_flex().gap_2().children(rows);
+        let all = self.session.stops_together().then(|| {
+            Button::new("stop-jobs")
+                .ghost()
+                .small()
+                .label("Stop all")
+                .disabled(!ready)
+                .on_click(cx.listener(|this, _, _, cx| this.stop_jobs(cx)))
+                .into_any_element()
+        });
+        Some(section("In the background", all, cx).child(rows))
+    }
+
+    fn output_button(
+        &self,
+        id: (&'static str, usize),
+        title: &str,
+        command: Value,
+        cx: &Context<Self>,
+    ) -> Button {
+        let title = title.to_string();
+        Button::new(id)
+            .small()
+            .ghost()
+            .label("Output")
+            .disabled(self.session.phase != Phase::Ready)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.show_output(title.clone(), command.clone(), window, cx);
+            }))
     }
 
     /// What is used of the subscriptions. It counts for all threads.
@@ -624,16 +661,23 @@ impl ThreadView {
         let sign_in = Button::new("sign-in")
             .ghost()
             .small()
-            .label("Sign in")
+            .label("Accounts")
             .disabled(self.session.phase != Phase::Ready || self.session.signing_in.is_some())
             .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-                accounts::PROVIDERS.iter().fold(menu, |menu, provider| {
+                let menu = accounts::PROVIDERS.iter().fold(menu, |menu, provider| {
                     let view = view.clone();
-                    let item = PopupMenuItem::new(usage::provider_name(provider).to_string());
+                    let name = usage::provider_name(provider);
+                    let item = PopupMenuItem::new(format!("Sign in to {name}"));
                     menu.item(item.on_click(move |_, _, cx| {
                         view.update(cx, |view, cx| view.sign_in(provider, cx));
                     }))
-                })
+                });
+                let view = view.clone();
+                let manage = PopupMenuItem::new("Accounts and API keys…");
+                menu.separator().item(manage.on_click(move |_, window, cx| {
+                    let view = view.clone();
+                    window.defer(cx, move |window, cx| sign_ins::open(view, window, cx));
+                }))
             });
         let mut rows = Vec::new();
         for provider in accounts::PROVIDERS {

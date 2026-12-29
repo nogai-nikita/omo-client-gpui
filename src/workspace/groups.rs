@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Local, NaiveDate};
 
-use super::{Row, ThreadInfo};
+use super::{Fold, Row, ThreadInfo};
 
 fn date_group(active: i64, today: NaiveDate) -> &'static str {
     let Some(time) = DateTime::from_timestamp(active, 0).filter(|_| active > 0) else {
@@ -32,15 +32,17 @@ pub(super) fn relative_time(active: i64, now: i64) -> String {
 }
 
 /// Input is newest first. Preserve that order both within groups and between
-/// projects, keeping pinned threads above them and completed threads below.
-pub(super) fn rows(threads: &[ThreadInfo], by_project: bool, show_done: bool) -> Vec<Row> {
+/// projects, keeping pinned threads above them, and completed and archived ones below.
+pub(super) fn rows(threads: &[ThreadInfo], by_project: bool, shown: &HashSet<Fold>) -> Vec<Row> {
     let today = Local::now().date_naive();
     let mut rows = Vec::new();
     let mut groups = Vec::new();
     let mut indices = HashMap::new();
-    let mut done = Vec::new();
+    let (mut done, mut archived) = (Vec::new(), Vec::new());
     for thread in threads {
-        if thread.done {
+        if thread.archived {
+            archived.push(thread);
+        } else if thread.done {
             done.push(thread);
         } else if thread.pinned {
             if rows.is_empty() {
@@ -66,13 +68,14 @@ pub(super) fn rows(threads: &[ThreadInfo], by_project: bool, show_done: bool) ->
         rows.push(Row::Heading(label.to_owned()));
         rows.extend(group);
     }
-    if !done.is_empty() {
-        rows.push(Row::Done(done.len()));
-        if show_done {
-            rows.extend(
-                done.into_iter()
-                    .map(|t| Row::Thread(t.clone().into(), None)),
-            );
+    for (fold, threads) in [(Fold::Done, done), (Fold::Archived, archived)] {
+        if threads.is_empty() {
+            continue;
+        }
+        rows.push(Row::Fold(fold, threads.len()));
+        if shown.contains(&fold) {
+            let threads = threads.into_iter();
+            rows.extend(threads.map(|t| Row::Thread(t.clone().into(), None)));
         }
     }
     rows

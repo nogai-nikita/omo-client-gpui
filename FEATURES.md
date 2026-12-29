@@ -2,18 +2,18 @@
 
 This file lists what the omo engine offers over RPC, how much of it Vellkite supports, and what is planned. Use it to spot new engine features, measure support, and decide when Vellkite is ready for v1.
 
-Last reviewed: 2026-12-29, against omo 5.1.201 (engine 2026.12.27-15). The support levels come from reading the code and the engine's `rpc.md`, not from testing each feature in the app.
+Last reviewed: 2026-12-29, against omo 5.1.202 (engine 2026.12.29-2). The support levels come from reading the code and the engine's `rpc.md`, not from testing each feature in the app.
 
 ## Summary
 
 | Category | Full | Partial | None | Total |
 | --- | --- | --- | --- | --- |
 | Must | 9 | 0 | 0 | 9 |
-| Should | 7 | 4 | 0 | 11 |
+| Should | 11 | 0 | 0 | 11 |
 | Can | 0 | 2 | 5 | 7 |
 | Nice to have | 0 | 0 | 8 | 8 |
 
-Vellkite sends 36 of the engine's 147 commands. Don't treat that as a score: many of the others are in [Shouldn't support](#shouldnt-support).
+Vellkite sends 46 of the engine's 147 commands. Don't treat that as a score: many of the others are in [Shouldn't support](#shouldnt-support).
 
 **Categories**
 
@@ -49,6 +49,7 @@ Vellkite was ready for v1 when both of these were true.
 | 5 (done) | Send `clientMessageId` and resend safely after a lost connection | Safe resend | Yes |
 | 6 (done) | Show, edit, and remove queued messages | Queued messages | No |
 | 7 (done) | Follow threads with `subscribe_sessions`, and store titles and **Done** in the engine | Live thread status, Titles and **Done** | No |
+| 8 (done) | Close the gaps in the **Should** features: output of subagents and code, accounts and API keys, unconfirmed messages after quitting, images in the queue, archiving, and notifications for more threads | Safe resend, Queued messages, Live thread status, Titles, **Done**, and archive, Background work, Subagents, Goals, Accounts | No |
 
 ## Must support
 
@@ -71,14 +72,14 @@ Vellkite was ready for v1 when both of these were true.
 | Skills and commands | Full | `get_commands`, `commands_changed` | |
 | Usage and limits | Full | `get_session_stats`, `get_subscription_limits`, `subscription_limits` | |
 | Approval mode | Full | `set_permission_preset` | |
-| Safe resend | Full | `get_effect_status`, `get_pending_inputs` | If you quit Vellkite before you reconnect, it forgets which messages were unconfirmed. |
-| Queued messages | Full | `queue_update`, `dequeue_message`, `edit_queued_message`, `clear_queue`, `get_steering_messages`, `get_follow_up_messages` | The queue doesn't show attached images. An edit keeps them. |
-| Live thread status | Full | `subscribe_sessions`, `unsubscribe_sessions`, `session_status`, `session_opened` | Vellkite follows each engine and terminal on this computer. Notifications still come only from threads that you opened in Vellkite. |
-| Titles, **Done**, and archive | Full | `set_session_name`, `set_session_settled`, `set_session_archived` | Archived threads are hidden, but you can't archive a thread in Vellkite. The list of the OmO app doesn't show changes from Vellkite unless the app reads them from omo. |
-| Background work | Partial | `list_background`, `eval_cells.list`, `eval_cells.stop` | Can't always stop one command alone. `background_set` would replace some polling, but doesn't cover watches. |
-| Subagents | Partial | `extension_event` | Listed and stoppable, but their output isn't shown. Stopping relies on the exact wording of the `/task-kill` dialogs. |
-| Goals | Partial | None: uses `/goal` and a file | Reads omo's private goal file, whose format can change. |
-| Accounts | Partial | `get_provider_accounts`, `login_start`, `login_cancel`, `account_reset`, `get_auth_providers`, `logout`, `account_order`, `account_pin`, `account_remove`, `login_api_key`, `verify_api_key`, `test_provider_account` | Sign-in and unblock work for Claude and ChatGPT. No sign-out, account order, or API keys. |
+| Safe resend | Full | `get_effect_status`, `get_pending_inputs` | After you quit Vellkite, a message that the engine didn't get comes back to the message box and isn't sent by itself. |
+| Queued messages | Full | `queue_update`, `dequeue_message`, `edit_queued_message`, `clear_queue`, `get_steering_messages`, `get_follow_up_messages` | The engine doesn't report attached images, so the queue shows only the ones that you sent since you opened the thread. An edit keeps them. |
+| Live thread status | Full | `subscribe_sessions`, `unsubscribe_sessions`, `session_status`, `session_opened` | Vellkite follows each engine and terminal on this computer. Threads in a terminal send no notifications. |
+| Titles, **Done**, and archive | Full | `set_session_name`, `set_session_settled`, `set_session_archived` | The list of the OmO app doesn't show changes from Vellkite unless the app reads them from omo. |
+| Background work | Full | `list_background`, `eval_cells.list`, `eval_cells.peek`, `eval_cells.stop` | The engine can stop all commands, but not one of several. For that, Vellkite asks the agent. The engine also doesn't share what commands print. Vellkite uses `session_lifecycle` instead of `background_set`, because it includes watches. |
+| Subagents | Full | `extension_event`, `extension_request` | Uses `omo.task.list`, `omo.task.output`, and `omo.task.cancel`, which `rpc.md` doesn't describe. You can't write to a subagent. |
+| Goals | Full | None: uses `/goal`, status events, and a file | The engine reports the status, but the text of the goal is only in omo's file. If that format changes, Vellkite shows the status without the text. |
+| Accounts | Full | `get_provider_accounts`, `login_start`, `login_cancel`, `account_reset`, `get_auth_providers`, `logout`, `account_order`, `account_pin`, `account_remove`, `login_api_key`, `verify_api_key`, `test_provider_account` | Warnings and limits appear only for Claude and ChatGPT. You can undo a pinned account, but not pin one. |
 
 ## Can support
 
@@ -114,7 +115,7 @@ Vellkite was ready for v1 when both of these were true.
 | Covered another way | `steer`, `new_session`, `switch_session`, `import_jsonl`, `attach_session`, `reclaim_session`, `release_attachment`, `detach_connection`, `close_session`, `retire_session`, `find_session`, `get_messages`, `get_snapshot`, `get_last_assistant_text`, `cycle_model`, `cycle_thinking_level`, `get_model_thinking_level`, `agent_end`, `turn_start`, `command_invocation`, `skill_invocation` | The commands and events that Vellkite uses already do this. |
 | Editors for settings, skills, and MCP servers | `get_project_settings`, `set_project_setting`, `read_project_file`, `write_project_file`, `get_project_mcp_servers`, `set_project_mcp_servers`, `read_project_skill_file`, `write_project_skill_file`, `read_user_skill_file`, `write_user_skill_file`, `set_favorite_models`, `set_scoped_models`, `set_steering_mode`, `set_follow_up_mode` | A code editor or omo itself does this better. |
 | Direct shell and realtime audio | `bash`, `abort_bash`, `record_bash_result`, `cleanup_bash_output`, `bash_execution_update`, `realtime` | Vellkite supervises an agent. It isn't a terminal, and shared hosts refuse realtime audio. |
-| Features of omo's own apps | `extension_request`, `read_extension_state`, `set_telemetry_consent` | For example onboarding, feedback, telemetry, and browser control. |
+| Features of omo's own apps | `read_extension_state`, `set_telemetry_consent` | For example onboarding, feedback, telemetry, and browser control. |
 
 ## Update the registry
 
@@ -134,13 +135,13 @@ The first line is always the engine version. If it's missing, the engine didn't 
 The engine doesn't list its events. To find new ones, set `DOCS` to the `docs` folder of the new version and run this command:
 
 ```sh
-DOCS=~/.omo/binary-runtime/5.1.201/docs
+DOCS=~/.omo/binary-runtime/5.1.202/docs
 sed -n '/^### Event Types/,/^### session_closed/p' "$DOCS/rpc.md" |
   grep -oE '^\| `[a-z_]+`' | tr -d '|` ' | sort -u |
   while read -r name; do grep -qF "\`$name\`" FEATURES.md || echo "$name"; done
 ```
 
-These checks don't find new options of known commands, new events of extensions, or removed features. They also miss capabilities that only a shared host reports, such as `socket_auth`: 9 of the 115 in omo 5.1.201. For those, read `CHANGELOG.md` next to the `docs` folder.
+These checks don't find new options of known commands, new events of extensions, or removed features. They also miss capabilities that only a shared host reports, such as `socket_auth`: 9 of the 116 in omo 5.1.202. For those, read `CHANGELOG.md` next to the `docs` folder.
 
 ### Record a change
 
@@ -150,11 +151,11 @@ These checks don't find new options of known commands, new events of extensions,
 
 ### Known capabilities
 
-The capabilities that omo 5.1.201 reports. They tell a client what the engine can do, and most belong to a feature above.
+The capabilities that omo 5.1.202 reports. They tell a client what the engine can do, and most belong to a feature above.
 
 <details>
-<summary>115 capabilities</summary>
+<summary>116 capabilities</summary>
 
-`multi_session`, `session_spawns_v1`, `snapshot_cursor`, `ui_answer_ledger`, `secret_input_v1`, `dialog_observer`, `session_lifecycle`, `expected_host_instance`, `attach_session`, `session_replaced_origin`, `release_attachment`, `release_caller_aware`, `reclaim_session`, `auto_title_sessions`, `media_placeholders`, `durable_client_message_id`, `effect_ledger`, `subscription_limits`, `resolve_path`, `find_session`, `remembered_permissions`, `steer_when_idle`, `continue_from_leaf`, `abort_keep_queued`, `stop_keep_person_queued`, `eval_cells`, `background_set`, `auth_key_verify`, `provider_account_test`, `account_reset`, `queued_message_revision`, `expected_durable_session_v1`, `tool_barrier`, `user_activity`, `session_model_scope`, `session_model_apply_v1`, `session_held`, `session_row_hold`, `external_admission_position`, `delivery_notice`, `resume_session`, `resume_session_guarded_admission_v1`, `stream_start_timeout_state`, `attended`, `person_inputs`, `observe_reads`, `entries_tail`, `set_permission_preset_v1`, `prompt_answerer`, `retain_on_disconnect`, `open_session_header_cwd`, `open_session_fork`, `detach_connection`, `delegated_connection_v1`, `delegation_roles_v1`, `peer_agent_role_v1`, `same_account_delegation_v1`, `machine_op_v1`, `machine_op_identity_guard_v1`, `unload_session`, `unload_refuse_deliveries`, `unload_graceful`, `unload_session_dry_run`, `client_identity`, `move_session`, `move_session_revoke`, `move_session_copy`, `move_session_export_inline`, `move_session_import_files`, `move_session_import_session_dir`, `move_session_import_open`, `move_session_inline_max_bytes:1048576`, `move_session_identity`, `move_session_prepare_repository`, `move_session_prepare_occupied`, `move_session_status_landed_path`, `move_session_status_writable`, `move_session_status_landing`, `release_session_expect_id`, `move_session_ownership`, `session_relocation`, `session_context`, `session_kind`, `session_status`, `auto_title_per_session`, `durable_session_id`, `moved_path_guard`, `prompt_surface`, `prompt_surface_chat`, `browser_engine`, `host_tools`, `inline_html`, `session_env`, `retry_fallback_profile`, `retry_fallback_reasons`, `session_persona`, `session_persona_durable`, `session_grants`, `session_persistence_none`, `session_tools_none_enforced`, `session_retirement`, `retire_session`, `telemetry_consent`, `permission_preset_accept_edits`, `permission_preset_auto`, `warm`, `park_claim`, `tool_runtime:in-process`, `offload_api`, `extension_events`, `custom_unsupported`, `handoff_admission`, `endpoint_owner_fence`, `runtime_identity_handover`, `socket_auth`
+`multi_session`, `session_spawns_v1`, `snapshot_cursor`, `ui_answer_ledger`, `secret_input_v1`, `dialog_observer`, `session_lifecycle`, `expected_host_instance`, `attach_session`, `session_replaced_origin`, `release_attachment`, `release_caller_aware`, `reclaim_session`, `auto_title_sessions`, `media_placeholders`, `durable_client_message_id`, `effect_ledger`, `subscription_limits`, `resolve_path`, `find_session`, `remembered_permissions`, `steer_when_idle`, `continue_from_leaf`, `abort_keep_queued`, `stop_keep_person_queued`, `eval_cells`, `background_set`, `auth_key_verify`, `provider_account_test`, `account_reset`, `queued_message_revision`, `expected_durable_session_v1`, `tool_barrier`, `user_activity`, `session_model_scope`, `session_model_apply_v1`, `session_held`, `session_row_hold`, `external_admission_position`, `delivery_notice`, `resume_session`, `resume_session_guarded_admission_v1`, `stream_start_timeout_state`, `attended`, `person_inputs`, `observe_reads`, `entries_tail`, `set_permission_preset_v1`, `prompt_answerer`, `retain_on_disconnect`, `open_session_header_cwd`, `open_session_fork`, `detach_connection`, `delegated_connection_v1`, `delegation_roles_v1`, `peer_agent_role_v1`, `same_account_delegation_v1`, `machine_op_v1`, `machine_op_identity_guard_v1`, `unload_session`, `unload_refuse_deliveries`, `unload_graceful`, `unload_session_dry_run`, `client_identity`, `move_session`, `move_session_revoke`, `move_session_copy`, `move_session_export_inline`, `move_session_import_files`, `move_session_import_session_dir`, `move_session_import_open`, `move_session_inline_max_bytes:1048576`, `move_session_identity`, `move_session_prepare_repository`, `move_session_prepare_occupied`, `move_session_status_landed_path`, `move_session_status_writable`, `move_session_status_landing`, `release_session_expect_id`, `move_session_ownership`, `session_relocation`, `session_context`, `session_kind`, `session_status`, `auto_title_per_session`, `durable_session_id`, `moved_path_guard`, `prompt_surface`, `prompt_surface_chat`, `browser_engine`, `host_tools`, `inline_html`, `session_env`, `retry_fallback_profile`, `retry_fallback_reasons`, `session_persona`, `session_persona_durable`, `session_grants`, `session_persistence_none`, `session_tools_none_enforced`, `session_retirement`, `retire_session`, `telemetry_consent`, `permission_preset_accept_edits`, `permission_preset_auto`, `warm`, `park_claim`, `tool_runtime:in-process`, `offload_api`, `extension_events`, `custom_unsupported`, `handoff_admission`, `endpoint_owner_fence`, `runtime_identity_handover`, `socket_auth`, `steer_as_text`
 
 </details>

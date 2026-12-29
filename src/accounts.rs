@@ -41,31 +41,119 @@ pub fn signed_in(accounts: &Value) -> bool {
     accounts.any(|account| account["signedOut"] != true && account["signIn"] != "needs_sign_in")
 }
 
+/// An account of a provider, as you manage it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Account {
+    /// What the engine calls it.
+    pub name: String,
+    pub label: String,
+    /// What keeps it from being used.
+    pub trouble: Option<String>,
+    pub signed_out: bool,
+    pub pinned: bool,
+    /// The latest request of this thread used it.
+    pub active: bool,
+}
+
+/// A way to use models: a subscription that you sign in to, or an API key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Provider {
+    pub id: String,
+    pub name: String,
+    pub subscription: bool,
+    pub configured: bool,
+    /// Where the key comes from. omo can only remove the ones that it stores.
+    pub source: Option<String>,
+    /// The end of the key.
+    pub hint: Option<String>,
+    /// Changes with each sign-in.
+    pub login: Option<String>,
+}
+
+/// The accounts in the engine's answer, in its order.
+pub fn accounts(answer: &Value) -> Vec<Account> {
+    let accounts = answer["accounts"].as_array().into_iter().flatten();
+    let accounts = accounts.filter_map(|record| {
+        let name = record["name"].as_str()?;
+        Some(Account {
+            name: name.into(),
+            label: match record["displayName"].as_str() {
+                Some(label) => format!("{label} ({name})"),
+                None => name.into(),
+            },
+            trouble: trouble(record),
+            signed_out: record["signedOut"] == true || record["signIn"] == "needs_sign_in",
+            pinned: record["pinned"] == true,
+            active: record["active"] == true,
+        })
+    });
+    accounts.collect()
+}
+
+pub fn providers(answer: &Value) -> Vec<Provider> {
+    let text = |value: &Value| value.as_str().map(str::to_string);
+    let rows = answer["providers"].as_array().into_iter().flatten();
+    let rows = rows.filter_map(|row| {
+        let id = text(&row["id"])?;
+        Some(Provider {
+            name: match &*id {
+                "anthropic-subscription" | "chatgpt-subscription" => {
+                    usage::provider_name(&id).into()
+                }
+                _ => text(&row["name"]).unwrap_or(id.clone()),
+            },
+            subscription: row["authType"] == "oauth",
+            configured: row["status"]["configured"] == true,
+            source: text(&row["status"]["source"]),
+            hint: text(&row["keyHint"]),
+            login: text(&row["loginId"]),
+            id,
+        })
+    });
+    rows.collect()
+}
+
+/// The names in the order that has the account one place earlier.
+pub fn moved_up(accounts: &[Account], name: &str) -> Vec<String> {
+    let usable = accounts.iter().filter(|account| !account.signed_out);
+    let mut names: Vec<_> = usable.map(|account| account.name.clone()).collect();
+    if let Some(ix) = names.iter().position(|other| other == name)
+        && ix > 0
+    {
+        names.swap(ix, ix - 1);
+    }
+    names
+}
+
+/// Why the engine doesn't use an account.
+fn trouble(record: &Value) -> Option<String> {
+    let blocked = record["blocked"] == true;
+    if record["signIn"] == "needs_sign_in"
+        || record["signedOut"] == true
+        || record["blockedReason"] == "auth_error"
+    {
+        return Some("needs you to sign in again".into());
+    }
+    if record["paused"] == true || record["blockedReason"] == "rate_limit" {
+        let until = record["blockedUntil"].as_i64();
+        return Some(match until.and_then(DateTime::from_timestamp_millis) {
+            Some(time) => {
+                let time = time.with_timezone(&Local).format("%a %H:%M");
+                format!("reached its limit. The engine tries again {time}")
+            }
+            None => "reached its limit".into(),
+        });
+    }
+    blocked.then(|| "is blocked".into())
+}
+
 /// The problems in the engine's list of a provider's accounts.
 pub fn problems(provider: &str, accounts: &Value) -> Vec<Problem> {
     let accounts = accounts.as_array().map(Vec::as_slice).unwrap_or_default();
     let problem = |record: &Value| {
         let account = record["name"].as_str()?;
         let blocked = record["blocked"] == true;
-        let what = if record["signIn"] == "needs_sign_in"
-            || record["signedOut"] == true
-            || record["blockedReason"] == "auth_error"
-        {
-            "needs you to sign in again".into()
-        } else if record["paused"] == true || record["blockedReason"] == "rate_limit" {
-            let until = record["blockedUntil"].as_i64();
-            match until.and_then(DateTime::from_timestamp_millis) {
-                Some(time) => {
-                    let time = time.with_timezone(&Local).format("%a %H:%M");
-                    format!("reached its limit. The engine tries again {time}")
-                }
-                None => "reached its limit".to_string(),
-            }
-        } else if blocked {
-            "is blocked".into()
-        } else {
-            return None;
-        };
+        let what = trouble(record)?;
         let name = usage::provider_name(provider);
         let text = match accounts.len() {
             1 => format!("{name} {what}."),
@@ -107,6 +195,20 @@ mod tests {
         assert!(!signed_in(&json!([])));
         assert!(!signed_in(&json!([out, expired])));
         assert!(signed_in(&json!([out, {"name": "c", "route": "siwc"}])));
+    }
+
+    #[test]
+    fn moves_an_account_up_among_the_usable_ones() {
+        let answer = json!({"accounts": [
+            {"name": "a", "displayName": "Work"},
+            {"name": "out", "signedOut": true},
+            {"name": "b", "pinned": true},
+        ]});
+        let accounts = accounts(&answer);
+        assert_eq!(accounts[0].label, "Work (a)");
+        assert!(accounts[1].trouble.is_some() && accounts[2].pinned);
+        assert_eq!(moved_up(&accounts, "b"), ["b", "a"]);
+        assert_eq!(moved_up(&accounts, "a"), ["a", "b"]);
     }
 
     #[test]

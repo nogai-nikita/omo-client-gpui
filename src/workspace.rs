@@ -97,15 +97,22 @@ enum Row {
     Draft(Entity<ThreadView>),
     /// A thread, and the text in it that was searched for.
     Thread(Box<ThreadInfo>, Option<String>),
-    /// Shows or hides that many done threads.
-    Done(usize),
+    /// Shows or hides that many threads.
+    Fold(Fold, usize),
+}
+
+/// Threads at the end of the list that stay hidden until you want to see them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Fold {
+    Done,
+    Archived,
 }
 
 #[derive(Clone, PartialEq)]
 enum Target {
     Draft(Entity<ThreadView>),
     Thread(String),
-    Done,
+    Fold(Fold),
 }
 
 impl Row {
@@ -113,7 +120,7 @@ impl Row {
         match (self, target) {
             (Self::Thread(thread, _), Target::Thread(id)) => thread.session_id == *id,
             (Self::Draft(view), Target::Draft(target)) => view == target,
-            (Self::Done(_), Target::Done) => true,
+            (Self::Fold(fold, _), Target::Fold(target)) => fold == target,
             _ => false,
         }
     }
@@ -122,7 +129,7 @@ impl Row {
         match self {
             Self::Thread(thread, _) => Some(Target::Thread(thread.session_id.clone())),
             Self::Draft(view) => Some(Target::Draft(view.clone())),
-            Self::Done(_) => Some(Target::Done),
+            Self::Fold(fold, _) => Some(Target::Fold(*fold)),
             Self::Heading(_) => None,
         }
     }
@@ -130,7 +137,7 @@ impl Row {
 
 pub struct Workspace {
     threads: Vec<ThreadInfo>,
-    show_done: bool,
+    unfolded: HashSet<Fold>,
     by_project: bool,
     search: Entity<InputState>,
     highlighted: Option<Target>,
@@ -191,7 +198,7 @@ impl Workspace {
         }
         let mut this = Self {
             threads: Vec::new(),
-            show_done: false,
+            unfolded: HashSet::new(),
             by_project: false,
             found: None,
             _search: Task::ready(()),
@@ -500,10 +507,14 @@ impl Workspace {
                     this.drafts.retain(|draft| *draft != view);
                     this.keep_view(session_id.clone(), view.clone());
                     let mut listed = this.threads.iter();
-                    let done =
-                        |thread: &&ThreadInfo| thread.done && thread.session_id == *session_id;
-                    if let Some(thread) = listed.find(done).cloned() {
-                        this.store_done(&thread, false, cx);
+                    let thread = listed.find(|thread| thread.session_id == *session_id);
+                    if let Some(thread) = thread.cloned() {
+                        if thread.done {
+                            this.store_done(&thread, false, cx);
+                        }
+                        if thread.archived {
+                            this.set_archived(&thread, false, cx);
+                        }
                     }
                     if let Err(error) = threads::mark_used(session_id) {
                         let text = format!("Could not save when the thread was used: {error:#}");
@@ -523,9 +534,12 @@ impl Workspace {
         if self.active && self.current.as_ref() == Some(view) {
             return;
         }
-        let Some(id) = view.read(cx).session_id().cloned() else {
-            return;
-        };
+        if let Some(id) = view.read(cx).session_id().cloned() {
+            self.tell_of(id, text, cx);
+        }
+    }
+
+    fn tell_of(&mut self, id: String, text: &str, cx: &mut Context<Self>) {
         let thread = self.threads.iter().find(|thread| thread.session_id == id);
         let title = thread.map_or("Vellkite".into(), |thread| thread.title.clone());
         let text: String = text.chars().take(200).collect();
@@ -584,8 +598,20 @@ impl Workspace {
         self.store(thread, command, cx);
     }
 
-    /// Saves a change in omo, so its other apps see it. Vellkite has its own note.
+    /// Only omo keeps this.
+    fn set_archived(&mut self, thread: &ThreadInfo, archived: bool, cx: &mut Context<Self>) {
+        let command = json!({"type": "set_session_archived", "archived": archived});
+        self.store(thread, command, cx);
+    }
+
+    /// Saves a change in omo, so its other apps see it.
     fn store(&mut self, thread: &ThreadInfo, command: Value, cx: &mut Context<Self>) {
+        // Vellkite has its own note of the others.
+        let failed = if command["type"] == "set_session_archived" {
+            "omo couldn't save this change"
+        } else {
+            "Only Vellkite shows this change, because omo couldn't save it"
+        };
         let config = config_of(thread);
         let storing = cx.background_spawn(async move { host::change(&config, command) });
         cx.spawn(async move |this, cx| {
@@ -593,9 +619,7 @@ impl Workspace {
             // Fails only if the window closed meanwhile.
             let _ = this.update(cx, |this, cx| {
                 if let Err(error) = stored {
-                    let text = format!(
-                        "Only Vellkite shows this change, because omo couldn't save it: {error:#}"
-                    );
+                    let text = format!("{failed}: {error:#}");
                     this.notice = Some((text.into(), true));
                 }
                 this.refresh(cx);
@@ -643,6 +667,16 @@ impl Workspace {
                     self.live.remove(&id);
                 }
                 Update::Listed => {}
+                Update::News(id, news) => {
+                    let view = self.views.get(&id).map(|view| view.read(cx));
+                    // An open thread tells more by itself. Others, such as subagents,
+                    // aren't in the list.
+                    let open = view.is_some_and(|view| view.is_connected());
+                    let listed = self.threads.iter().any(|thread| thread.session_id == id);
+                    if listed && !open {
+                        self.tell_of(id, news, cx);
+                    }
+                }
             }
         }
         cx.notify();
@@ -717,12 +751,16 @@ impl Workspace {
                 self.highlighted = None;
                 self.open_draft(view, window, cx);
             }
-            Some(Row::Done(_)) => {
-                self.show_done = !self.show_done;
-                cx.notify();
-            }
+            Some(Row::Fold(fold, _)) => self.toggle(fold, cx),
             Some(Row::Heading(_)) | None => {}
         }
+    }
+
+    fn toggle(&mut self, fold: Fold, cx: &mut Context<Self>) {
+        if !self.unfolded.remove(&fold) {
+            self.unfolded.insert(fold);
+        }
+        cx.notify();
     }
 
     /// The thread list. In a search, matching titles and projects come first.
@@ -734,7 +772,7 @@ impl Workspace {
                 rows.push(Row::Heading("Drafts".into()));
                 rows.extend(self.drafts.iter().cloned().map(Row::Draft));
             }
-            rows.extend(groups::rows(&self.threads, self.by_project, self.show_done));
+            rows.extend(groups::rows(&self.threads, self.by_project, &self.unfolded));
             return rows;
         }
         let (named, others): (Vec<_>, Vec<_>) = self.threads.iter().partition(|thread| {
@@ -991,13 +1029,24 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_done(&self, count: usize, highlighted: bool, cx: &mut Context<Self>) -> AnyElement {
-        let arrow = if self.show_done { "▾" } else { "▸" };
+    fn render_fold(
+        &self,
+        fold: Fold,
+        count: usize,
+        highlighted: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = self.unfolded.contains(&fold);
+        let arrow = if open { "▾" } else { "▸" };
+        let (id, name) = match fold {
+            Fold::Done => ("done", "Done"),
+            Fold::Archived => ("archived", "Archived"),
+        };
         let (hover, ring) = (cx.theme().muted, cx.theme().ring);
         h_flex()
-            .id("done")
+            .id(id)
             .role(Role::Button)
-            .aria_expanded(self.show_done)
+            .aria_expanded(open)
             .border_1()
             .border_color(gpui_kit::transparent_black())
             .hover(move |row| row.bg(hover))
@@ -1008,11 +1057,10 @@ impl Workspace {
             .cursor_pointer()
             .text_sm()
             .text_color(cx.theme().muted_foreground)
-            .child(format!("{arrow} Done ({count})"))
-            .on_click(cx.listener(|this, _, _, cx| {
+            .child(format!("{arrow} {name} ({count})"))
+            .on_click(cx.listener(move |this, _, _, cx| {
                 this.highlighted = None;
-                this.show_done = !this.show_done;
-                cx.notify();
+                this.toggle(fold, cx);
             }))
             .into_any_element()
     }
@@ -1437,8 +1485,8 @@ impl Render for Workspace {
                                             highlighted,
                                             cx,
                                         ),
-                                        Row::Done(count) => {
-                                            this.render_done(*count, highlighted, cx)
+                                        Row::Fold(fold, count) => {
+                                            this.render_fold(*fold, *count, highlighted, cx)
                                         }
                                     }
                                 };
@@ -1482,26 +1530,29 @@ mod tests {
 
     #[test]
     fn project_groups_keep_recency_and_separate_pinned_and_done() {
-        let mut threads = ["a", "b", "c", "d", "e"].map(thread);
+        let mut threads = ["a", "b", "c", "d", "e", "f"].map(thread);
         threads[1].project = "other".into();
         threads[3].pinned = true;
         threads[4].pinned = true;
         threads[4].done = true;
-        let labels = |show_done| {
-            groups::rows(&threads, true, show_done)
+        threads[5].done = true;
+        threads[5].archived = true;
+        let labels = |unfolded: &[Fold]| {
+            groups::rows(&threads, true, &unfolded.iter().copied().collect())
                 .into_iter()
                 .map(|row| match row {
                     Row::Heading(label) => label,
                     Row::Thread(thread, _) => thread.session_id,
-                    Row::Done(count) => format!("Done {count}"),
+                    Row::Fold(fold, count) => format!("{fold:?} {count}"),
                     Row::Draft(_) => unreachable!("only the workspace adds drafts"),
                 })
                 .collect::<Vec<_>>()
         };
-        let mut expected = vec!["Pinned", "d", "test", "a", "c", "other", "b", "Done 1"];
-        assert_eq!(labels(false), expected);
-        expected.push("e");
-        assert_eq!(labels(true), expected);
+        let top = ["Pinned", "d", "test", "a", "c", "other", "b"];
+        let with = |rest: &[&'static str]| [&top[..], rest].concat();
+        assert_eq!(labels(&[]), with(&["Done 1", "Archived 1"]));
+        let all = with(&["Done 1", "e", "Archived 1", "f"]);
+        assert_eq!(labels(&[Fold::Done, Fold::Archived]), all);
     }
 
     #[gpui_kit::test]

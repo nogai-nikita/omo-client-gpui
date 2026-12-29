@@ -11,6 +11,8 @@ use gpui_kit::{
 pub(super) struct Inspector {
     focus: FocusHandle,
     content: Content,
+    /// What to ask the engine for the current output.
+    source: Option<Value>,
     notice: String,
 }
 
@@ -50,6 +52,7 @@ impl Inspector {
                 offset: Point::default(),
                 drag: None,
             }),
+            source: None,
             notice: String::new(),
         }
     }
@@ -65,8 +68,14 @@ impl Inspector {
         Self {
             focus: cx.focus_handle(),
             content: Content::Output(title, state),
+            source: None,
             notice: String::new(),
         }
+    }
+
+    pub(super) fn refreshed_by(mut self, command: Value) -> Self {
+        self.source = Some(command);
+        self
     }
 }
 
@@ -542,6 +551,16 @@ impl ThreadView {
             }
             Content::Output(title, state) => {
                 bar = bar.child(div().flex_1().min_w_0().truncate().child(title.clone()));
+                bar = bar.children(inspector.source.clone().map(|command| {
+                    let title = title.clone();
+                    Button::new("refresh-output")
+                        .small()
+                        .ghost()
+                        .label("Refresh")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.show_output(title.clone(), command.clone(), window, cx);
+                        }))
+                }));
                 div()
                     .flex_1()
                     .min_h_0()

@@ -37,14 +37,14 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::{
-    accounts::{self, Problem},
+    accounts::{self, Account, Problem, Provider},
     attachments::{self, Attachment},
     background::{self, Job, Kind},
     engine::{APPROVAL_MODES, Engine, EngineConfig, EngineEvent, Source},
     folder::{self, Git},
     goal::{self, Goal},
     menu::Menu,
-    oneoff,
+    oneoff, outbox,
     picker::{self, Entry},
     picture::{self, Picture},
     prompts,
@@ -64,12 +64,13 @@ mod scroll;
 #[cfg(test)]
 mod scroll_tests;
 mod session;
+mod sign_ins;
 mod turns;
 
 pub use panel::window_bar;
 pub use scroll::Place;
 pub use session::ThreadEvent;
-use session::{Dialog, Model, Phase, Question, Queued, Request, Session, StopStep};
+use session::{Dialog, Model, Phase, Question, Queued, Request, Session};
 
 /// The most width that the messages and the message box take. They fill all but very
 /// wide windows, where lines would get too long to read.
@@ -317,6 +318,13 @@ impl ThreadView {
         self.session.label = "Opening…".into();
         self.session.config = Some(config.clone());
         self.session.unlisted = !matches!(config.source, Source::Session { .. });
+        match outbox::folder() {
+            Ok(folder) => match &config.source {
+                Source::Session { id, .. } => self.session.restore_unconfirmed(folder, id),
+                _ => self.session.outbox = Some(folder),
+            },
+            Err(error) => self.fail(format!("{error:#}"), cx),
+        }
         if let Source::Session { file, .. } = &config.source {
             self.session.file = Some(file.clone());
             match threads::preview(file) {
@@ -397,7 +405,7 @@ impl ThreadView {
             .request(json!({"type": "get_commands"}), Request::Commands);
         self.session.request_trust(false);
         self.session.request_accounts();
-        self.load_subagents(cx);
+        self.load_subagents();
         self.read_git(cx);
         cx.notify();
     }
@@ -440,6 +448,12 @@ impl ThreadView {
         cx.notify();
     }
 
+    fn stop_jobs(&mut self, cx: &mut Context<Self>) {
+        let command = json!({"type": "interrupt", "background": "stop"});
+        self.session.request(command, Request::StopJob);
+        cx.notify();
+    }
+
     /// The skills and commands that fit what you type.
     fn suggestions(&self, cx: &App) -> Vec<Entry> {
         let input = self.input.read(cx);
@@ -478,38 +492,38 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn load_subagents(&mut self, cx: &mut Context<Self>) {
+    fn load_subagents(&mut self) {
         self.session.subagents.clear();
-        let Some(EngineConfig {
-            source: Source::Session { id, .. },
-            ..
-        }) = self.session.config.clone()
-        else {
-            return;
-        };
-        let reading = cx.background_spawn(async move { subagents::stored(&id) });
-        cx.spawn(async move |this, cx| {
-            let stored = reading.await;
+        let config = self.session.config.as_ref().map(|config| &config.source);
+        if let Some(Source::Session { id, .. }) = config {
+            let id = id.clone();
+            self.session.request_subagents(&id);
+        }
+    }
+
+    /// Shows what a subagent or a job wrote so far.
+    fn show_output(
+        &mut self,
+        title: String,
+        command: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let again = command.clone();
+        let answer = self.session.ask(command);
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.recv().await.unwrap_or_default();
+            let data = &answer["data"];
+            let texts = [&data["transcript"], &data["outputTail"], &data["reason"]];
+            let texts = texts.into_iter().chain([&answer["error"]]);
+            let text = texts
+                .filter_map(Value::as_str)
+                .find(|text| !text.is_empty());
+            let text = text.unwrap_or("Nothing yet.").to_string();
             // Fails only if the window closed meanwhile.
-            let _ = this.update(cx, |this, cx| {
-                match stored {
-                    Ok(stored) => {
-                        // What the engine reported meanwhile is newer.
-                        let known = |task: &&Value| {
-                            this.session
-                                .subagents
-                                .iter()
-                                .any(|agent| task["task_id"] == *agent.id)
-                        };
-                        let new: Vec<_> = stored.iter().filter(|task| !known(task)).collect();
-                        subagents::update(&mut this.session.subagents, new);
-                    }
-                    Err(error) => this.change(cx, |this| {
-                        let text = format!("Could not list the subagents: {error:#}");
-                        this.session.transcript.push_notice(text, true);
-                        Vec::new()
-                    }),
-                }
+            let _ = this.update_in(cx, |this, window, cx| {
+                let inspector = inspector::Inspector::output(title, text, window, cx);
+                this.inspector = Some(inspector.refreshed_by(again));
                 cx.notify();
             });
         })
@@ -543,8 +557,8 @@ impl ThreadView {
     }
 
     fn stop_subagent(&mut self, id: String, cx: &mut Context<Self>) {
-        self.session.stopping = Some((id, StopStep::Select));
-        self.run_command("/task-kill", cx);
+        self.session.stop_subagent(id);
+        cx.notify();
     }
 
     fn fail(&mut self, reason: String, cx: &mut Context<Self>) {
@@ -729,7 +743,10 @@ impl ThreadView {
     fn restore_uncertain(&mut self, cx: &mut Context<Self>) {
         self.change(cx, |this| {
             for sent in &this.session.uncertain {
-                this.session.transcript.push_sent(sent);
+                // The ones from before Vellkite quit may never have been sent.
+                if !this.session.restored.contains(&sent.id) {
+                    this.session.transcript.push_sent(sent);
+                }
             }
             Vec::new()
         });
@@ -741,7 +758,10 @@ impl ThreadView {
     fn warn_uncertain(&mut self, cx: &mut Context<Self>) {
         let warned = matches!(self.session.transcript.items().last(),
             Some(Item::Notice { text, .. }) if text == UNCONFIRMED);
-        if !self.session.uncertain.is_empty() && !warned {
+        let mut uncertain = self.session.uncertain.iter();
+        // The ones from before Vellkite quit aren't sent again by themselves.
+        let resent = uncertain.any(|sent| !self.session.restored.contains(&sent.id));
+        if resent && !warned {
             self.notice(UNCONFIRMED, true, cx);
         }
     }
@@ -961,6 +981,10 @@ impl ThreadView {
             "/model" => self.open_models(window, cx),
             "/thinking" => self.open_thinking(window, cx),
             "/trust" => self.session.request_trust(true),
+            "/login" => {
+                let view = cx.entity();
+                window.defer(cx, move |window, cx| sign_ins::open(view, window, cx));
+            }
             _ => return false,
         }
         true
@@ -1009,6 +1033,29 @@ impl ThreadView {
             input.insert(text, window, cx);
         });
         self.focus(window, cx);
+    }
+
+    /// Puts messages that the engine doesn't have back in the message box.
+    fn take_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for sent in std::mem::take(&mut self.session.returned) {
+            self.insert_prompt(&sent.text, window, cx);
+            self.attachments.extend(sent.images);
+        }
+        cx.notify();
+    }
+
+    fn queued_images(&self, message: &Queued) -> &[Arc<Image>] {
+        let images = message.sent_id.as_ref();
+        let images = images.and_then(|id| self.session.sent_images.get(id));
+        images.map(Vec::as_slice).unwrap_or_default()
+    }
+
+    fn prepare_queue_pictures(&mut self, cx: &mut Context<Self>) {
+        let queue = self.session.queue.iter();
+        let shown =
+            queue.flat_map(|message| self.queued_images(message).iter().take(MAX_THUMBNAILS));
+        let shown: Vec<_> = shown.cloned().collect();
+        self.prepare_pictures(shown, cx);
     }
 
     fn save_prompt(&mut self, cx: &mut Context<Self>) {
@@ -1727,7 +1774,10 @@ impl ThreadView {
                     cx.notify();
                 }));
             let text = div().min_w_0().flex_1().line_clamp(3).text_ellipsis();
-            v_flex().child(
+            let images = self.queued_images(message);
+            // Messages in the thread count from the start.
+            let images = (!images.is_empty()).then(|| self.thumbnails(usize::MAX - ix, images, cx));
+            v_flex().children(images).child(
                 h_flex()
                     .gap_1()
                     .items_start()
@@ -2559,6 +2609,10 @@ impl Render for ThreadView {
             self.focus(window, cx);
         }
         self.prepare_pictures(self.attachments.clone(), cx);
+        self.prepare_queue_pictures(cx);
+        if !self.session.returned.is_empty() {
+            cx.defer_in(window, |this, window, cx| this.take_back(window, cx));
+        }
         let view = cx.entity();
         let can_send = self.can_send(cx);
         let send_label = if self.session.busy { "Steer" } else { "Send" };
@@ -3729,51 +3783,41 @@ mod tests {
             );
         });
         act(&|window, cx| window.click(("stop-subagent", 0_usize), cx));
-        assert_eq!(next()["message"], "/task-kill");
+        let stop = next();
+        assert_eq!(
+            (&stop["name"], &stop["data"]["task_id"]),
+            (&json!("omo.task.cancel"), &json!("st_1"))
+        );
         act(&|_, cx| {
-            // These name the subagent, but don't ask whether to stop it.
-            for (id, method) in [("x", "select"), ("y", "confirm")] {
-                receive(
-                    json!({"type": "extension_ui_request", "id": id, "method": method,
-                        "title": "Run rm st_1?", "message": "Cancel st_1?",
-                        "options": ["Allow (st_1) once"]}),
-                    cx,
-                );
-            }
-            assert!(sent.try_recv().is_err());
-            view.update(cx, |view, _| {
-                assert_eq!(view.session.dialogs.len(), 2);
-                view.session.dialogs.clear();
+            assert!(view.read(cx).session.stopping.contains("st_1"));
+            let gone = json!({"type": "response", "id": stop["id"], "success": true,
+                "data": {"kind": "not_found", "reason": "Task not found."}});
+            receive(gone, cx);
+            assert!(view.read(cx).session.stopping.is_empty());
+        });
+        act(&|window, cx| window.click(("subagent-output", 0_usize), cx));
+        let read = next();
+        assert_eq!(read["name"], "omo.task.output");
+        act(&|_, cx| {
+            let output = json!({"type": "response", "id": read["id"], "success": true,
+                "data": {"kind": "transcript", "transcript": "assistant: Hi"}});
+            receive(output, cx);
+        });
+        cx.run_until_parked();
+        let mut act = |action: &dyn Fn(&mut Window, &mut App)| {
+            let result = cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                action(window, cx);
             });
-            receive(
-                json!({"type": "extension_ui_request", "id": "k", "method": "select",
-                "title": "Cancel which task?", "options": ["Other (st_2)", "Look (st_1) running"]}),
-                cx,
-            );
-            assert!(view.read(cx).session.dialogs.is_empty());
+            result.unwrap();
+        };
+        act(&|window, cx| {
+            assert!(view.read(cx).inspector.is_some());
+            window.click("refresh-output", cx);
         });
-        assert_eq!(next()["value"], "Look (st_1) running");
-        act(&|_, cx| {
-            receive(
-                json!({"type": "extension_ui_request", "id": "l", "method": "confirm",
-                "title": "Cancel task", "message": "Cancel st_1?"}),
-                cx,
-            );
-        });
-        assert_eq!(next()["confirmed"], true);
-        act(&|_, cx| {
-            // The same question again is not the one you answered.
-            receive(
-                json!({"type": "extension_ui_request", "id": "m", "method": "confirm",
-                    "title": "Cancel task", "message": "Cancel st_1?"}),
-                cx,
-            );
-            assert!(sent.try_recv().is_err());
-            view.update(cx, |view, _| {
-                assert_eq!(view.session.dialogs.len(), 1);
-                view.session.dialogs.clear();
-            });
-        });
+        assert_eq!(next()["name"], "omo.task.output");
+        act(&|window, cx| window.press("escape", cx));
+        act(&|_, cx| assert!(view.read(cx).inspector.is_none()));
 
         act(&|_, cx| {
             let item = |id: &str| json!({"id": id, "label": id});
@@ -3791,6 +3835,10 @@ mod tests {
         });
         act(&|window, cx| window.click(("stop-job", 0_usize), cx));
         assert_eq!(next()["cellId"], "cell");
+        act(&|window, cx| window.click("stop-jobs", cx));
+        assert_eq!(next()["background"], "stop");
+        act(&|window, cx| window.click(("job-output", 0_usize), cx));
+        assert_eq!(next()["type"], "eval_cells.peek");
         act(&|window, cx| window.click(("stop-job", 1_usize), cx));
         let asked = next();
         assert_eq!(asked["type"], "prompt");

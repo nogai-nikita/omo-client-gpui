@@ -1,11 +1,6 @@
 //! The agents that a thread's agent started.
 
-use std::fs;
-
-use anyhow::{Context as _, Result};
 use serde_json::Value;
-
-use crate::host;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Subagent {
@@ -63,38 +58,6 @@ pub fn update<'a>(agents: &mut Vec<Subagent>, tasks: impl IntoIterator<Item = &'
         }
     }
     agents.sort_by(|a, b| (b.running, &b.created).cmp(&(a.running, &a.created)));
-}
-
-/// The omo engine's records of the agents that a thread started. The engine only
-/// reports changes, so this fills in the rest.
-pub fn stored(session_id: &str) -> Result<Vec<Value>> {
-    let projects = host::agent_dir()?.join("projects");
-    let mut found = Vec::new();
-    if !projects.exists() {
-        return Ok(found);
-    }
-    for project in fs::read_dir(projects)? {
-        let tasks = project?.path().join("senpi-task/tasks");
-        if !tasks.exists() {
-            continue;
-        }
-        for file in fs::read_dir(tasks)? {
-            let path = file?.path();
-            if path.extension().is_none_or(|extension| extension != "json") {
-                continue;
-            }
-            let bytes =
-                fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
-            // The engine may be writing this one, and then it reports it too.
-            let Ok(task) = serde_json::from_slice::<Value>(&bytes) else {
-                continue;
-            };
-            if task["parent_session_id"] == session_id {
-                found.push(task);
-            }
-        }
-    }
-    Ok(found)
 }
 
 #[cfg(test)]

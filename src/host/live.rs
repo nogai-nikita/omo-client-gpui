@@ -18,8 +18,11 @@ const RESCAN: Duration = Duration::from_secs(3);
 pub enum Update {
     /// What a thread does now, by session id.
     Status(String, Option<&'static str>),
-    /// A title, the last use, or whether a thread is done changed.
+    /// A title, the last use, or whether a thread is done or archived changed.
     Listed,
+    /// What just happened in a thread, by session id. Whoever uses omo in a terminal
+    /// sees it there.
+    News(String, &'static str),
 }
 
 pub fn follow() -> Result<async_channel::Receiver<Update>> {
@@ -73,6 +76,7 @@ fn follow_host(dir: &Path, socket: &Path, updates: &Sender<Update>) -> Result<()
     let mut host = Host {
         threads: HashMap::new(),
         updates,
+        news: false,
     };
     let (reader, writer) = (&mut connection.reader, &mut connection.writer);
     let subscribe = json!({"type": "subscribe_sessions", "observe": true});
@@ -92,6 +96,7 @@ fn follow_host(dir: &Path, socket: &Path, updates: &Sender<Update>) -> Result<()
             Err(error) => return Err(error),
         }
     }
+    host.news = !socket.starts_with(dir.join(TERMINALS));
     connection.writer.set_read_timeout(None)?;
     engine::read_records(connection.reader, |record| {
         host.receive(&record);
@@ -103,6 +108,8 @@ struct Host<'a> {
     /// By the engine's handle.
     threads: HashMap<String, Thread>,
     updates: &'a Sender<Update>,
+    /// Whether to tell what happens. What was there before isn't news.
+    news: bool,
 }
 
 #[derive(Default)]
@@ -111,7 +118,34 @@ struct Thread {
     busy: bool,
     asks: bool,
     waits: bool,
+    /// Whether someone must answer, and whether the work ended. None until known.
+    known: Option<(bool, bool)>,
     told: Option<&'static str>,
+}
+
+impl Thread {
+    fn news(&mut self, lifecycle: &Value) -> Option<&'static str> {
+        let state = lifecycle["state"].as_str()?;
+        let waits = lifecycle["waitingOn"]["human"].as_array();
+        // The engine also waits for people for a moment between two turns.
+        let asks = waits.into_iter().flatten().any(|wait| {
+            let kind = wait["kind"].as_str();
+            matches!(kind, Some("question" | "approval" | "goal_blocked"))
+        });
+        let ended = ["done", "failed"].contains(&state);
+        let (asked, had_ended) = self.known.replace((asks, ended))?;
+        if asks && !asked {
+            Some("Needs an answer")
+        } else if ended && !had_ended {
+            Some(if state == "failed" {
+                "Failed"
+            } else {
+                "Finished"
+            })
+        } else {
+            None
+        }
+    }
 }
 
 impl Host<'_> {
@@ -153,6 +187,11 @@ impl Host<'_> {
                     let asks = record["lifecycle"]["waitingOn"]["human"].as_array();
                     thread.asks = asks.is_some_and(|asks| !asks.is_empty());
                     thread.waits = !background::jobs(&record["lifecycle"]).is_empty();
+                    let news = thread.news(&record["lifecycle"]).filter(|_| self.news);
+                    if let Some(news) = news {
+                        let id = thread.id.clone();
+                        self.tell(Update::News(id, news));
+                    }
                 }
             }
             _ => return,
@@ -203,6 +242,7 @@ mod tests {
         let mut host = Host {
             threads: HashMap::new(),
             updates: &updates,
+            news: true,
         };
         let status = |handle: &str, status: &str, cause: &str| {
             json!({"type": "session_status", "sessionId": handle, "status": status,
@@ -234,6 +274,32 @@ mod tests {
         assert_eq!(told(), [is("a", None)]);
         host.receive(&status("a", "idle", "rename"));
         assert_eq!(told(), [Update::Listed]);
+
+        let state = |state: &str, kind: &str| {
+            json!({"type": "session_lifecycle", "sessionId": "a",
+                "lifecycle": {"state": state, "waitingOn": {"human": [{"kind": kind}]}}})
+        };
+        let news = |update: Update| match update {
+            Update::News(_, news) => Some(news),
+            _ => None,
+        };
+        // Between two turns of a goal, the engine waits for a moment.
+        for (now, kind) in [
+            ("done", ""),
+            ("running", ""),
+            ("waiting_human", "stalled"),
+            ("running", ""),
+            ("waiting_human", "approval"),
+            ("running", ""),
+            ("done", ""),
+            ("done", ""),
+        ] {
+            host.receive(&state(now, kind));
+        }
+        let told_news: Vec<_> = told().into_iter().filter_map(news).collect();
+        assert_eq!(told_news, ["Needs an answer", "Finished"]);
+        host.receive(&asks(json!([])));
+        told();
 
         host.receive(&status("a", "running", "queue"));
         host.receive(&status("b", "running", "queue"));

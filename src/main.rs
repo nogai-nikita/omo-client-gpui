@@ -14,6 +14,7 @@ mod layout;
 mod menu;
 mod notify;
 mod oneoff;
+mod outbox;
 mod picker;
 mod picture;
 #[cfg(windows)]
