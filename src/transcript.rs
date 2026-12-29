@@ -229,8 +229,9 @@ pub struct Transcript {
     streaming: HashMap<u64, usize>,
     /// Tool items by call id.
     tools: HashMap<String, usize>,
-    /// Sent messages that are shown already but not yet echoed by the engine.
-    unconfirmed: VecDeque<String>,
+    /// The ids and texts of sent messages that are shown already but not yet echoed
+    /// by the engine.
+    unconfirmed: VecDeque<(String, String)>,
     /// The turn so far, and when it started.
     turn: Stats,
     turn_started: Option<i64>,
@@ -252,11 +253,21 @@ impl Transcript {
         self.details.get(&ix)
     }
 
-    /// Shows a sent message right away instead of waiting for the engine.
+    /// Shows a sent message, if it isn't shown yet, instead of waiting for the engine.
     pub fn push_sent(&mut self, sent: &Sent) {
+        let mut shown = self
+            .details
+            .values()
+            .filter_map(|info| info.sent_id.as_ref());
+        if shown.any(|id| *id == sent.id) {
+            return;
+        }
         self.failed = None;
-        self.unconfirmed.push_back(sent.text.clone());
-        self.details.entry(self.items.len()).or_default().at = Some(sent.at);
+        let sent_as = (sent.id.clone(), sent.text.clone());
+        self.unconfirmed.push_back(sent_as);
+        let info = self.details.entry(self.items.len()).or_default();
+        info.at = Some(sent.at);
+        info.sent_id = Some(sent.id.clone());
         self.items.push(Item::User {
             text: sent.text.clone(),
             images: sent.images.clone(),
@@ -283,8 +294,8 @@ impl Transcript {
     }
 
     /// Forgets a sent message the engine refused, so a later echo is not matched to it.
-    pub fn refuse_sent(&mut self, text: &str) {
-        self.take_unconfirmed(text);
+    pub fn refuse_sent(&mut self, id: &str) {
+        self.unconfirmed.retain(|(sent, _)| sent != id);
     }
 
     pub fn push_notice(&mut self, text: impl Into<String>, error: bool) {
@@ -663,10 +674,11 @@ impl Transcript {
                     .filter_map(attachments::decode)
                     .collect();
                 let empty = text.is_empty() && images.is_empty();
-                if !self.take_unconfirmed(&text) && !empty {
+                let id = message["clientMessageId"].as_str();
+                if !self.take_unconfirmed(id, &text) && !empty {
                     let info = self.details.entry(self.items.len()).or_default();
                     info.at = message["timestamp"].as_i64().or((at > 0).then_some(at));
-                    info.sent_id = message["clientMessageId"].as_str().map(str::to_string);
+                    info.sent_id = id.map(str::to_string);
                     self.items.push(Item::User { text, images });
                 }
             }
@@ -839,8 +851,13 @@ impl Transcript {
         Some(Changed(ix))
     }
 
-    fn take_unconfirmed(&mut self, text: &str) -> bool {
-        let found = self.unconfirmed.iter().position(|sent| sent == text);
+    /// Older engines echo no id, so only the text can tell there.
+    fn take_unconfirmed(&mut self, id: Option<&str>, text: &str) -> bool {
+        let mut unconfirmed = self.unconfirmed.iter();
+        let found = unconfirmed.position(|(sent, sent_text)| match id {
+            Some(id) => id == sent,
+            None => sent_text == text,
+        });
         found.and_then(|ix| self.unconfirmed.remove(ix)).is_some()
     }
 }

@@ -69,7 +69,7 @@ mod turns;
 pub use panel::window_bar;
 pub use scroll::Place;
 pub use session::ThreadEvent;
-use session::{Dialog, Model, Phase, Question, Request, Session, StopStep};
+use session::{Dialog, Model, Phase, Question, Queued, Request, Session, StopStep};
 
 /// The most width that the messages and the message box take. They fill all but very
 /// wide windows, where lines would get too long to read.
@@ -159,6 +159,9 @@ pub struct ThreadView {
     compact_input: Entity<TextareaState>,
     /// Holds the typed answer to the dialog named in `answering`.
     answer_input: Entity<TextareaState>,
+    /// The queued message that you change, as it was, and its new text.
+    editing: Option<Queued>,
+    queue_input: Entity<TextareaState>,
     /// Hides what you type for the agent's tools.
     secret_input: Entity<InputState>,
     answering: Option<String>,
@@ -180,7 +183,7 @@ pub struct ThreadView {
     _releasing: Task<()>,
     _deadline: Task<()>,
     _events: Task<()>,
-    _input_events: [Subscription; 3],
+    _input_events: [Subscription; 4],
 }
 
 impl ThreadView {
@@ -211,6 +214,16 @@ impl ThreadView {
                 .auto_grow(1, 10)
                 .submit_on_enter(true)
                 .placeholder("Type an answer")
+        });
+        let queue_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 10)
+                .submit_on_enter(true)
+        });
+        let queue_events = cx.subscribe_in(&queue_input, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                this.save_queued(cx);
+            }
         });
         let secret_input = cx.new(|cx| InputState::new(window, cx).masked(true));
         let secret_events = cx.subscribe_in(&secret_input, window, |this, _, event, window, cx| {
@@ -267,6 +280,8 @@ impl ThreadView {
                     .placeholder("What to keep (optional)")
             }),
             answer_input,
+            editing: None,
+            queue_input,
             secret_input,
             answering: None,
             show_todos: false,
@@ -284,7 +299,7 @@ impl ThreadView {
             _releasing: Task::ready(()),
             _deadline: Task::ready(()),
             _events: Task::ready(()),
-            _input_events: [input_events, answer_events, secret_events],
+            _input_events: [input_events, answer_events, secret_events, queue_events],
         }
     }
 
@@ -730,6 +745,9 @@ impl ThreadView {
     /// Replaces the thread. If everything is shown already, nothing moves.
     fn show(&mut self, mut transcript: Transcript, cx: &mut Context<Self>) {
         transcript.retain_missing(&mut self.session.uncertain);
+        let queue = &self.session.queue;
+        let queued = |sent: &Sent| queue.iter().any(|m| m.sent_id.as_ref() == Some(&sent.id));
+        self.session.uncertain.retain(|sent| !queued(sent));
         if !self.session.transcript.contains(&transcript) {
             let kept = transcript.continue_from(std::mem::take(&mut self.session.transcript));
             self.session.transcript = transcript;
@@ -960,7 +978,9 @@ impl ThreadView {
 
     /// What Escape does if no menu or list is open.
     pub fn escape(&mut self, cx: &mut Context<Self>) {
-        if self.peeking {
+        if self.editing.take().is_some() {
+            cx.notify();
+        } else if self.peeking {
             self.peeking = false;
             cx.notify();
         } else if self.session.busy {
@@ -1058,11 +1078,14 @@ impl ThreadView {
             images,
             at: chrono::Utc::now().timestamp_millis(),
         };
-        self.change(cx, |this| {
-            this.session.transcript.push_sent(&sent);
-            Vec::new()
-        });
-        self.session.deliver(sent);
+        // The agent gets it later, so until then it's in the queue.
+        if !self.session.busy {
+            self.change(cx, |this| {
+                this.session.transcript.push_sent(&sent);
+                Vec::new()
+            });
+        }
+        self.session.deliver(sent, self.session.busy);
     }
 
     fn queue_files(
@@ -1232,8 +1255,9 @@ impl ThreadView {
         if std::mem::take(&mut self.session.kept) {
             self.release_later(cx);
         }
+        self.follow_edited(cx);
         if self.session.engine.is_none() {
-            self.warn_uncertain(cx);
+            self.restore_uncertain(cx);
         }
     }
 
@@ -1277,6 +1301,46 @@ impl ThreadView {
         self.session.request(command, Request::Compact);
         self.session.compacting = true;
         cx.notify();
+    }
+
+    fn edit_queued(&mut self, message: Queued, window: &mut Window, cx: &mut Context<Self>) {
+        self.queue_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            // Unlike a new value, this moves the cursor to the end.
+            input.insert(message.text.clone(), window, cx);
+            input.focus(window, cx);
+        });
+        self.editing = Some(message);
+        cx.notify();
+    }
+
+    fn save_queued(&mut self, cx: &mut Context<Self>) {
+        let text = self.queue_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if let Some(message) = self.editing.take()
+            && *message.text != text
+        {
+            self.session.edit_queued(&message, text);
+        }
+        cx.notify();
+    }
+
+    /// Ends a change of a message that isn't queued anymore, and keeps its text.
+    fn follow_edited(&mut self, cx: &mut Context<Self>) {
+        let queue = &self.session.queue;
+        let gone = |edited: &mut Queued| queue.iter().all(|message| message.id != edited.id);
+        if let Some(message) = self.editing.take_if(gone) {
+            let text = self.queue_input.read(cx).value().to_string();
+            if *message.text != text {
+                self.change(cx, |this| {
+                    this.session.report_unsaved(&text);
+                    Vec::new()
+                });
+            }
+            cx.notify();
+        }
     }
 
     /// Moves the cursor to the answer box when the agent asks for text.
@@ -1607,6 +1671,79 @@ impl ThreadView {
                 .child(div().min_w_0().flex_1().child(text))
                 .child(resume),
         )
+    }
+
+    /// The messages that the agent gets later. You can still change or remove them.
+    fn render_queue(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let queue = &self.session.queue;
+        let title = if self.session.busy {
+            "Queued. The agent gets this after its current step."
+        } else {
+            "Queued. The agent gets this when it continues."
+        };
+        let editing = self.editing.as_ref().map(|message| &message.id);
+        let rows = queue.iter().enumerate().map(|(ix, message)| {
+            if editing == Some(&message.id) {
+                let save = Button::new("save-queued")
+                    .primary()
+                    .small()
+                    .label("Save")
+                    .on_click(cx.listener(|this, _, _, cx| this.save_queued(cx)));
+                let cancel = Button::new("cancel-queued")
+                    .ghost()
+                    .small()
+                    .label("Cancel")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.editing = None;
+                        cx.notify();
+                    }));
+                return v_flex()
+                    .gap_1()
+                    .child(Textarea::new(&self.queue_input))
+                    .child(h_flex().gap_1().child(save).child(cancel));
+            }
+            let (edited, id) = (message.clone(), message.id.clone());
+            let edit = Button::new(("edit-queued", ix))
+                .ghost()
+                .small()
+                .icon(IconName::Pencil)
+                .accessibility_label("Edit the queued message")
+                .tooltip("Edit")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.edit_queued(edited.clone(), window, cx);
+                }));
+            let remove = Button::new(("remove-queued", ix))
+                .ghost()
+                .small()
+                .icon(IconName::Close)
+                .accessibility_label("Remove the queued message")
+                .tooltip("Remove")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.session.remove_queued(&id);
+                    cx.notify();
+                }));
+            let text = div().min_w_0().flex_1().line_clamp(3).text_ellipsis();
+            v_flex().child(
+                h_flex()
+                    .gap_1()
+                    .items_start()
+                    .child(text.child(message.text.clone()))
+                    .child(edit)
+                    .child(remove),
+            )
+        });
+        let rows: Vec<_> = rows.collect();
+        (!rows.is_empty()).then(|| {
+            v_flex()
+                .id("queue")
+                .max_h(px(200.))
+                .overflow_y_scroll()
+                .gap_1()
+                .px_1()
+                .text_sm()
+                .child(div().text_color(cx.theme().muted_foreground).child(title))
+                .children(rows)
+        })
     }
 
     /// The sign-in that runs, or the accounts that keep this thread's model from answering.
@@ -2414,6 +2551,9 @@ fn diff_height(text: &str) -> Rems {
 impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prepare_answer(window, cx);
+        if self.editing.is_none() && self.queue_input.focus_handle(cx).is_focused(window) {
+            self.focus(window, cx);
+        }
         self.prepare_pictures(self.attachments.clone(), cx);
         let view = cx.entity();
         let can_send = self.can_send(cx);
@@ -2525,6 +2665,7 @@ impl Render for ThreadView {
                     .children(self.render_accounts(cx))
                     .children(self.render_trust(cx))
                     .children(self.render_paused(cx))
+                    .children(self.render_queue(cx))
                     .children(self.session.retry.clone().map(|text| {
                         div()
                             .id("retry-wait")
@@ -3283,6 +3424,112 @@ mod tests {
             assert!(asked.is_empty() && view.session.uncertain.len() == 1);
             assert!(matches!(view.session.transcript.items().last(),
                 Some(Item::Notice { text, .. }) if text == UNCERTAIN));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn changes_and_removes_queued_messages(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (engine, sent) = Engine::recording();
+        let next = || serde_json::from_str::<Value>(&sent.try_recv().unwrap()).unwrap();
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let thread = cx.new(|cx| ThreadView::new(window, cx));
+            view = Some(thread.clone());
+            Root::new(thread, window, cx)
+        });
+        let view = view.unwrap();
+        let receive = |record: Value, cx: &mut TestAppContext| {
+            view.update(cx, |view, cx| {
+                view.receive(vec![EngineEvent::Record(record)], cx);
+            });
+        };
+        let act = |act: &dyn Fn(&mut Window, &mut App), cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                act(window, cx);
+            })
+            .unwrap();
+        };
+        let queue = |texts: &[(&str, &str, u64)]| {
+            let ordered = texts.iter().map(|(id, text, revision)| {
+                json!({"queuedId": id, "clientMessageId": id, "text": text, "revision": revision})
+            });
+            json!({"type": "queue_update", "ordered": ordered.collect::<Vec<_>>()})
+        };
+        let items = |cx: &mut TestAppContext| {
+            view.update(cx, |view, _| view.session.transcript.items().len())
+        };
+        view.update(cx, |view, cx| {
+            view.session.phase = Phase::Ready;
+            view.session.engine = Some(engine);
+            view.session.busy = true;
+            view.send("first".into(), Vec::new(), cx);
+        });
+        let id = next()["clientMessageId"].as_str().unwrap().to_string();
+
+        // It joins the conversation once the agent has it.
+        assert_eq!(items(cx), 0);
+        receive(queue(&[(&id, "first", 1), ("b", "second", 1)]), cx);
+        act(&|window, cx| window.click(("edit-queued", 0_usize), cx), cx);
+        act(&|window, cx| window.input(" more", cx), cx);
+        act(&|window, cx| window.press("enter", cx), cx);
+        let edit = next();
+        assert_eq!(edit["type"], "edit_queued_message");
+        assert_eq!(
+            (&edit["queuedId"], &edit["text"]),
+            (&json!(id), &json!("first more"))
+        );
+        assert_eq!(edit["expectedRevision"], 1);
+
+        // Escape ends the change and not the turn.
+        act(&|window, cx| window.click(("edit-queued", 1_usize), cx), cx);
+        view.update(cx, |view, cx| {
+            view.escape(cx);
+            assert!(view.editing.is_none());
+        });
+        assert!(sent.try_recv().is_err());
+        act(
+            &|window, cx| window.click(("remove-queued", 1_usize), cx),
+            cx,
+        );
+        let remove = next();
+        assert_eq!(
+            (&remove["type"], &remove["queuedId"]),
+            (&json!("dequeue_message"), &json!("b"))
+        );
+
+        // The agent gets the message while you change it again.
+        receive(queue(&[(&id, "first more", 2)]), cx);
+        act(&|window, cx| window.click(("edit-queued", 0_usize), cx), cx);
+        act(&|window, cx| window.input("!", cx), cx);
+        receive(queue(&[]), cx);
+        let echo = json!({"type": "message_start", "message": {"role": "user",
+            "clientMessageId": id, "content": [{"type": "text", "text": "first more"}]}});
+        receive(echo, cx);
+        view.update(cx, |view, _| {
+            assert!(view.editing.is_none());
+            let [Item::Notice { text, .. }, message] = view.session.transcript.items() else {
+                panic!("the change or the message is missing");
+            };
+            assert!(text.ends_with("first more!"));
+            assert_eq!(*message, Item::user("first more"));
+        });
+        act(&|window, cx| window.input("next", cx), cx);
+        view.update(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).value(), "next")
+        });
+
+        // A refused message stays visible.
+        view.update(cx, |view, cx| view.send("late".into(), Vec::new(), cx));
+        let late = next();
+        receive(
+            json!({"type": "response", "id": late["id"], "success": false, "error": "no"}),
+            cx,
+        );
+        view.update(cx, |view, _| {
+            let shown = view.session.transcript.items();
+            assert!(shown.contains(&Item::user("late")));
         });
     }
 

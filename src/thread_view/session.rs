@@ -20,6 +20,9 @@ pub(super) enum Request {
     Prompt(Sent),
     /// Whether the engine has this message, which it didn't confirm.
     Delivery(Sent),
+    /// The new text of a queued message.
+    EditQueued(String),
+    RemoveQueued,
     Abort,
     Resume,
     Stats,
@@ -145,6 +148,8 @@ pub(super) struct Session {
     pub(super) unlisted: bool,
     pub(super) events: Vec<ThreadEvent>,
     pub(super) dialogs: VecDeque<Dialog>,
+    /// Messages that the agent gets later, in order.
+    pub(super) queue: Vec<Queued>,
     /// New dialogs that the engine stops waiting for, and when.
     pub(super) expiring: Vec<(String, Duration)>,
     pub(super) usage: Usage,
@@ -211,6 +216,7 @@ impl Session {
             unlisted: false,
             events: Vec::new(),
             dialogs: VecDeque::new(),
+            queue: Vec::new(),
             expiring: Vec::new(),
             usage: Usage::default(),
             compacting: false,
@@ -377,11 +383,31 @@ impl Session {
         }
     }
 
+    /// Keeps the text of a change that came too late, or after someone else's.
+    pub(super) fn report_unsaved(&mut self, text: &str) {
+        let text = format!("Your change to the queued message wasn't saved: {text}");
+        self.transcript.push_notice(text, true);
+    }
+
+    pub(super) fn edit_queued(&mut self, message: &Queued, text: String) {
+        let mut command =
+            json!({"type": "edit_queued_message", "queuedId": message.id, "text": text});
+        if let Some(revision) = message.revision {
+            command["expectedRevision"] = json!(revision);
+        }
+        self.request(command, Request::EditQueued(text));
+    }
+
+    pub(super) fn remove_queued(&mut self, id: &str) {
+        let command = json!({"type": "dequeue_message", "queuedId": id});
+        self.request(command, Request::RemoveQueued);
+    }
+
     /// Sends a message, for the first time or again.
-    pub(super) fn deliver(&mut self, sent: Sent) {
+    pub(super) fn deliver(&mut self, sent: Sent, steer: bool) {
         let mut command =
             json!({"type": "prompt", "message": sent.text, "clientMessageId": sent.id});
-        if self.busy {
+        if steer {
             command["streamingBehavior"] = json!("steer");
         }
         if !sent.images.is_empty() {
@@ -391,44 +417,55 @@ impl Session {
         self.request(command, Request::Prompt(sent));
     }
 
-    /// Asks the engine which unconfirmed messages it has. Only the thread that they
+    /// Finds out which unconfirmed messages the engine has. Only the thread that they
     /// were sent to can tell.
     pub(super) fn check_uncertain(&mut self) {
         if self.engine.is_none() {
             return;
         }
-        let thread = match &self.config {
-            Some(EngineConfig {
-                source: Source::Session { id, .. },
-                ..
-            }) => Some(id.clone()),
-            _ => None,
-        };
-        let sent = std::mem::take(&mut self.uncertain).into_iter();
-        let (known, unknown): (Vec<_>, _) =
-            sent.partition(|sent| thread.is_some() && sent.thread == thread);
-        for sent in known {
+        if !self.uncertain.iter().all(|sent| self.was_sent_here(sent)) {
+            self.transcript.push_notice(UNCERTAIN, true);
+        }
+        self.check_next();
+    }
+
+    fn was_sent_here(&self, sent: &Sent) -> bool {
+        let source = self.config.as_ref().map(|config| &config.source);
+        matches!(source, Some(Source::Session { id, .. }) if sent.thread.as_ref() == Some(id))
+    }
+
+    /// Settles one message at a time, because the engine can swap messages that arrive
+    /// together.
+    fn check_next(&mut self) {
+        let mut requests = self.requests.values();
+        let settling =
+            requests.any(|request| matches!(request, Request::Prompt(_) | Request::Delivery(_)));
+        if self.engine.is_none() || self.phase != Phase::Ready || settling {
+            return;
+        }
+        let mut uncertain = self.uncertain.iter();
+        if let Some(ix) = uncertain.position(|sent| self.was_sent_here(sent)) {
+            let sent = self.uncertain.remove(ix);
             let command = json!({"type": "get_effect_status", "effectId": sent.id});
             self.request(command, Request::Delivery(sent));
         }
-        self.uncertain = unknown;
-        if !self.uncertain.is_empty() {
-            self.transcript.push_notice(UNCERTAIN, true);
-        }
     }
 
-    fn receive_delivery(&mut self, sent: Sent, record: &Value) {
+    fn receive_delivery(&mut self, mut sent: Sent, record: &Value) {
         let data = &record["data"];
         let effect = &data["effect"];
         if record["success"] == true && data["found"] == false {
-            self.deliver(sent);
+            // Without a turn, the engine takes a steering message as a normal one.
+            self.deliver(sent, true);
             let text = "The engine didn't have your last message, so Vellkite sent it again.";
             self.transcript.push_notice(text, false);
         } else if data["found"] != true {
+            // Asking again wouldn't help.
+            sent.thread = None;
             self.uncertain.push(sent);
             self.transcript.push_notice(UNCERTAIN, true);
         } else if effect["state"] == "failed" {
-            self.transcript.refuse_sent(&sent.text);
+            self.transcript.refuse_sent(&sent.id);
             let reason = effect["outcome"]["detail"].as_str();
             let reason = reason.unwrap_or("unknown error");
             let text = format!("The agent didn't get your last message: {reason}");
@@ -453,7 +490,10 @@ impl Session {
                 .retain(|dialog| dialog.tool.is_none() || dialog.tool.as_deref() != call);
         }
         match record["type"].as_str()? {
-            "response" => self.receive_response(record),
+            "response" => {
+                self.receive_response(record);
+                self.check_next();
+            }
             "agent_start" => {
                 self.busy = true;
                 self.retry = None;
@@ -512,6 +552,7 @@ impl Session {
                 self.paused = record["noticeCount"].as_u64();
             }
             "session_resumed" => self.paused = None,
+            "queue_update" => self.queue = queued(&record["ordered"]),
             "turn_end" => self.request_stats(),
             "question_resolved" => {
                 let request = &record["requestId"];
@@ -599,8 +640,10 @@ impl Session {
                 Request::Prompt(_) if record["errorCode"] == "client_message_id_conflict" => {
                     return;
                 }
-                Request::Prompt(Sent { text, .. }) => {
-                    self.transcript.refuse_sent(&text);
+                Request::Prompt(sent) => {
+                    self.transcript.push_sent(&sent);
+                    self.transcript.refuse_sent(&sent.id);
+                    let text = sent.text;
                     let error = record["error"].as_str().unwrap_or_default();
                     if error.contains("is an interactive command") {
                         let command = text.split_whitespace().next().unwrap_or_default();
@@ -610,6 +653,11 @@ impl Session {
                     }
                     "Message not sent"
                 }
+                Request::EditQueued(text) => {
+                    self.report_unsaved(&text);
+                    "Could not change the queued message"
+                }
+                Request::RemoveQueued => "Could not remove the queued message",
                 Request::Abort => "Could not stop",
                 Request::Resume => "Could not resume",
                 Request::State => "Could not read the session state",
@@ -673,6 +721,7 @@ impl Session {
         let data = &record["data"];
         match request {
             Request::State => {
+                self.queue = queued(&data["ordered"]);
                 self.busy = data["isStreaming"] == true;
                 self.paused = data["pausedNoticeCount"]
                     .as_u64()
@@ -703,9 +752,21 @@ impl Session {
                 let text = format!("Could not resume: {}", reason.replace('_', " "));
                 self.transcript.push_notice(text, true);
             }
-            Request::Prompt(_) => {
+            Request::EditQueued(text) if data["status"] != "edited" => self.report_unsaved(&text),
+            Request::RemoveQueued if data["status"] != "removed" => {
+                let text = "The message wasn't queued anymore, so Vellkite couldn't remove it.";
+                self.transcript.push_notice(text, true);
+            }
+            Request::EditQueued(_) | Request::RemoveQueued => {}
+            Request::Prompt(sent) => {
+                // The engine ran it as a command, and echoes no message.
+                if data["disposition"] == "handled" {
+                    self.transcript.push_sent(&sent);
+                }
                 self.unlisted = false;
-                self.uncertain.clear();
+                let mut uncertain = std::mem::take(&mut self.uncertain);
+                uncertain.retain(|sent| self.was_sent_here(sent));
+                self.uncertain = uncertain;
                 self.events
                     .extend(self.session_id.clone().map(ThreadEvent::Used));
             }
@@ -1057,11 +1118,36 @@ impl Session {
         self.stopping = None;
         self.approval = None;
         self.dialogs.clear();
+        self.queue.clear();
         self.jobs.clear();
         self.signing_in = None;
         self.late_entries.clear();
         self.preview.clear();
     }
+}
+
+/// A message that waits until the agent can take it.
+#[derive(Clone)]
+pub(super) struct Queued {
+    pub(super) id: String,
+    /// The id that the app which sent it gave it.
+    pub(super) sent_id: Option<String>,
+    pub(super) text: SharedString,
+    /// Tells whether another app changed it meanwhile.
+    pub(super) revision: Option<u64>,
+}
+
+fn queued(ordered: &Value) -> Vec<Queued> {
+    let messages = ordered.as_array().into_iter().flatten();
+    let messages = messages.filter_map(|message| {
+        Some(Queued {
+            id: message["queuedId"].as_str()?.to_string(),
+            sent_id: message["clientMessageId"].as_str().map(str::to_string),
+            text: message["text"].as_str()?.to_string().into(),
+            revision: message["revision"].as_u64(),
+        })
+    });
+    messages.collect()
 }
 
 /// The question of an approval, what it is about, and what the answers mean.
@@ -1340,6 +1426,55 @@ mod tests {
         assert_eq!((session.status(), session.approval), (None, None));
         let uncertain: Vec<_> = session.uncertain.iter().map(|sent| &*sent.text).collect();
         assert_eq!(uncertain, ["hi"]);
+    }
+
+    #[test]
+    fn unconfirmed_messages_are_settled_one_after_another() {
+        let (mut session, sent) = session();
+        let next = || serde_json::from_str::<Value>(&sent.try_recv().unwrap()).unwrap();
+        session.config = Some(EngineConfig {
+            program: "omo".into(),
+            cwd: PathBuf::new(),
+            source: Source::Session {
+                file: PathBuf::new(),
+                id: "t".into(),
+            },
+            permission: None,
+        });
+        session.uncertain = ["a", "b"]
+            .map(|id| Sent {
+                id: id.into(),
+                thread: Some("t".into()),
+                text: id.into(),
+                images: Vec::new(),
+                at: 1,
+            })
+            .into();
+        session.check_uncertain();
+        let asked = next();
+        assert_eq!(asked["effectId"], "a");
+        assert!(sent.try_recv().is_err());
+        let mut answer = |to: &Value, data: Value| {
+            let id = &to["id"];
+            session.receive_record(
+                &json!({"type": "response", "id": id, "success": true, "data": data}),
+            );
+        };
+        answer(&asked, json!({"found": false}));
+        let again = next();
+        assert_eq!(
+            (&again["message"], &again["streamingBehavior"]),
+            (&json!("a"), &json!("steer"))
+        );
+        assert!(sent.try_recv().is_err());
+        answer(&again, json!({"disposition": "started"}));
+        let asked = next();
+        assert_eq!(asked["effectId"], "b");
+
+        // The engine can't tell. It isn't asked again.
+        answer(&asked, json!({}));
+        assert!(sent.try_recv().is_err());
+        assert_eq!(session.uncertain.len(), 1);
     }
 
     #[test]

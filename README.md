@@ -98,11 +98,13 @@ Open the model picker to search by model or provider. Star a model to keep it in
 | --- | --- |
 | Bookmark · **Prompts** | Save the current message as a reusable prompt, or insert a saved prompt at the cursor. |
 | Paperclip · **Attach files** | Choose files. You can also paste images or drop files onto the window. |
-| Up arrow · **Send** | Send a message. During a running turn, **Steer** sends your follow-up to the working agent. |
+| Up arrow · **Send** | Send a message. During a running turn, **Steer** queues your follow-up for the working agent. |
 | **Stop** | Interrupt the current turn and pause the thread. Closing a preview or search with Escape does not interrupt the agent. |
 | **Resume** | Continue a paused thread without a new message. |
 
 Images can total up to **11 MiB per message** across PNG, JPEG, GIF, and WebP files. For other files and folders, Vellkite inserts a local path for the agent to read. You can keep typing while files load. **Cancel** stops pending reads and keeps completed attachments.
+
+The agent gets a follow-up after its current step. Until then, the message waits above the message box, where you can edit or remove it. It joins the conversation once the agent has it. If you select **Stop**, queued messages wait until you continue the thread.
 
 While a thread is paused, background commands and goals can’t start the agent. Their updates wait, and the agent gets them when you send a message or select **Resume**.
 
