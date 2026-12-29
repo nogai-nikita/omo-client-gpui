@@ -185,6 +185,8 @@ pub struct Details {
     pub elapsed: Option<u64>,
     pub exit: Option<i64>,
     pub progress: bool,
+    /// The id that the app which sent this message gave it.
+    pub sent_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -204,6 +206,10 @@ impl From<Vec<Item>> for History {
 
 /// A message as you sent it.
 pub struct Sent {
+    /// The engine takes a message with the same id only once per thread.
+    pub id: String,
+    /// The session id of the thread it was sent to, once known.
+    pub thread: Option<String>,
     pub text: String,
     pub images: Vec<Arc<Image>>,
     /// In milliseconds since 1970.
@@ -257,20 +263,21 @@ impl Transcript {
         });
     }
 
-    /// Keeps only the messages that this thread doesn't have. Each stored message
-    /// stands for one sent message, so sending the same text twice counts twice.
+    /// Keeps only the messages that this thread doesn't have. Older engines store no
+    /// ids. There, each stored message stands for one sent message with the same text.
     pub fn retain_missing(&self, sent: &mut Vec<Sent>) {
         let stored = self.items.iter().enumerate();
         let mut stored: Vec<_> = stored
             .filter_map(|(ix, item)| match item {
-                Item::User { text, .. } => Some((text, self.details.get(&ix)?.at?)),
+                Item::User { text, .. } => Some((text, self.details.get(&ix)?)),
                 _ => None,
             })
             .collect();
         sent.retain(|sent| {
-            let found = stored
-                .iter()
-                .position(|(text, at)| **text == sent.text && *at >= sent.at);
+            let found = stored.iter().position(|(text, info)| match &info.sent_id {
+                Some(id) => *id == sent.id,
+                None => **text == sent.text && info.at.is_some_and(|at| at >= sent.at),
+            });
             found.map(|ix| stored.remove(ix)).is_none()
         });
     }
@@ -657,8 +664,9 @@ impl Transcript {
                     .collect();
                 let empty = text.is_empty() && images.is_empty();
                 if !self.take_unconfirmed(&text) && !empty {
-                    self.details.entry(self.items.len()).or_default().at =
-                        message["timestamp"].as_i64().or((at > 0).then_some(at));
+                    let info = self.details.entry(self.items.len()).or_default();
+                    info.at = message["timestamp"].as_i64().or((at > 0).then_some(at));
+                    info.sent_id = message["clientMessageId"].as_str().map(str::to_string);
                     self.items.push(Item::User { text, images });
                 }
             }
@@ -953,6 +961,8 @@ mod tests {
     fn shows_a_sent_message_once() {
         let mut thread = Transcript::default();
         thread.push_sent(&Sent {
+            id: "m".into(),
+            thread: None,
             text: "hi".into(),
             images: Vec::new(),
             at: 1,
@@ -975,6 +985,8 @@ mod tests {
         let thread = Transcript::from_entries(&entries, None);
         let mut sent: Vec<_> = [("yes", 9), ("yes", 9), ("no", 9)]
             .map(|(text, at)| Sent {
+                id: "m".into(),
+                thread: None,
                 text: text.into(),
                 images: Vec::new(),
                 at,
@@ -984,6 +996,26 @@ mod tests {
         // The earlier "yes" is older than both, so it stands for neither.
         let missing: Vec<_> = sent.iter().map(|sent| &*sent.text).collect();
         assert_eq!(missing, ["yes", "no"]);
+    }
+
+    #[test]
+    fn a_stored_id_counts_more_than_the_text() {
+        let entry = json!({"id": "a", "type": "message", "message": {"role": "user",
+            "timestamp": 10, "clientMessageId": "mine",
+            "content": [{"type": "text", "text": "a skill, written out"}]}});
+        let thread = Transcript::from_entries(&[entry], None);
+        let mut sent: Vec<_> = [("mine", "$skill"), ("other", "a skill, written out")]
+            .map(|(id, text)| Sent {
+                id: id.into(),
+                thread: None,
+                text: text.into(),
+                images: Vec::new(),
+                at: 9,
+            })
+            .into();
+        thread.retain_missing(&mut sent);
+        let missing: Vec<_> = sent.iter().map(|sent| &*sent.id).collect();
+        assert_eq!(missing, ["other"]);
     }
 
     #[test]

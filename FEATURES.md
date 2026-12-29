@@ -9,11 +9,11 @@ Last reviewed: 2026-12-29, against omo 5.1.201 (engine 2026.12.27-15). The suppo
 | Category | Full | Partial | None | Total |
 | --- | --- | --- | --- | --- |
 | Must | 9 | 0 | 0 | 9 |
-| Should | 3 | 8 | 0 | 11 |
+| Should | 4 | 7 | 0 | 11 |
 | Can | 0 | 2 | 5 | 7 |
 | Nice to have | 0 | 0 | 8 | 8 |
 
-Vellkite sends 30 of the engine's 147 commands. Don't treat that as a score: many of the others are in [Shouldn't support](#shouldnt-support).
+Vellkite sends 31 of the engine's 147 commands. Don't treat that as a score: many of the others are in [Shouldn't support](#shouldnt-support).
 
 **Categories**
 
@@ -34,9 +34,9 @@ Vellkite sends 30 of the engine's 147 commands. Don't treat that as a score: man
 Proposed: Vellkite is ready for v1 when both of these are true.
 
 - [x] Every **Must** feature has full support (now 9 of 9).
-- [ ] **Approval mode** and **Safe resend** have full support (now 1 of 2).
+- [x] **Approval mode** and **Safe resend** have full support (now 2 of 2).
 
-**Current verdict: not ready.** Step 5 of the roadmap closes the last gap.
+**Current verdict: the criteria are met.** Before you release v1, check the approval dialogs, the approval mode menu, and the paused and retry messages on screen. The tests cover what they do, not how they look.
 
 ## Roadmap
 
@@ -46,7 +46,7 @@ Proposed: Vellkite is ready for v1 when both of these are true.
 | 2 (done) | Show messages that weren't saved, automatic retries, and fallback models | Failures and recovery | Yes |
 | 3 (done) | Ask whether to trust a project | Project trust | Yes |
 | 4 (done) | Complete the approval dialogs and let people change the approval mode | Approvals and questions, Approval mode | Yes |
-| 5 | Send `clientMessageId` and resend safely after a lost connection | Safe resend | Yes |
+| 5 (done) | Send `clientMessageId` and resend safely after a lost connection | Safe resend | Yes |
 | 6 | Show, edit, and remove queued messages | Queued messages | No |
 | 7 | Follow threads with `subscribe_sessions`, and store titles and **Done** in the engine | Live thread status, Titles and **Done** | No |
 
@@ -71,7 +71,7 @@ Proposed: Vellkite is ready for v1 when both of these are true.
 | Skills and commands | Full | `get_commands`, `commands_changed` | |
 | Usage and limits | Full | `get_session_stats`, `get_subscription_limits`, `subscription_limits` | |
 | Approval mode | Full | `set_permission_preset` | |
-| Safe resend | Partial | `get_pending_inputs`, `get_effect_status` | Vellkite warns about uncertain messages. `clientMessageId` would let it resend without duplicates. |
+| Safe resend | Full | `get_effect_status`, `get_pending_inputs` | If you quit Vellkite before you reconnect, it forgets which messages were unconfirmed. |
 | Queued messages | Partial | `queue_update`, `dequeue_message`, `edit_queued_message`, `clear_queue`, `get_steering_messages`, `get_follow_up_messages` | You can steer, but not see, edit, or remove what is queued. |
 | Live thread status | Partial | `subscribe_sessions`, `unsubscribe_sessions`, `session_status`, `session_opened` | Vellkite reads files and keeps connections open instead. A subscription covers only one host. |
 | Titles, **Done**, and archive | Partial | `set_session_name`, `set_session_settled`, `set_session_archived` | Changes stay local to Vellkite. |

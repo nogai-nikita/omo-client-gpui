@@ -18,6 +18,8 @@ pub(super) enum Request {
     ThinkingLevels,
     SetThinking(String),
     Prompt(Sent),
+    /// Whether the engine has this message, which it didn't confirm.
+    Delivery(Sent),
     Abort,
     Resume,
     Stats,
@@ -375,6 +377,65 @@ impl Session {
         }
     }
 
+    /// Sends a message, for the first time or again.
+    pub(super) fn deliver(&mut self, sent: Sent) {
+        let mut command =
+            json!({"type": "prompt", "message": sent.text, "clientMessageId": sent.id});
+        if self.busy {
+            command["streamingBehavior"] = json!("steer");
+        }
+        if !sent.images.is_empty() {
+            let images = sent.images.iter();
+            command["images"] = images.map(|image| attachments::encode(image)).collect();
+        }
+        self.request(command, Request::Prompt(sent));
+    }
+
+    /// Asks the engine which unconfirmed messages it has. Only the thread that they
+    /// were sent to can tell.
+    pub(super) fn check_uncertain(&mut self) {
+        if self.engine.is_none() {
+            return;
+        }
+        let thread = match &self.config {
+            Some(EngineConfig {
+                source: Source::Session { id, .. },
+                ..
+            }) => Some(id.clone()),
+            _ => None,
+        };
+        let sent = std::mem::take(&mut self.uncertain).into_iter();
+        let (known, unknown): (Vec<_>, _) =
+            sent.partition(|sent| thread.is_some() && sent.thread == thread);
+        for sent in known {
+            let command = json!({"type": "get_effect_status", "effectId": sent.id});
+            self.request(command, Request::Delivery(sent));
+        }
+        self.uncertain = unknown;
+        if !self.uncertain.is_empty() {
+            self.transcript.push_notice(UNCERTAIN, true);
+        }
+    }
+
+    fn receive_delivery(&mut self, sent: Sent, record: &Value) {
+        let data = &record["data"];
+        let effect = &data["effect"];
+        if record["success"] == true && data["found"] == false {
+            self.deliver(sent);
+            let text = "The engine didn't have your last message, so Vellkite sent it again.";
+            self.transcript.push_notice(text, false);
+        } else if data["found"] != true {
+            self.uncertain.push(sent);
+            self.transcript.push_notice(UNCERTAIN, true);
+        } else if effect["state"] == "failed" {
+            self.transcript.refuse_sent(&sent.text);
+            let reason = effect["outcome"]["detail"].as_str();
+            let reason = reason.unwrap_or("unknown error");
+            let text = format!("The agent didn't get your last message: {reason}");
+            self.transcript.push_notice(text, true);
+        }
+    }
+
     pub(super) fn receive_record(&mut self, record: &Value) -> Option<Changed> {
         if record["type"] == "message_end" && record["message"]["role"] == "assistant" {
             self.failure = accounts::failure(&record["message"]);
@@ -533,6 +594,11 @@ impl Session {
         };
         if record["success"] != true {
             let action = match request {
+                Request::Delivery(sent) => return self.receive_delivery(sent, record),
+                // The engine got the message just before Vellkite sent it again.
+                Request::Prompt(_) if record["errorCode"] == "client_message_id_conflict" => {
+                    return;
+                }
                 Request::Prompt(Sent { text, .. }) => {
                     self.transcript.refuse_sent(&text);
                     let error = record["error"].as_str().unwrap_or_default();
@@ -595,6 +661,7 @@ impl Session {
                 }
                 Request::History => {
                     self.phase = Phase::Ready;
+                    self.check_uncertain();
                     "Could not load the history"
                 }
             };
@@ -718,6 +785,7 @@ impl Session {
                 });
                 self.models = models.collect();
             }
+            Request::Delivery(sent) => self.receive_delivery(sent, record),
             Request::History | Request::Abort | Request::Resume | Request::SetModel => {}
             Request::Compact | Request::Retry => {}
             Request::Unload => self.kept = true,
@@ -959,12 +1027,12 @@ impl Session {
         }
     }
 
-    /// How to open the thread again. A new thread without messages has no file yet,
-    /// but a copy does, and it must not be copied again.
+    /// How to open the thread again. Once a new thread or a copy has a file, opening
+    /// another one could give the agent a message twice.
     pub(super) fn resume_config(&self) -> Option<EngineConfig> {
         let mut config = self.config.clone()?;
         if let (Some(file), Some(id)) = (self.file.clone(), self.session_id.clone())
-            && (!self.unlisted || matches!(config.source, Source::Fork(_)) && file.exists())
+            && (!self.unlisted || file.exists())
         {
             config.source = Source::Session { file, id };
         }
@@ -982,7 +1050,7 @@ impl Session {
         let requests = self.requests.drain();
         self.uncertain
             .extend(requests.filter_map(|(_, request)| match request {
-                Request::Prompt(sent) => Some(sent),
+                Request::Prompt(sent) | Request::Delivery(sent) => Some(sent),
                 _ => None,
             }));
         self.uncertain.sort_by_key(|sent| sent.at);
@@ -1258,6 +1326,8 @@ mod tests {
         session.stopping = Some(("st_1".into(), StopStep::Select));
         session.approval = Some("ask".into());
         let sent = Sent {
+            id: "m".into(),
+            thread: None,
             text: "hi".into(),
             images: Vec::new(),
             at: 1,

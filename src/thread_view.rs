@@ -78,6 +78,8 @@ const READING_WIDTH: Pixels = px(1600.);
 /// Often enough to look continuous, because each bit also fades in.
 const REVEAL_INTERVAL: Duration = Duration::from_millis(30);
 
+/// While there is no connection.
+const UNCONFIRMED: &str = "The engine didn't confirm the last message. When you reconnect, Vellkite sends it again if the engine doesn't have it.";
 const UNCERTAIN: &str = "The engine didn't confirm the last message. Check whether the agent got it before you send it again.";
 
 /// How many images a message or step shows before you open them.
@@ -371,6 +373,7 @@ impl ThreadView {
             });
         } else {
             self.session.phase = Phase::Ready;
+            self.check_uncertain(cx);
         }
         self.session.request_stats();
         self.session
@@ -671,7 +674,7 @@ impl ThreadView {
                 .session
                 .requests
                 .values()
-                .any(|request| matches!(request, Request::Prompt(_)))
+                .any(|request| matches!(request, Request::Prompt(_) | Request::Delivery(_)))
     }
 
     /// Whether the thread can be read again from its file, and nothing else is lost.
@@ -696,7 +699,14 @@ impl ThreadView {
         (title.into(), folder.into())
     }
 
-    /// Shows messages again that the engine may not have, so you can decide.
+    fn check_uncertain(&mut self, cx: &mut Context<Self>) {
+        self.change(cx, |this| {
+            this.session.check_uncertain();
+            Vec::new()
+        });
+    }
+
+    /// Shows messages again that the engine may not have.
     fn restore_uncertain(&mut self, cx: &mut Context<Self>) {
         self.change(cx, |this| {
             for sent in &this.session.uncertain {
@@ -704,14 +714,16 @@ impl ThreadView {
             }
             Vec::new()
         });
-        self.warn_uncertain(cx);
+        if self.session.engine.is_none() {
+            self.warn_uncertain(cx);
+        }
     }
 
     fn warn_uncertain(&mut self, cx: &mut Context<Self>) {
         let warned = matches!(self.session.transcript.items().last(),
-            Some(Item::Notice { text, .. }) if text == UNCERTAIN);
+            Some(Item::Notice { text, .. }) if text == UNCONFIRMED);
         if !self.session.uncertain.is_empty() && !warned {
-            self.notice(UNCERTAIN, true, cx);
+            self.notice(UNCONFIRMED, true, cx);
         }
     }
 
@@ -870,6 +882,7 @@ impl ThreadView {
             });
         }
         self.report_other_model(cx);
+        self.check_uncertain(cx);
     }
 
     /// An engine that doesn't know a thread's model silently picks another one.
@@ -1033,19 +1046,14 @@ impl ThreadView {
 
     fn send(&mut self, text: String, images: Vec<Arc<Image>>, cx: &mut Context<Self>) {
         self.drop_proposal();
-        let mut command = json!({"type": "prompt", "message": text});
-        if self.session.busy {
-            command["streamingBehavior"] = json!("steer");
-        } else {
+        if !self.session.busy {
             self.scroll.follow();
         }
-        if !images.is_empty() {
-            command["images"] = images
-                .iter()
-                .map(|image| attachments::encode(image))
-                .collect();
-        }
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).expect("no random numbers available");
         let sent = Sent {
+            id: hex::encode(id),
+            thread: self.session.session_id.clone(),
             text,
             images,
             at: chrono::Utc::now().timestamp_millis(),
@@ -1054,7 +1062,7 @@ impl ThreadView {
             this.session.transcript.push_sent(&sent);
             Vec::new()
         });
-        self.session.request(command, Request::Prompt(sent));
+        self.session.deliver(sent);
     }
 
     fn queue_files(
@@ -3160,7 +3168,7 @@ mod tests {
                 "content": [{"type": "text", "text": text}]}})
         };
         let warning = Item::Notice {
-            text: UNCERTAIN.into(),
+            text: UNCONFIRMED.into(),
             error: true,
         };
         view.unwrap().update(cx, |view, cx| {
@@ -3187,6 +3195,89 @@ mod tests {
             view.show_history(&json!({"entries": [first, second]}), cx);
             assert_eq!(view.session.transcript.items(), &expected[..2]);
             assert!(view.session.uncertain.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sends_a_lost_message_again_only_if_the_engine_lacks_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut view = None;
+        let _window = cx.add_window(|window, cx| {
+            let thread = cx.new(|cx| ThreadView::new(window, cx));
+            view = Some(thread.clone());
+            Root::new(thread, window, cx)
+        });
+        let source = |id: &str| EngineConfig {
+            program: "omo".into(),
+            cwd: PathBuf::new(),
+            source: Source::Session {
+                file: PathBuf::new(),
+                id: id.into(),
+            },
+            permission: None,
+        };
+        let lose = |view: &mut ThreadView, cx: &mut Context<ThreadView>| {
+            view.receive(vec![EngineEvent::Disconnected("gone".into())], cx);
+        };
+        // Reconnects to a thread, and returns what it was asked about the message.
+        let reconnect = |view: &mut ThreadView, thread: &str, cx: &mut Context<ThreadView>| {
+            let (engine, sent) = Engine::recording();
+            view.session.engine = Some(engine);
+            view.session.config = Some(source(thread));
+            view.show_history(&json!({"entries": []}), cx);
+            let asked: Vec<Value> = sent
+                .try_iter()
+                .map(|record| serde_json::from_str(&record).unwrap())
+                .collect();
+            (asked, sent)
+        };
+        let answer = |view: &mut ThreadView, asked: &Value, data: Value, cx: &mut Context<_>| {
+            let record =
+                json!({"type": "response", "id": asked["id"], "success": true, "data": data});
+            view.receive(vec![EngineEvent::Record(record)], cx);
+        };
+        view.unwrap().update(cx, |view, cx| {
+            let (engine, sent) = Engine::recording();
+            view.session.phase = Phase::Ready;
+            view.session.engine = Some(engine);
+            view.session.session_id = Some("t".into());
+            view.send("hi".into(), Vec::new(), cx);
+            let first: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            lose(view, cx);
+
+            // The connection ends again before the engine says whether it has the message.
+            let (asked, _) = reconnect(view, "t", cx);
+            assert_eq!(asked.len(), 1);
+            assert_eq!(asked[0]["type"], "get_effect_status");
+            assert_eq!(asked[0]["effectId"], first["clientMessageId"]);
+            assert!(view.has_draft(cx));
+            lose(view, cx);
+
+            let (asked, sent) = reconnect(view, "t", cx);
+            answer(view, &asked[0], json!({"found": false}), cx);
+            let again: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            assert_eq!(again["message"], "hi");
+            assert_eq!(again["clientMessageId"], first["clientMessageId"]);
+            lose(view, cx);
+
+            let (asked, sent) = reconnect(view, "t", cx);
+            answer(
+                view,
+                &asked[0],
+                json!({"found": true, "effect": {"state": "done"}}),
+                cx,
+            );
+            assert!(sent.try_recv().is_err() && !view.has_draft(cx));
+            let shown = view.session.transcript.items().iter();
+            assert_eq!(shown.filter(|item| **item == Item::user("hi")).count(), 1);
+
+            // Another thread can't tell, so you decide.
+            view.send("bye".into(), Vec::new(), cx);
+            lose(view, cx);
+            let (asked, _) = reconnect(view, "other", cx);
+            assert!(asked.is_empty() && view.session.uncertain.len() == 1);
+            assert!(matches!(view.session.transcript.items().last(),
+                Some(Item::Notice { text, .. }) if text == UNCERTAIN));
         });
     }
 

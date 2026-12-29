@@ -216,6 +216,8 @@ mod tests {
                 this.session.phase = Phase::Ready;
                 this.session.engine = Some(engine);
                 this.session.transcript.push_sent(&Sent {
+                    id: "m".into(),
+                    thread: None,
                     text: "original".into(),
                     images: Vec::new(),
                     at: 1,
