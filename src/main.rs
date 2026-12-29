@@ -87,6 +87,7 @@ fn main() -> Result<()> {
                 cx.new(|cx| {
                     let mut workspace = Workspace::new(config, window, cx);
                     workspace.offer_update(cx);
+                    workspace.follow_threads(cx);
                     workspace
                 })
             })

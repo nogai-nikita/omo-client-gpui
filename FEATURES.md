@@ -9,11 +9,11 @@ Last reviewed: 2026-12-29, against omo 5.1.201 (engine 2026.12.27-15). The suppo
 | Category | Full | Partial | None | Total |
 | --- | --- | --- | --- | --- |
 | Must | 9 | 0 | 0 | 9 |
-| Should | 5 | 6 | 0 | 11 |
+| Should | 7 | 4 | 0 | 11 |
 | Can | 0 | 2 | 5 | 7 |
 | Nice to have | 0 | 0 | 8 | 8 |
 
-Vellkite sends 33 of the engine's 147 commands. Don't treat that as a score: many of the others are in [Shouldn't support](#shouldnt-support).
+Vellkite sends 36 of the engine's 147 commands. Don't treat that as a score: many of the others are in [Shouldn't support](#shouldnt-support).
 
 **Categories**
 
@@ -48,7 +48,7 @@ Proposed: Vellkite is ready for v1 when both of these are true.
 | 4 (done) | Complete the approval dialogs and let people change the approval mode | Approvals and questions, Approval mode | Yes |
 | 5 (done) | Send `clientMessageId` and resend safely after a lost connection | Safe resend | Yes |
 | 6 (done) | Show, edit, and remove queued messages | Queued messages | No |
-| 7 | Follow threads with `subscribe_sessions`, and store titles and **Done** in the engine | Live thread status, Titles and **Done** | No |
+| 7 (done) | Follow threads with `subscribe_sessions`, and store titles and **Done** in the engine | Live thread status, Titles and **Done** | No |
 
 ## Must support
 
@@ -73,8 +73,8 @@ Proposed: Vellkite is ready for v1 when both of these are true.
 | Approval mode | Full | `set_permission_preset` | |
 | Safe resend | Full | `get_effect_status`, `get_pending_inputs` | If you quit Vellkite before you reconnect, it forgets which messages were unconfirmed. |
 | Queued messages | Full | `queue_update`, `dequeue_message`, `edit_queued_message`, `clear_queue`, `get_steering_messages`, `get_follow_up_messages` | The queue doesn't show attached images. An edit keeps them. |
-| Live thread status | Partial | `subscribe_sessions`, `unsubscribe_sessions`, `session_status`, `session_opened` | Vellkite reads files and keeps connections open instead. A subscription covers only one host. |
-| Titles, **Done**, and archive | Partial | `set_session_name`, `set_session_settled`, `set_session_archived` | Changes stay local to Vellkite. |
+| Live thread status | Full | `subscribe_sessions`, `unsubscribe_sessions`, `session_status`, `session_opened` | Vellkite follows each engine and terminal on this computer. Notifications still come only from threads that you opened in Vellkite. |
+| Titles, **Done**, and archive | Full | `set_session_name`, `set_session_settled`, `set_session_archived` | Archived threads are hidden, but you can't archive a thread in Vellkite. The list of the OmO app doesn't show changes from Vellkite unless the app reads them from omo. |
 | Background work | Partial | `list_background`, `eval_cells.list`, `eval_cells.stop` | Can't always stop one command alone. `background_set` would replace some polling, but doesn't cover watches. |
 | Subagents | Partial | `extension_event` | Listed and stoppable, but their output isn't shown. Stopping relies on the exact wording of the `/task-kill` dialogs. |
 | Goals | Partial | None: uses `/goal` and a file | Reads omo's private goal file, whose format can change. |

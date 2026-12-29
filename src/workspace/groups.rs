@@ -46,7 +46,7 @@ pub(super) fn rows(threads: &[ThreadInfo], by_project: bool, show_done: bool) ->
             if rows.is_empty() {
                 rows.push(Row::Heading("Pinned".into()));
             }
-            rows.push(Row::Thread(thread.clone(), None));
+            rows.push(Row::Thread(thread.clone().into(), None));
         } else {
             let label = if by_project {
                 thread.project.as_str()
@@ -57,7 +57,9 @@ pub(super) fn rows(threads: &[ThreadInfo], by_project: bool, show_done: bool) ->
                 groups.push((label, Vec::new()));
                 groups.len() - 1
             });
-            groups[index].1.push(Row::Thread(thread.clone(), None));
+            groups[index]
+                .1
+                .push(Row::Thread(thread.clone().into(), None));
         }
     }
     for (label, group) in groups {
@@ -67,7 +69,10 @@ pub(super) fn rows(threads: &[ThreadInfo], by_project: bool, show_done: bool) ->
     if !done.is_empty() {
         rows.push(Row::Done(done.len()));
         if show_done {
-            rows.extend(done.into_iter().map(|t| Row::Thread(t.clone(), None)));
+            rows.extend(
+                done.into_iter()
+                    .map(|t| Row::Thread(t.clone().into(), None)),
+            );
         }
     }
     rows

@@ -28,6 +28,9 @@ use crate::{
     threads,
 };
 
+mod live;
+pub use live::{Update, follow};
+
 /// Held while omo's files are replaced or an engine starts from them.
 static INSTALL: Mutex<()> = Mutex::new(());
 
@@ -40,6 +43,9 @@ const APP_RELEASE: &str = "https://get.omo.dev/stable/latest-mac.yml";
 
 /// Names the newest version of the `omo` of the terminal.
 const TERMINAL_RELEASE: &str = "https://get.omo.dev/channels/latest";
+
+/// Where omo in a terminal listens.
+const TERMINALS: &str = "rpc/tui";
 
 pub struct Connection {
     pub reader: BufReader<Socket>,
@@ -69,18 +75,64 @@ pub fn open(config: &EngineConfig) -> Result<Connection> {
     open_in(&agent_dir()?, &own_socket()?, config)
 }
 
+/// Saves a change of a thread, like its title, where omo and its other apps see it. If
+/// no engine has the thread open, it is opened for that long. This blocks.
+pub fn change(config: &EngineConfig, command: Value) -> Result<()> {
+    change_in(&agent_dir()?, &own_socket()?, config, command)
+}
+
+fn change_in(dir: &Path, own: &Path, config: &EngineConfig, mut command: Value) -> Result<()> {
+    /// Quick changes of the same thread must not overtake each other.
+    static CHANGE: Mutex<()> = Mutex::new(());
+    let _changing = CHANGE.lock().unwrap();
+    let Source::Session { file, id } = &config.source else {
+        bail!("the thread has no file yet");
+    };
+    // The engine would start a new thread there.
+    ensure!(file.exists(), "the thread's file is gone");
+    let joined = match attach(dir, own, file, id)? {
+        Some(connection) => Some(connection),
+        None => terminal_with(dir, id),
+    };
+    let was_open = joined.is_some();
+    let mut connection = match joined {
+        Some(connection) => connection,
+        None => open_own(dir, own, config)?,
+    };
+    connection
+        .writer
+        .set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    let session = json!(connection.session);
+    command["sessionId"] = session.clone();
+    let mut ask = |command| call(&mut connection.reader, &mut connection.writer, command);
+    let changed = ask(command);
+    if !was_open {
+        match ask(json!({"type": "unload_session", "sessionId": session})) {
+            // Someone started to use the thread meanwhile, so it stays open.
+            Err(error) if !error.is::<Refused>() => return Err(error),
+            _ => {}
+        }
+    }
+    changed.map(|_| ())
+}
+
 /// `dir` is the folder of the engine's files, and `own` the socket of this app's host.
 fn open_in(dir: &Path, own: &Path, config: &EngineConfig) -> Result<Connection> {
+    if let Source::Session { file, id } = &config.source
+        && let Some(connection) = attach(dir, own, file, id)?
+    {
+        return Ok(connection);
+    }
+    open_own(dir, own, config)
+}
+
+/// Opens a thread that no engine has open in this app's host.
+fn open_own(dir: &Path, own: &Path, config: &EngineConfig) -> Result<Connection> {
     let mut open = json!({"cwd": config.cwd, "kind": "interactive"});
     match &config.source {
         Source::New => {}
         Source::Fork(source) => open["forkFrom"] = json!(source),
-        Source::Session { file, id } => {
-            if let Some(connection) = attach(dir, own, file, id)? {
-                return Ok(connection);
-            }
-            open["sessionPath"] = json!(file);
-        }
+        Source::Session { file, .. } => open["sessionPath"] = json!(file),
     }
     if let Some(permission) = config.permission {
         open["permissionPreset"] = json!(permission);
@@ -307,9 +359,9 @@ fn start_host(dir: &Path, socket: &Path, program: &Path) -> Result<()> {
     )
 }
 
-/// Proves both sides and returns the connection, still without a session, and the
-/// id of the host's instance.
-fn greet(dir: &Path, stream: Socket) -> Result<(Connection, Value)> {
+/// Proves both sides and returns the connection, still without a session, and what
+/// the host says about itself.
+fn authenticate(dir: &Path, stream: Socket) -> Result<(Connection, Value)> {
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
@@ -317,18 +369,65 @@ fn greet(dir: &Path, stream: Socket) -> Result<(Connection, Value)> {
     let mut nonce = [0; 32];
     getrandom::fill(&mut nonce).context("no random numbers available")?;
     let nonce = hex::encode(nonce);
-    let info = json!({"type": "get_protocol_info", "auth": {"client_nonce": nonce}});
-    let mut info = call(&mut reader, &mut writer, info)?;
-    let capabilities = info["capabilities"].as_array();
-    let fenced = capabilities.is_some_and(|all| all.iter().any(|c| c == "expected_host_instance"));
-    ensure!(fenced, "the running engine is too old to share a thread");
-
+    // A client that only observes doesn't keep an idle engine running.
+    let info =
+        json!({"type": "get_protocol_info", "observe": true, "auth": {"client_nonce": nonce}});
+    let info = call(&mut reader, &mut writer, info)?;
     let proof = prove(dir, &info["auth"], &nonce)?;
     call(
         &mut reader,
         &mut writer,
         json!({"type": "authenticate", "client_proof": proof}),
     )?;
+    let connection = Connection {
+        reader,
+        writer,
+        session: String::new(),
+        own: false,
+        recovered: None,
+    };
+    Ok((connection, info))
+}
+
+/// Connects to an omo in a terminal, which runs one thread. It proves nothing, but its
+/// socket and the secret are private.
+fn enter_terminal(socket: &Path) -> Result<Connection> {
+    let mut secret = socket.as_os_str().to_owned();
+    secret.push(".secret");
+    let secret = fs::read(secret).context("the terminal's secret is missing")?;
+    let mut writer = Socket::connect(socket)?;
+    writer.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    writer.write_all(&secret)?;
+    Ok(Connection {
+        reader: BufReader::new(writer.try_clone()?),
+        writer,
+        session: String::new(),
+        own: false,
+        recovered: None,
+    })
+}
+
+/// Connects to the terminal that has the thread open. None if there is none.
+fn terminal_with(dir: &Path, id: &str) -> Option<Connection> {
+    live::sockets_in(&dir.join(TERMINALS)).find_map(|socket| {
+        // Terminals that crashed leave sockets behind.
+        let mut connection = enter_terminal(&socket).ok()?;
+        let (reader, writer) = (&mut connection.reader, &mut connection.writer);
+        let listed = call(reader, writer, json!({"type": "list_sessions"})).ok()?;
+        let threads = listed["sessions"].as_array()?;
+        // It has no handles of its own.
+        connection.session = id.into();
+        let has_it = threads.iter().any(|thread| thread["sessionId"] == id);
+        has_it.then_some(connection)
+    })
+}
+
+/// Connects as the app of a person, and returns the id of the host's instance too.
+fn greet(dir: &Path, stream: Socket) -> Result<(Connection, Value)> {
+    let (mut connection, mut info) = authenticate(dir, stream)?;
+    let capabilities = info["capabilities"].as_array();
+    let fenced = capabilities.is_some_and(|all| all.iter().any(|c| c == "expected_host_instance"));
+    ensure!(fenced, "the running engine is too old to share a thread");
     // Only the client of a person may pause a thread, and only a person's message
     // resumes one. The engine holds back messages from any other client.
     let capabilities = [
@@ -339,14 +438,7 @@ fn greet(dir: &Path, stream: Socket) -> Result<(Connection, Value)> {
         "secret_input_v1",
     ];
     let client = json!({"type": "set_client_info", "capabilities": capabilities});
-    call(&mut reader, &mut writer, client)?;
-    let connection = Connection {
-        reader,
-        writer,
-        session: String::new(),
-        own: false,
-        recovered: None,
-    };
+    call(&mut connection.reader, &mut connection.writer, client)?;
     Ok((connection, info["instanceId"].take()))
 }
 

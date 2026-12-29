@@ -23,9 +23,13 @@ const PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
 /// How much of a thread is read at a time when you scroll back.
 pub const OLDER_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ThreadInfo {
     pub title: String,
+    /// The title in omo's files or in the OmO app.
+    pub omo_title: String,
+    /// The title before Vellkite gave it another one, if it did.
+    pub original: Option<String>,
     pub project: String,
     pub cwd: PathBuf,
     pub file: PathBuf,
@@ -35,7 +39,11 @@ pub struct ThreadInfo {
     /// When the thread was last used, in seconds since 1970.
     pub active: i64,
     pub done: bool,
+    /// When someone last marked it done or reopened it in omo or the OmO app.
+    pub done_in_omo: i64,
+    pub reopened_in_omo: i64,
     pub pinned: bool,
+    /// Whether someone chose the title.
     pub renamed: bool,
     pub auto_title: Option<Box<AutoTitle>>,
 }
@@ -45,8 +53,10 @@ pub struct ThreadInfo {
 pub struct AutoTitle {
     /// None if you reset it, or if the thread got another title in OmO or the terminal.
     pub text: Option<String>,
-    /// The title from OmO or the session file at that time.
+    /// The title in omo at that time.
     pub replaced: String,
+    /// The title before the first one that a model wrote.
+    pub original: Option<String>,
     /// The goal that the thread had.
     pub goal: Option<String>,
 }
@@ -66,13 +76,24 @@ impl ThreadInfo {
         }
     }
 
-    /// Whether Vellkite shows another title than OmO or the terminal.
-    pub fn has_own_title(&self) -> bool {
-        self.renamed
-            || self
-                .auto_title
-                .as_ref()
-                .is_some_and(|auto| auto.text.is_some())
+    /// The title to go back to.
+    pub fn original_title(&self) -> &str {
+        self.original.as_ref().unwrap_or(&self.omo_title)
+    }
+
+    /// Adds what omo's own file says. Returns whether the thread is archived there.
+    fn apply_session(&mut self, session: &Session) -> bool {
+        if let Some(name) = &session.name {
+            self.title.clone_from(name);
+            self.renamed = true;
+        }
+        self.active = self.active.max(session.used);
+        match session.settled {
+            Some((true, at)) => self.done_in_omo = self.done_in_omo.max(at),
+            Some((false, at)) => self.reopened_in_omo = at,
+            None => {}
+        }
+        session.archived
     }
 
     /// Uses the approval mode you chose here, unless the thread's mode in the OmO app
@@ -86,32 +107,46 @@ impl ThreadInfo {
     }
 
     /// Apply local preferences to a fresh title from OmO or the session file.
-    fn apply_notes(&mut self, note: &Value, done_in_app: i64) {
+    fn apply_notes(&mut self, note: &Value) {
         self.active = self.active.max(note["used"].as_i64().unwrap_or_default());
-        self.done = is_done(self.active, done_in_app, note);
+        self.done = is_done(self.active, self.done_in_omo, self.reopened_in_omo, note);
         self.pinned = note["pinned"] == true;
+        self.omo_title.clone_from(&self.title);
+        // If omo has a third title, someone chose it later.
+        let omo = self.omo_title.clone();
+        let counts = |title: &str, replaced: &str| omo == replaced || omo == title;
         let auto = &note["autoTitle"];
         if auto.is_object() {
             let field = |key: &str| auto[key].as_str().map(str::to_string);
             let replaced = field("replaced").unwrap_or_default();
-            let text = field("text").filter(|_| replaced == self.title);
+            let original = field("original");
+            let text = field("text").filter(|text| counts(text, &replaced));
             if let Some(text) = &text {
                 self.title.clone_from(text);
+                self.original = original.clone().or(Some(replaced.clone()));
+                self.renamed = false;
             }
             self.auto_title = Some(Box::new(AutoTitle {
                 text,
                 replaced,
+                original,
                 goal: field("goal"),
             }));
         }
-        if let Some(title) = note["title"].as_str().filter(|s| !s.trim().is_empty()) {
+        // Titles from before Vellkite stored them in omo don't say what they replaced.
+        let replaced = note["titleReplaced"].as_str().unwrap_or(&omo);
+        let title = note["title"].as_str().filter(|s| !s.trim().is_empty());
+        if let Some(title) = title.filter(|title| counts(title, replaced)) {
+            let original = note["titleOriginal"].as_str().map(str::to_string);
+            let original = original.or(self.original.take()).unwrap_or(omo.clone());
+            self.original = Some(original).filter(|original| original != title);
             self.title = title.to_owned();
             self.renamed = true;
         }
     }
 }
 
-/// A thread of the OmO app, whether the app shows it, and when it was done there.
+/// A thread of the OmO app, whether the app shows it, and when it changed there.
 type AppThread = (ThreadInfo, bool, i64);
 
 /// The threads in omo's session files, and what couldn't be read. If the OmO app was
@@ -130,14 +165,21 @@ fn combine(
     let mut threads = Vec::new();
     let mut problems = Vec::new();
     let mut known = HashSet::new();
-    let mut done_in_app = HashMap::new();
     let unsure = app.is_err();
     match app {
         Ok(app) => {
-            for (thread, visible, done_at) in app {
+            for (mut thread, visible, changed) in app {
                 known.insert(thread.session_id.clone());
-                done_in_app.insert(thread.session_id.clone(), done_at);
-                if visible {
+                let mut archived = false;
+                // The app doesn't notice what happens elsewhere.
+                if visible && modified(&thread.file) > changed {
+                    let file = thread.file.clone();
+                    let read = with_session(&file, |session| {
+                        archived = thread.apply_session(session);
+                    });
+                    problems.extend(read.err().map(|error| format!("{error:#}")));
+                }
+                if visible && !archived {
                     threads.push(thread);
                 }
             }
@@ -160,8 +202,7 @@ fn combine(
     });
     for thread in &mut threads {
         let note = &notes[&thread.session_id];
-        let done_at = done_in_app.get(&thread.session_id).copied();
-        thread.apply_notes(note, done_at.unwrap_or_default());
+        thread.apply_notes(note);
         if !unsure {
             thread.apply_approval(note);
         }
@@ -180,7 +221,7 @@ fn app_threads() -> Result<Vec<AppThread>> {
                 json_extract(r.resume_cursor_json, '$.sessionId'), t.runtime_mode,
                 coalesce(unixepoch(coalesce(t.latest_user_message_at, t.settled_at, t.updated_at)), 0),
                 t.deleted_at IS NULL AND t.archived_at IS NULL,
-                coalesce(unixepoch(t.settled_at), 0)
+                coalesce(unixepoch(t.settled_at), 0), coalesce(unixepoch(t.updated_at), 0)
          FROM projection_threads t
          JOIN projection_projects p USING (project_id)
          JOIN provider_session_runtime r USING (thread_id)
@@ -196,21 +237,19 @@ fn app_threads() -> Result<Vec<AppThread>> {
             session_id: row.get(4)?,
             permission: Some(permission(&row.get::<_, String>(5)?)),
             active: row.get(6)?,
-            done: false,
-            pinned: false,
-            renamed: false,
-            auto_title: None,
+            done_in_omo: row.get(8)?,
+            ..ThreadInfo::default()
         };
-        Ok((thread, row.get(7)?, row.get(8)?))
+        Ok((thread, row.get(7)?, row.get(9)?))
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// The latest choice counts, here or in the OmO app. A new message brings a thread back.
-fn is_done(active: i64, done_in_app: i64, note: &Value) -> bool {
+/// The latest choice counts, here or in omo. A new message brings a thread back.
+fn is_done(active: i64, done_in_omo: i64, reopened_in_omo: i64, note: &Value) -> bool {
     let time = |key: &str| note[key].as_i64().unwrap_or_default();
-    let done = done_in_app.max(time("done"));
-    done > time("reopened") && done >= active
+    let done = done_in_omo.max(time("done"));
+    done > reopened_in_omo.max(time("reopened")) && done >= active
 }
 
 /// The folders to start a thread in, most recently used first: OmO's projects, and
@@ -314,8 +353,14 @@ fn read_notes(path: &Path) -> Result<Value> {
 }
 
 fn note(path: &Path, session_id: &str, key: &str, value: Value) -> Result<()> {
+    note_all(path, session_id, [(key, value)])
+}
+
+fn note_all<const N: usize>(path: &Path, id: &str, values: [(&str, Value); N]) -> Result<()> {
     let mut notes = read_notes(path)?;
-    notes[session_id][key] = value;
+    for (key, value) in values {
+        notes[id][key] = value;
+    }
     write_json(path, &notes)
 }
 
@@ -328,8 +373,18 @@ pub fn set_pinned(session_id: &str, pinned: bool) -> Result<()> {
     note(&notes_file()?, session_id, "pinned", json!(pinned))
 }
 
-pub fn set_title(session_id: &str, title: &str) -> Result<()> {
-    note(&notes_file()?, session_id, "title", json!(title))
+/// The note counts until omo has the title, and if omo can't store it.
+pub fn set_title(thread: &ThreadInfo, title: &str) -> Result<()> {
+    set_title_in(&notes_file()?, thread, title)
+}
+
+fn set_title_in(path: &Path, thread: &ThreadInfo, title: &str) -> Result<()> {
+    let values = [
+        ("title", json!(title)),
+        ("titleReplaced", json!(thread.omo_title)),
+        ("titleOriginal", json!(thread.original_title())),
+    ];
+    note_all(path, &thread.session_id, values)
 }
 
 pub fn set_auto_title(session_id: &str, title: &AutoTitle) -> Result<()> {
@@ -337,18 +392,19 @@ pub fn set_auto_title(session_id: &str, title: &AutoTitle) -> Result<()> {
 }
 
 fn note_auto_title(path: &Path, session_id: &str, title: &AutoTitle) -> Result<()> {
-    let value = json!({"text": title.text, "replaced": title.replaced, "goal": title.goal});
+    let value = json!({"text": title.text, "replaced": title.replaced,
+        "original": title.original, "goal": title.goal});
     note(path, session_id, "autoTitle", value)
 }
 
-/// Lets the next refresh pick up even a changed source title, which then stays.
-pub fn reset_title(session_id: &str) -> Result<()> {
-    reset_title_in(&notes_file()?, session_id)
+/// Goes back to the original title, which then stays.
+pub fn reset_title(thread: &ThreadInfo) -> Result<()> {
+    reset_title_in(&notes_file()?, thread)
 }
 
-fn reset_title_in(path: &Path, session_id: &str) -> Result<()> {
-    note(path, session_id, "title", Value::Null)?;
-    note(path, session_id, "autoTitle", json!({"text": null}))
+fn reset_title_in(path: &Path, thread: &ThreadInfo) -> Result<()> {
+    set_title_in(path, thread, thread.original_title())?;
+    note(path, &thread.session_id, "autoTitle", json!({"text": null}))
 }
 
 pub fn set_done(session_id: &str, done: bool) -> Result<()> {
@@ -436,6 +492,9 @@ struct Session {
     name: Option<String>,
     first_message: Option<String>,
     used: i64,
+    /// Whether it is done, and since when.
+    settled: Option<(bool, i64)>,
+    archived: bool,
 }
 
 impl Session {
@@ -453,7 +512,9 @@ impl Session {
     fn add(&mut self, line: &[u8]) {
         let start = start(line);
         let wanted = start.starts_with(r#"{"type":"session"#)
-            || start.starts_with(r#"{"type":"message"#) && start.contains(r#""role":"user""#);
+            || start.starts_with(r#"{"type":"message"#) && start.contains(r#""role":"user""#)
+            || start.starts_with(r#"{"type":"custom","customType":"session_settled""#)
+            || start.starts_with(r#"{"type":"custom","customType":"session_archived""#);
         if !wanted {
             return;
         }
@@ -474,6 +535,19 @@ impl Session {
                 let time = DateTime::parse_from_rfc3339(&text("timestamp"));
                 self.used = time.map_or(self.used, |time| time.timestamp());
             }
+            // A copy has the marks of its original, which don't count for it.
+            Some("custom") if entry["data"]["sessionId"] == *self.id => {
+                let data = &entry["data"];
+                if let Some(archived) = data["archived"].as_bool() {
+                    self.archived = archived;
+                }
+                let at = data["at"].as_str().unwrap_or_default();
+                if let (Some(settled), Ok(at)) =
+                    (data["settled"].as_bool(), DateTime::parse_from_rfc3339(at))
+                {
+                    self.settled = Some((settled, at.timestamp()));
+                }
+            }
             _ => {}
         }
     }
@@ -484,12 +558,27 @@ fn title(message: &str) -> String {
     line.unwrap_or("Image").trim().chars().take(80).collect()
 }
 
+/// When a file changed, in seconds since 1970. Zero if it is gone.
+fn modified(path: &Path) -> i64 {
+    let time = fs::metadata(path).and_then(|file| file.modified());
+    time.map_or(0, |time| DateTime::<Utc>::from(time).timestamp())
+}
+
+/// Reads what is new in a session file.
+fn with_session(file: &Path, act: impl FnOnce(&Session)) -> Result<()> {
+    static READ: Mutex<Option<HashMap<PathBuf, Session>>> = Mutex::new(None);
+    let mut read = READ.lock().unwrap();
+    let session = read.get_or_insert_default().entry(file.into()).or_default();
+    session
+        .read_on(file)
+        .with_context(|| format!("cannot read {}", file.display()))?;
+    act(session);
+    Ok(())
+}
+
 /// The threads in a folder of session files that have a message and aren't known yet.
 /// A file that can't be read doesn't hide the others.
 fn sessions(folder: &Path, known: &HashSet<String>, problems: &mut Vec<String>) -> Vec<ThreadInfo> {
-    static READ: Mutex<Option<HashMap<PathBuf, Session>>> = Mutex::new(None);
-    let mut read = READ.lock().unwrap();
-    let read = read.get_or_insert_default();
     let mut threads = Vec::new();
     if !folder.exists() {
         return threads;
@@ -511,28 +600,24 @@ fn sessions(folder: &Path, known: &HashSet<String>, problems: &mut Vec<String>) 
         if name.rsplit('_').next().is_some_and(|id| known.contains(id)) {
             continue;
         }
-        let session = read.entry(file.clone()).or_default();
-        if let Err(error) = session.read_on(&file) {
-            problems.push(format!("cannot read {}: {error:#}", file.display()));
-            continue;
-        }
-        let Some(first) = session.first_message.as_ref().filter(|_| !session.child) else {
-            continue;
-        };
-        let folder = session.cwd.file_name().unwrap_or_default();
-        threads.push(ThreadInfo {
-            title: session.name.as_ref().unwrap_or(first).clone(),
-            project: folder.to_string_lossy().into(),
-            cwd: session.cwd.clone(),
-            file,
-            session_id: session.id.clone(),
-            permission: None,
-            active: session.used,
-            done: false,
-            pinned: false,
-            renamed: false,
-            auto_title: None,
+        let read = with_session(&file, |session| {
+            let Some(first) = session.first_message.as_ref().filter(|_| !session.child) else {
+                return;
+            };
+            let folder = session.cwd.file_name().unwrap_or_default();
+            let mut thread = ThreadInfo {
+                title: first.clone(),
+                project: folder.to_string_lossy().into(),
+                cwd: session.cwd.clone(),
+                file: file.clone(),
+                session_id: session.id.clone(),
+                ..ThreadInfo::default()
+            };
+            if !thread.apply_session(session) {
+                threads.push(thread);
+            }
         });
+        problems.extend(read.err().map(|error| format!("{error:#}")));
     }
     threads
 }
@@ -767,6 +852,57 @@ mod tests {
     }
 
     #[test]
+    fn choices_from_the_terminal_count_for_threads_of_the_app_too() {
+        let mark = |kind: &str, id: &str, mut data: Value| {
+            data["sessionId"] = json!(id);
+            data["at"] = json!("1970-01-01T00:00:09.000Z");
+            // The engine writes the fields in this order.
+            format!(r#"{{"type":"custom","customType":"{kind}","data":{data}}}"#)
+        };
+        let settled = |id: &str, on: bool| mark("session_settled", id, json!({"settled": on}));
+        for app in [true, false] {
+            let name = format!("vk-choices-{}-{app}", std::process::id());
+            let root = std::env::temp_dir().join(name);
+            fs::create_dir_all(root.join("project")).unwrap();
+            let path = root.join("project/2026_a.jsonl");
+            let mut file = File::create(&path).unwrap();
+            let mut list_after = |line: &str| {
+                writeln!(file, "{line}").unwrap();
+                let thread = ThreadInfo {
+                    title: "In the app".into(),
+                    file: path.clone(),
+                    session_id: "a".into(),
+                    ..ThreadInfo::default()
+                };
+                let app = if app {
+                    vec![(thread, true, 1)]
+                } else {
+                    Vec::new()
+                };
+                let (threads, _) = combine(Ok(app), &root, &root.join("notes.json"));
+                let listed = threads.into_iter();
+                listed
+                    .map(|t| (t.title, t.active, t.done))
+                    .collect::<Vec<_>>()
+            };
+            list_after(r#"{"type":"session","id":"a","cwd":"/project"}"#);
+            list_after(
+                r#"{"type":"message","timestamp":"1970-01-01T00:00:07.000Z","message":{"role":"user","content":"Hi"}}"#,
+            );
+            let named = |done| [("Named".to_string(), 7, done)];
+            let line = r#"{"type":"session_info","name":"Named"}"#;
+            assert_eq!(list_after(line), named(false));
+            assert_eq!(list_after(&settled("a", true)), named(true));
+            assert_eq!(list_after(&settled("a", false)), named(false));
+            // A copy has the marks of its original.
+            assert_eq!(list_after(&settled("original", true)), named(false));
+            let archived = mark("session_archived", "a", json!({"archived": true}));
+            assert_eq!(list_after(&archived), []);
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
     fn unreadable_data_leaves_the_other_threads_in_the_list() {
         let root = std::env::temp_dir().join(format!("vellkite-bad-{}", std::process::id()));
         let folder = root.join("sessions/project");
@@ -824,11 +960,7 @@ mod tests {
                     file: PathBuf::new(),
                     session_id: "id".into(),
                     permission: Some(mode),
-                    active: 0,
-                    done: false,
-                    pinned: false,
-                    renamed: false,
-                    auto_title: None,
+                    ..ThreadInfo::default()
                 };
                 vec![(thread, true, 0)]
             });
@@ -844,11 +976,11 @@ mod tests {
     #[test]
     fn a_new_message_brings_a_done_thread_back() {
         let none = json!({});
-        assert!(!is_done(5, 0, &none));
-        assert!(is_done(5, 6, &none));
-        assert!(!is_done(7, 6, &none));
-        assert!(!is_done(5, 6, &json!({"reopened": 7})));
-        assert!(is_done(5, 0, &json!({"done": 8, "reopened": 0})));
+        assert!(!is_done(5, 0, 0, &none));
+        assert!(is_done(5, 6, 0, &none));
+        assert!(!is_done(7, 6, 0, &none));
+        assert!(!is_done(5, 6, 0, &json!({"reopened": 7})));
+        assert!(is_done(5, 0, 0, &json!({"done": 8, "reopened": 0})));
     }
 
     #[test]
@@ -929,19 +1061,21 @@ mod tests {
             let mut thread = sessions(&root, &HashSet::new(), &mut Vec::new())
                 .pop()
                 .unwrap();
-            thread.apply_notes(&read_notes(&notes).unwrap()["a"], 0);
+            thread.apply_notes(&read_notes(&notes).unwrap()["a"]);
             thread
         };
         note(&notes, "a", "used", json!(7)).unwrap();
         note(&notes, "a", "pinned", json!(true)).unwrap();
-        note(&notes, "a", "title", json!("Personal")).unwrap();
+        note(&notes, "a", "title", json!("From an old version")).unwrap();
+        assert_eq!(load().title, "From an old version");
+        set_title_in(&notes, &load(), "Personal").unwrap();
         let custom = load();
         assert!(custom.pinned && custom.renamed);
         assert_eq!(custom.title, "Personal");
         note(&notes, "a", "pinned", json!(false)).unwrap();
-        reset_title_in(&notes, "a").unwrap();
+        reset_title_in(&notes, &custom).unwrap();
         let restored = load();
-        assert!(!restored.pinned && !restored.has_own_title());
+        assert!(!restored.pinned && restored.original.is_none());
         assert_eq!(restored.title, "Original");
         assert_eq!(restored.active, 7);
         assert_eq!(fs::read_to_string(&file).unwrap(), source);
@@ -961,14 +1095,9 @@ mod tests {
                 cwd: PathBuf::new(),
                 file: PathBuf::new(),
                 session_id: "a".into(),
-                permission: None,
-                active: 0,
-                done: false,
-                pinned: false,
-                renamed: false,
-                auto_title: None,
+                ..ThreadInfo::default()
             };
-            thread.apply_notes(&read_notes(&notes).unwrap()["a"], 0);
+            thread.apply_notes(&read_notes(&notes).unwrap()["a"]);
             thread
         };
         let new = load("hi");
@@ -978,12 +1107,17 @@ mod tests {
         let title = AutoTitle {
             text: Some("Ship the app".into()),
             replaced: "hi".into(),
+            original: Some("hi".into()),
             goal: Some("Ship".into()),
         };
         note_auto_title(&notes, "a", &title).unwrap();
         let titled = load("hi");
         assert_eq!(titled.title, "Ship the app");
-        assert!(titled.has_own_title());
+        assert_eq!(titled.original.as_deref(), Some("hi"));
+        // omo has the title now, and it is still one that a model wrote.
+        let stored = load("Ship the app");
+        assert_eq!(stored.original.as_deref(), Some("hi"));
+        assert!(stored.wants_title(9, Some("Test")));
         assert!(!titled.wants_title(9, None) && !titled.wants_title(9, Some("Ship")));
         assert!(titled.wants_title(9, Some("Test")));
 
@@ -991,11 +1125,15 @@ mod tests {
         assert_eq!(renamed_in_omo.title, "Release");
         assert!(!renamed_in_omo.wants_title(9, Some("Test")));
 
-        note(&notes, "a", "title", json!("Mine")).unwrap();
-        let renamed_here = load("hi");
+        set_title_in(&notes, &stored, "Mine").unwrap();
+        for source in ["Ship the app", "Mine"] {
+            let renamed_here = load(source);
+            assert_eq!(renamed_here.title, "Mine");
+            assert_eq!(renamed_here.original.as_deref(), Some("hi"));
+            assert!(!renamed_here.wants_title(9, Some("Test")));
+        }
+        assert_eq!(load("Later in the terminal").title, "Later in the terminal");
         fs::remove_dir_all(&root).unwrap();
-        assert_eq!(renamed_here.title, "Mine");
-        assert!(!renamed_here.wants_title(9, Some("Test")));
     }
 
     #[test]

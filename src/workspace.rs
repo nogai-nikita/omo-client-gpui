@@ -31,11 +31,12 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px, rems, uniform_list,
 };
+use serde_json::{Value, json};
 
 use crate::{
     app_menu, bundle,
     engine::{self, EngineConfig, Source, Updates},
-    host,
+    host::{self, Update},
     layout::{self, Layout, Side},
     menu::Menu,
     notify, theme,
@@ -95,7 +96,7 @@ enum Row {
     /// A new thread that you left before its first message was sent.
     Draft(Entity<ThreadView>),
     /// A thread, and the text in it that was searched for.
-    Thread(ThreadInfo, Option<String>),
+    Thread(Box<ThreadInfo>, Option<String>),
     /// Shows or hides that many done threads.
     Done(usize),
 }
@@ -158,6 +159,9 @@ pub struct Workspace {
     /// messages they had, so a failed request isn't repeated before the next message.
     titled: HashSet<(String, Option<String>, usize)>,
     _refresh: Task<()>,
+    /// What threads do in any engine, by session id.
+    live: HashMap<String, &'static str>,
+    _live: Task<()>,
     _clock: Task<()>,
     /// Threads opened in this window by session id, so returning to one shows it at once.
     views: HashMap<String, Entity<ThreadView>>,
@@ -217,6 +221,8 @@ impl Workspace {
             app_outdated: false,
             titled: HashSet::new(),
             _refresh: Task::ready(()),
+            live: HashMap::new(),
+            _live: Task::ready(()),
             _clock: cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor()
@@ -396,16 +402,16 @@ impl Workspace {
         let Some(request) = view.oneoff() else {
             return;
         };
-        let replaced = match &thread.auto_title {
-            Some(auto) => auto.replaced.clone(),
-            None => thread.title.clone(),
-        };
+        let thread = thread.clone();
+        let replaced = thread.omo_title.clone();
+        let original = Some(thread.original_title().to_string());
         self.titled.insert(asked);
         let writing = cx.background_spawn(async move {
             let text = request.title(goal.as_deref())?;
             anyhow::Ok(text.map(|text| AutoTitle {
                 text: Some(text),
                 replaced,
+                original,
                 goal,
             }))
         });
@@ -413,13 +419,25 @@ impl Workspace {
             let written = writing.await;
             // Fails only if the window closed meanwhile.
             let _ = this.update(cx, |this, cx| {
-                let saved = written.and_then(|title| match title {
-                    Some(title) => threads::set_auto_title(&id, &title),
-                    None => Ok(()),
+                let saved = written.and_then(|title| {
+                    if let Some(title) = &title {
+                        threads::set_auto_title(&id, title)?;
+                    }
+                    Ok(title.and_then(|title| title.text))
                 });
-                if let Err(error) = saved {
-                    let text = format!("Could not title the thread: {error:#}");
-                    this.notice = Some((text.into(), true));
+                match saved {
+                    Ok(Some(name)) => {
+                        this.store(
+                            &thread,
+                            json!({"type": "set_session_name", "name": name}),
+                            cx,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let text = format!("Could not title the thread: {error:#}");
+                        this.notice = Some((text.into(), true));
+                    }
                 }
                 this.refresh(cx);
             });
@@ -481,6 +499,12 @@ impl Workspace {
                     }
                     this.drafts.retain(|draft| *draft != view);
                     this.keep_view(session_id.clone(), view.clone());
+                    let mut listed = this.threads.iter();
+                    let done =
+                        |thread: &&ThreadInfo| thread.done && thread.session_id == *session_id;
+                    if let Some(thread) = listed.find(done).cloned() {
+                        this.store_done(&thread, false, cx);
+                    }
                     if let Err(error) = threads::mark_used(session_id) {
                         let text = format!("Could not save when the thread was used: {error:#}");
                         this.notice = Some((text.into(), true));
@@ -545,12 +569,92 @@ impl Workspace {
         }
     }
 
-    fn set_done(&mut self, session_id: &str, done: bool, cx: &mut Context<Self>) {
-        if let Err(error) = threads::set_done(session_id, done) {
+    fn set_done(&mut self, thread: &ThreadInfo, done: bool, cx: &mut Context<Self>) {
+        if let Err(error) = threads::set_done(&thread.session_id, done) {
             let text = format!("Could not save that the thread is done: {error:#}");
             self.notice = Some((text.into(), true));
         }
+        self.store_done(thread, done, cx);
         self.refresh(cx);
+    }
+
+    fn store_done(&mut self, thread: &ThreadInfo, done: bool, cx: &mut Context<Self>) {
+        let command =
+            json!({"type": "set_session_settled", "settled": done, "by": {"kind": "user"}});
+        self.store(thread, command, cx);
+    }
+
+    /// Saves a change in omo, so its other apps see it. Vellkite has its own note.
+    fn store(&mut self, thread: &ThreadInfo, command: Value, cx: &mut Context<Self>) {
+        let config = config_of(thread);
+        let storing = cx.background_spawn(async move { host::change(&config, command) });
+        cx.spawn(async move |this, cx| {
+            let stored = storing.await;
+            // Fails only if the window closed meanwhile.
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = stored {
+                    let text = format!(
+                        "Only Vellkite shows this change, because omo couldn't save it: {error:#}"
+                    );
+                    this.notice = Some((text.into(), true));
+                }
+                this.refresh(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Shows what threads do that aren't open here, and changes from other apps.
+    pub fn follow_threads(&mut self, cx: &mut Context<Self>) {
+        let updates = match host::follow() {
+            Ok(updates) => updates,
+            Err(error) => {
+                let text = format!("Could not follow the threads: {error:#}");
+                self.notice = Some((text.into(), true));
+                return;
+            }
+        };
+        self._live = cx.spawn(async move |this, cx| {
+            while let Ok(update) = updates.recv().await {
+                let mut batch = vec![update];
+                while let Ok(update) = updates.try_recv() {
+                    batch.push(update);
+                }
+                if this
+                    .update(cx, |this, cx| this.show_live(batch, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn show_live(&mut self, updates: Vec<Update>, cx: &mut Context<Self>) {
+        if updates.contains(&Update::Listed) {
+            self.refresh(cx);
+        }
+        for update in updates {
+            match update {
+                Update::Status(id, Some(status)) => {
+                    self.live.insert(id, status);
+                }
+                Update::Status(id, None) => {
+                    self.live.remove(&id);
+                }
+                Update::Listed => {}
+            }
+        }
+        cx.notify();
+    }
+
+    /// The connection of an open thread knows more, and earlier.
+    fn status_of(&self, id: &str, cx: &App) -> Option<&'static str> {
+        let view = self.views.get(id).map(|view| view.read(cx));
+        match view.filter(|view| view.is_connected()) {
+            Some(view) => view.status(),
+            None => self.live.get(id).copied(),
+        }
     }
 
     fn search(&mut self, cx: &mut Context<Self>) {
@@ -607,7 +711,7 @@ impl Workspace {
         match row {
             Some(Row::Thread(thread, _)) => {
                 self.highlighted = None;
-                self.select(thread, window, cx);
+                self.select(*thread, window, cx);
             }
             Some(Row::Draft(view)) => {
                 self.highlighted = None;
@@ -639,10 +743,10 @@ impl Workspace {
         });
         let named = named
             .into_iter()
-            .map(|thread| Row::Thread(thread.clone(), None));
+            .map(|thread| Row::Thread(thread.clone().into(), None));
         let others = others.into_iter().filter_map(|thread| {
             let line = self.found.as_ref()?.get(&thread.session_id)?;
-            Some(Row::Thread(thread.clone(), Some(line.clone())))
+            Some(Row::Thread(thread.clone().into(), Some(line.clone())))
         });
         named.chain(others).collect()
     }
@@ -788,16 +892,7 @@ impl Workspace {
         let view = self.view_of(&thread.session_id, window, cx);
         self.selected = Some(thread.session_id.clone());
         self.mark_read(&thread.session_id, cx);
-        let config = EngineConfig {
-            program: engine::default_program(),
-            cwd: thread.cwd,
-            source: Source::Session {
-                file: thread.file,
-                id: thread.session_id,
-            },
-            permission: thread.permission,
-        };
-        self.show(view.clone(), config, window, cx);
+        self.show(view.clone(), config_of(&thread), window, cx);
         view.update(cx, |view, cx| view.set_title(thread.title.clone(), cx));
     }
 
@@ -937,10 +1032,8 @@ impl Workspace {
             theme.muted
         };
         let unread = self.unread.contains(&thread.session_id);
-        let view = self.views.get(&thread.session_id);
-        let status = view
-            .and_then(|view| view.read(cx).status())
-            .or(unread.then_some("Finished"));
+        let status = self.status_of(&thread.session_id, cx);
+        let status = status.or(unread.then_some("Finished"));
         let color = match status {
             Some("Needs an answer") => theme.warning,
             _ => theme.link,
@@ -1043,6 +1136,18 @@ impl Workspace {
             .child(more)
             .context_menu(actions)
             .into_any_element()
+    }
+}
+
+fn config_of(thread: &ThreadInfo) -> EngineConfig {
+    EngineConfig {
+        program: engine::default_program(),
+        cwd: thread.cwd.clone(),
+        source: Source::Session {
+            file: thread.file.clone(),
+            id: thread.session_id.clone(),
+        },
+        permission: thread.permission,
     }
 }
 
@@ -1327,7 +1432,7 @@ impl Render for Workspace {
                                             this.render_draft(view, highlighted, cx)
                                         }
                                         Row::Thread(thread, found) => this.render_row(
-                                            thread.clone(),
+                                            (**thread).clone(),
                                             found.clone(),
                                             highlighted,
                                             cx,
@@ -1371,12 +1476,7 @@ mod tests {
             project: "test".into(),
             file: PathBuf::new(),
             cwd: PathBuf::new(),
-            permission: None,
-            active: 0,
-            done: false,
-            pinned: false,
-            renamed: false,
-            auto_title: None,
+            ..ThreadInfo::default()
         }
     }
 

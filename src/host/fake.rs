@@ -256,3 +256,94 @@ fn an_engine_passes_on_its_thread_and_reports_the_end() {
     engine.send(json!({"type": "abort"}));
     assert!(next()["disconnected"].is_string());
 }
+
+#[test]
+fn a_change_leaves_a_thread_as_open_as_it_was() {
+    let config = |fake: &Fake| {
+        let file = fake.dir.join("thread.jsonl");
+        fs::write(&file, "").unwrap();
+        EngineConfig {
+            program: fake.dir.join("no-such-program"),
+            cwd: fake.dir.clone(),
+            source: Source::Session {
+                file,
+                id: "id".into(),
+            },
+            permission: None,
+        }
+    };
+    let rename = json!({"type": "set_session_name", "name": "New"});
+    let working = |refuses: bool| -> Arc<Script> {
+        Arc::new(move |command: &Value| {
+            vec![match command["type"].as_str() {
+                Some("list_sessions") => ok(json!({"sessions": [{"sessionId": "other"}]})),
+                Some("get_state") => ok(json!({"isStreaming": true})),
+                Some("set_session_name") if refuses => refused("no"),
+                _ => ok(json!({"sessionId": "s"})),
+            }]
+        })
+    };
+    for refuses in [false, true] {
+        let fake = Fake::new();
+        fake.host("own", KEY, working(refuses));
+        let config = config(&fake);
+        let changed = change_in(&fake.dir, &fake.dir.join("own"), &config, rename.clone());
+        assert_eq!(changed.is_err(), refuses);
+        let (_, renamed) = &fake.seen("set_session_name")[0];
+        assert_eq!(
+            (&renamed["sessionId"], &renamed["name"]),
+            (&json!("s"), &json!("New"))
+        );
+        assert_eq!(fake.seen("unload_session").len(), 1);
+    }
+
+    let fake = Fake::new();
+    fake.hold(&fake.host("omo", KEY, opens()));
+    let config = config(&fake);
+    change_in(&fake.dir, &fake.dir.join("own"), &config, rename).unwrap();
+    assert_eq!(fake.seen("set_session_name").len(), 1);
+    assert!(fake.seen("unload_session").is_empty());
+}
+
+#[test]
+fn changes_a_thread_in_the_terminal_that_has_it_open() {
+    use std::io::Read as _;
+
+    let fake = Fake::new();
+    let folder = fake.dir.join(TERMINALS);
+    fs::create_dir_all(&folder).unwrap();
+    let secret = [9; 32];
+    let seen = fake.seen.clone();
+    let listener = UnixListener::bind(folder.join("t.sock")).unwrap();
+    fs::write(folder.join("t.sock.secret"), secret).unwrap();
+    // What a terminal that crashed leaves.
+    drop(UnixListener::bind(folder.join("old.sock")).unwrap());
+    thread::spawn(move || {
+        let mut stream = listener.accept().unwrap().0;
+        let mut got = [0; 32];
+        stream.read_exact(&mut got).unwrap();
+        assert_eq!(got, secret);
+        for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+            let command: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let mut answer = ok(json!({"sessions": [{"sessionId": "id"}]}));
+            answer["id"] = command["id"].clone();
+            seen.lock().unwrap().push(("terminal".into(), command));
+            stream.write_all(format!("{answer}\n").as_bytes()).unwrap();
+        }
+    });
+    let file = fake.dir.join("thread.jsonl");
+    fs::write(&file, "").unwrap();
+    let config = EngineConfig {
+        program: fake.dir.join("no-such-program"),
+        cwd: fake.dir.clone(),
+        source: Source::Session {
+            file,
+            id: "id".into(),
+        },
+        permission: None,
+    };
+    let rename = json!({"type": "set_session_name", "name": "New"});
+    change_in(&fake.dir, &fake.dir.join("own"), &config, rename).unwrap();
+    assert_eq!(fake.seen("set_session_name")[0].1["sessionId"], "id");
+    assert!(fake.seen("unload_session").is_empty());
+}

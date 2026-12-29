@@ -524,6 +524,10 @@ impl ThreadView {
         cx.notify();
     }
 
+    pub fn is_connected(&self) -> bool {
+        self.session.engine.is_some()
+    }
+
     pub fn status(&self) -> Option<&'static str> {
         self.session.status()
     }

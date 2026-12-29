@@ -83,9 +83,11 @@ The Graphite interface keeps the conversation in the center, threads on the left
 - **Find in messages** (the magnifying glass in the conversation header) searches this thread’s messages rather than the thread list. Use ↑ and ↓ to move between matches. Escape returns to the composer.
 - **Drafts** keeps new threads that you leave before sending the first message. Drafts are lost when you quit Vellkite.
 - **Group by project** with the folder button beside Search. The calendar button switches back to date groups. Pinned threads stay at the top.
-- Right-click a thread or select **…** to **Pin**, **Rename**, or mark it **Done**. **Reset title** restores the source title. Pins and custom titles are local to Vellkite.
-- **Automatic titles** replace the first message as the title after your third message, or as soon as the thread has a goal. A new goal brings a new title. Titles that you choose stay, and after **Reset title** the thread keeps its source title. Automatic titles are local to Vellkite too.
-- To bring a done thread back, select **Reopen** or send it a message. Vellkite reads archived status from OmO, but marking a thread done in Vellkite doesn’t change it in OmO.
+- Right-click a thread or select **…** to **Pin**, **Rename**, or mark it **Done**. **Reset title** restores the original title. Pins are local to Vellkite.
+- **Automatic titles** replace the first message as the title after your third message, or as soon as the thread has a goal. A new goal brings a new title. Titles that you choose stay, here or in the terminal, and after **Reset title** the thread keeps its original title.
+- To bring a done thread back, select **Reopen** or send it a message.
+- **Titles and Done are shared with omo.** Vellkite saves them in omo’s own files, and shows changes that you make in the terminal. If omo can’t save a change, Vellkite tells you and keeps it for itself. Titles that you chose before Vellkite shared them stay local until you rename the thread again. Threads that are archived in omo don’t appear.
+- **Status** shows which threads are working, waiting, or need an answer, also if they run in a terminal or in another app. A new engine can take a few seconds to appear.
 - **Notifications** tell you when a thread that was working when you left it finishes or needs an answer, also if OmO runs it. Select a notification to open the thread, or look for a bold title in the list. Notifications stop when you quit Vellkite.
 
 On macOS, allow notifications when prompted. When running from Cargo rather than the installed app, notifications may appear under **Script Editor** and won’t open the thread when clicked.
