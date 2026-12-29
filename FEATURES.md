@@ -8,7 +8,7 @@ Last reviewed: 2026-12-29, against omo 5.1.201 (engine 2026.12.27-15). The suppo
 
 | Category | Full | Partial | None | Total |
 | --- | --- | --- | --- | --- |
-| Must | 6 | 2 | 1 | 9 |
+| Must | 7 | 1 | 1 | 9 |
 | Should | 2 | 9 | 0 | 11 |
 | Can | 0 | 2 | 5 | 7 |
 | Nice to have | 0 | 0 | 8 | 8 |
@@ -33,17 +33,17 @@ Vellkite sends 27 of the engine's 147 commands. Don't treat that as a score: man
 
 Proposed: Vellkite is ready for v1 when both of these are true.
 
-- [ ] Every **Must** feature has full support (now 6 of 9).
+- [ ] Every **Must** feature has full support (now 7 of 9).
 - [ ] **Approval mode** and **Safe resend** have full support (now 0 of 2).
 
-**Current verdict: not ready.** Steps 2 to 5 of the roadmap close the gaps.
+**Current verdict: not ready.** Steps 3 to 5 of the roadmap close the gaps.
 
 ## Roadmap
 
 | Step | Work | Features | Needed for v1 |
 | --- | --- | --- | --- |
 | 1 (done) | Declare `interactive_user`, send Stop with `intent: "stop"`, and show and resume paused threads | Send and steer, Stop and resume | Yes |
-| 2 | Show messages that weren't saved, automatic retries, and fallback models | Failures and recovery | Yes |
+| 2 (done) | Show messages that weren't saved, automatic retries, and fallback models | Failures and recovery | Yes |
 | 3 | Ask whether to trust a project | Project trust | Yes |
 | 4 | Complete the approval dialogs and let people change the approval mode | Approvals and questions, Approval mode | Yes |
 | 5 | Send `clientMessageId` and resend safely after a lost connection | Safe resend | Yes |
@@ -61,7 +61,7 @@ Proposed: Vellkite is ready for v1 when both of these are true.
 | Send and steer | Full | `prompt` | |
 | Stop and resume | Full | `abort`, `interrupt`, `resume_session` | A thread that omo stopped for starting too many turns on its own (`engineTurnCap`) isn't shown as paused. |
 | Approvals and questions | Partial | `extension_ui_response`, `extension_ui_progress` | Ignores timeouts, rejected answers, and `permissionRequest`. Doesn't declare `grant_select` or `secret_input_v1`. |
-| Failures and recovery | Partial | `continue_from_leaf`, `auto_retry_start`, `auto_retry_end`, `retry_fallback_applied`, `retry_fallback_exhausted`, `retry_fallback_unavailable`, `summarization_retry_scheduled`, `summarization_retry_attempt_start`, `summarization_retry_finished`, `transcript_write_failed`, `session_recovered`, `extension_error` | Failed replies and **Retry** work. All of these events are ignored. |
+| Failures and recovery | Full | `continue_from_leaf`, `auto_retry_start`, `auto_retry_end`, `retry_fallback_applied`, `retry_fallback_exhausted`, `retry_fallback_unavailable`, `summarization_retry_scheduled`, `summarization_retry_attempt_start`, `summarization_retry_finished`, `transcript_write_failed`, `session_recovered`, `extension_error` | |
 | Project trust | None | `get_project_trust`, `set_project_trust` | RPC threads get no trust prompt. Without a saved decision, project skills and settings are skipped. `rpc.md` is unclear about **Full access**. |
 
 ## Should support

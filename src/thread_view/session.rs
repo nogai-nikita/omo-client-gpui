@@ -1,6 +1,8 @@
 //! What the engine says about a thread, and what was asked of it. Nothing here draws
 //! or needs a window.
 
+use chrono::{DateTime, Local, TimeDelta};
+
 use super::*;
 
 /// What a pending command asked for, so its response can be handled.
@@ -144,6 +146,12 @@ pub(super) struct Session {
     pub(super) busy: bool,
     /// How many updates wait for the thread to continue. None if it isn't paused.
     pub(super) paused: Option<u64>,
+    /// When the engine repeats a failed request, while it waits for that.
+    pub(super) retry: Option<String>,
+    /// The engine failed to store the latest message.
+    pub(super) unsaved: bool,
+    /// What the engine repaired in the stored thread, until the history is here.
+    pub(super) recovered: Option<String>,
     /// The engine closed the thread, but it can be opened again.
     pub(super) closed: bool,
     /// The engine still works on something, and keeps the thread.
@@ -191,6 +199,9 @@ impl Session {
             phase: Phase::Opening,
             busy: false,
             paused: None,
+            retry: None,
+            unsaved: false,
+            recovered: None,
             closed: false,
             kept: false,
             preview: Vec::new(),
@@ -335,10 +346,14 @@ impl Session {
         if record["type"] == "message_end" && record["message"]["role"] == "assistant" {
             self.failure = accounts::failure(&record["message"]);
         }
+        if record["type"] == "entry_appended" && record["entry"]["type"] == "message" {
+            self.unsaved = false;
+        }
         match record["type"].as_str()? {
             "response" => self.receive_response(record),
             "agent_start" => {
                 self.busy = true;
+                self.retry = None;
                 self.events.push(ThreadEvent::Changed);
             }
             "session_info_changed" => self.events.push(ThreadEvent::Changed),
@@ -346,17 +361,47 @@ impl Session {
                 self.events.push(ThreadEvent::Changed);
                 if self.busy {
                     let reply = self.transcript.last_reply().unwrap_or_default();
-                    let text = match self.jobs.first() {
-                        Some(job) => format!("Waiting for “{}”. {reply}", job.title),
-                        None => reply.into(),
+                    let text = match (self.transcript.failure(), self.jobs.first()) {
+                        (Some(reason), _) => format!("The reply failed: {reason}"),
+                        (None, Some(job)) => format!("Waiting for “{}”. {reply}", job.title),
+                        (None, None) => reply.into(),
                     };
                     self.events.push(ThreadEvent::Finished(text));
                     self.request_accounts();
                 }
                 self.busy = false;
+                self.retry = None;
                 // Another app may have answered these.
                 self.dialogs
                     .retain(|dialog| !dialog.questions.is_empty() || dialog.sign_in);
+            }
+            "auto_retry_start" | "summarization_retry_scheduled" => self.show_retry(record),
+            "auto_retry_end"
+            | "summarization_retry_attempt_start"
+            | "summarization_retry_finished" => self.retry = None,
+            "transcript_write_failed" if !self.unsaved => {
+                self.unsaved = true;
+                let reason = record["errorMessage"].as_str().unwrap_or("unknown error");
+                let text = format!(
+                    "omo can't save new messages of this thread, so they will be missing when you open it again: {reason}"
+                );
+                self.transcript.push_notice(text, true);
+            }
+            // While the thread can't be saved, extensions fail for the same reason.
+            "extension_error" if !self.unsaved => {
+                let notice = &record["notice"];
+                let parts = [&notice["title"], &notice["detail"]];
+                let parts: Vec<_> = parts.iter().filter_map(|part| part.as_str()).collect();
+                self.transcript
+                    .push_once(parts.join(": "), notice["kind"] == "user");
+            }
+            "session_recovered" => {
+                let text = record["notice"].as_str().unwrap_or_default().to_string();
+                if self.phase == Phase::Opening {
+                    self.recovered = Some(text);
+                } else {
+                    self.transcript.push_once(text, true);
+                }
             }
             "session_paused" => self.paused = record["noticeCount"].as_u64(),
             // The engine also sends these for updates that the agent got after a pause.
@@ -505,6 +550,7 @@ impl Session {
                 self.paused = data["pausedNoticeCount"]
                     .as_u64()
                     .filter(|_| data["paused"] == true);
+                self.show_retry(&data["retryWait"]);
                 self.compacting = data["isCompacting"] == true;
                 self.auto_compaction = data["autoCompactionEnabled"] != false;
                 self.show_model(&data["model"]);
@@ -590,6 +636,22 @@ impl Session {
             Request::Compact | Request::Retry => {}
             Request::Unload => self.kept = true,
         }
+    }
+
+    /// Keeps when the engine tries again. It switches to another model without a wait.
+    fn show_retry(&mut self, wait: &Value) {
+        let delay = wait["delayMs"].as_f64().filter(|delay| *delay > 0.);
+        self.retry = delay.map(|delay| {
+            let until = wait["until"].as_str().and_then(|time| time.parse().ok());
+            let until: DateTime<Local> =
+                until.unwrap_or_else(|| Local::now() + TimeDelta::milliseconds(delay as i64));
+            format!(
+                "The model request failed. Retry {} of {} at {}.",
+                wait["attempt"],
+                wait["maxAttempts"],
+                until.format("%H:%M:%S")
+            )
+        });
     }
 
     pub(super) fn show_thinking(&mut self, level: &Value) {
@@ -742,6 +804,8 @@ impl Session {
         self.engine = None;
         self.busy = false;
         self.paused = None;
+        self.retry = None;
+        self.unsaved = false;
         self.compacting = false;
         let requests = self.requests.drain();
         self.uncertain
@@ -823,6 +887,63 @@ mod tests {
             session.receive_record(&record);
             assert_eq!(session.paused, paused);
         }
+    }
+
+    #[test]
+    fn tells_when_a_failed_request_is_repeated() {
+        let (mut session, _sent) = session();
+        let wait = json!({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 5,
+            "delayMs": 2000.5});
+        for end in ["agent_start", "auto_retry_end", "agent_settled"] {
+            session.receive_record(&wait);
+            let text = session.retry.clone().unwrap();
+            assert!(text.contains("Retry 1 of 5 at "), "{text}");
+            session.receive_record(&json!({"type": end}));
+            assert_eq!(session.retry, None);
+        }
+        let mut switch = wait.clone();
+        switch["delayMs"] = json!(0);
+        session.receive_record(&switch);
+        assert_eq!(session.retry, None);
+    }
+
+    #[test]
+    fn warns_once_while_messages_are_not_saved() {
+        let (mut session, _sent) = session();
+        let failed = json!({"type": "transcript_write_failed", "errorMessage": "disk full"});
+        let extension = json!({"type": "extension_error",
+            "notice": {"kind": "unexpected", "title": "Went wrong", "detail": "disk full"}});
+        for record in [&failed, &failed, &extension] {
+            session.receive_record(record);
+        }
+        assert_eq!(session.transcript.items().len(), 1);
+        let saved = json!({"type": "entry_appended", "entry": {"type": "message"}});
+        for record in [&saved, &extension, &extension, &failed] {
+            session.receive_record(record);
+        }
+        let errors = session.transcript.items().iter().map(|item| match item {
+            Item::Notice { error, .. } => *error,
+            _ => panic!("not a notice"),
+        });
+        assert_eq!(errors.collect::<Vec<_>>(), [true, false, true]);
+    }
+
+    #[test]
+    fn a_failed_reply_is_announced_as_one() {
+        let (mut session, _sent) = session();
+        for record in [
+            json!({"type": "agent_start"}),
+            json!({"type": "message_end", "message": {"role": "assistant", "content": [],
+                "stopReason": "error", "errorMessage": "No network"}}),
+            json!({"type": "agent_settled"}),
+        ] {
+            session.receive_record(&record);
+        }
+        let told = session.events.iter().find_map(|event| match event {
+            ThreadEvent::Finished(text) => Some(&**text),
+            _ => None,
+        });
+        assert_eq!(told, Some("The reply failed: No network"));
     }
 
     #[test]

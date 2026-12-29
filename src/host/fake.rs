@@ -219,7 +219,11 @@ fn a_refusal_to_join_does_not_open_a_second_copy() {
 fn an_engine_passes_on_its_thread_and_reports_the_end() {
     let fake = Fake::new();
     let script = Arc::new(|command: &Value| match command["type"].as_str() {
-        Some("open_session") => vec![ok(json!({"sessionId": "s"}))],
+        Some("open_session") => vec![
+            json!({"type": "session_recovered", "sessionId": "s"}),
+            json!({"type": "settings_source_selected", "sessionId": "s"}),
+            ok(json!({"sessionId": "s"})),
+        ],
         Some("prompt") => vec![
             json!({"type": "agent_start", "sessionId": "other"}),
             json!({"type": "agent_start", "sessionId": "s"}),
@@ -239,6 +243,8 @@ fn an_engine_passes_on_its_thread_and_reports_the_end() {
         EngineEvent::Record(record) => record,
         EngineEvent::Disconnected(reason) => json!({"disconnected": reason}),
     };
+    // This came before the thread was open.
+    assert_eq!(next()["type"], "session_recovered");
     let id = engine.send(json!({"type": "prompt", "message": "hi"}));
     let started = next();
     assert_eq!(

@@ -849,6 +849,12 @@ impl ThreadView {
         entries.extend(late);
         self.session.phase = Phase::Ready;
         self.show(Transcript::from_entries(&entries, leaf.as_deref()), cx);
+        if let Some(text) = self.session.recovered.take() {
+            self.change(cx, |this| {
+                this.session.transcript.push_once(text, true);
+                Vec::new()
+            });
+        }
         self.report_other_model(cx);
     }
 
@@ -864,14 +870,10 @@ impl ThreadView {
         let text = format!(
             "This thread last used {before}, but the engine opened it with {now}. To change the model, select its name below."
         );
-        let shown =
-            |item: &Item| matches!(item, Item::Notice { text: notice, .. } if *notice == text);
-        if !self.session.transcript.items().iter().any(shown) {
-            self.change(cx, |this| {
-                this.session.transcript.push_notice(text, true);
-                Vec::new()
-            });
-        }
+        self.change(cx, |this| {
+            this.session.transcript.push_once(text, true);
+            Vec::new()
+        });
     }
 
     fn can_send(&self, cx: &App) -> bool {
@@ -2339,6 +2341,15 @@ impl Render for ThreadView {
                     )
                     .children(self.render_accounts(cx))
                     .children(self.render_paused(cx))
+                    .children(self.session.retry.clone().map(|text| {
+                        div()
+                            .id("retry-wait")
+                            .px_1()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(text)
+                            .test_support()
+                    }))
                     .children(
                         self.session
                             .dialogs

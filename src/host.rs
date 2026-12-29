@@ -46,6 +46,8 @@ pub struct Connection {
     pub writer: Socket,
     pub session: String,
     pub own: bool,
+    /// What the engine repaired in the thread. It says so before the thread is open.
+    pub recovered: Option<Value>,
 }
 
 /// A command that the engine refused.
@@ -337,6 +339,7 @@ fn greet(dir: &Path, stream: Socket) -> Result<(Connection, Value)> {
         writer,
         session: String::new(),
         own: false,
+        recovered: None,
     };
     Ok((connection, info["instanceId"].take()))
 }
@@ -345,7 +348,17 @@ fn open_session(mut connection: Connection, mut open: Value) -> Result<Connectio
     open["type"] = json!("open_session");
     // Without this, the thread would end when this app disconnects.
     open["retain_on_disconnect"] = json!(true);
-    let opened = call(&mut connection.reader, &mut connection.writer, open)?;
+    let recovered = &mut connection.recovered;
+    let opened = call_and_see(
+        &mut connection.reader,
+        &mut connection.writer,
+        open,
+        |event| {
+            if event["type"] == "session_recovered" {
+                *recovered = Some(event);
+            }
+        },
+    )?;
     let session = opened["sessionId"]
         .as_str()
         .context("the engine named no session")?;
@@ -420,7 +433,17 @@ pub fn agent_dir() -> Result<PathBuf> {
 }
 
 /// Sends one command and waits for its answer, skipping events.
-fn call(reader: &mut BufReader<Socket>, writer: &mut Socket, mut command: Value) -> Result<Value> {
+fn call(reader: &mut BufReader<Socket>, writer: &mut Socket, command: Value) -> Result<Value> {
+    call_and_see(reader, writer, command, |_| ())
+}
+
+/// Like [`call`], but `see` gets the events that come before the answer.
+fn call_and_see(
+    reader: &mut BufReader<Socket>,
+    writer: &mut Socket,
+    mut command: Value,
+    mut see: impl FnMut(Value),
+) -> Result<Value> {
     let id = format!("handshake-{}", command["type"].as_str().unwrap_or_default());
     command["id"] = json!(id);
     writer.write_all(format!("{command}\n").as_bytes())?;
@@ -442,6 +465,7 @@ fn call(reader: &mut BufReader<Socket>, writer: &mut Socket, mut command: Value)
             }
             return Ok(record["data"].take());
         }
+        see(record);
     }
 }
 

@@ -120,6 +120,7 @@ impl Engine {
             mut writer,
             session,
             own,
+            recovered,
         } = connection;
         // Writes get their own thread so a full socket never blocks the UI.
         let (records, outgoing) = mpsc::channel::<String>();
@@ -136,12 +137,16 @@ impl Engine {
         let (events, incoming) = async_channel::unbounded();
         let this_session = session.clone();
         thread::spawn(move || {
-            let read = read_records(reader, |record| {
+            let emit = |record: Value| {
                 let other = record["sessionId"]
                     .as_str()
                     .is_some_and(|id| id != this_session);
                 other || events.send_blocking(EngineEvent::Record(record)).is_ok()
-            });
+            };
+            if let Some(recovered) = recovered {
+                emit(recovered);
+            }
+            let read = read_records(reader, emit);
             let reason = match read {
                 Ok(()) => "the engine closed the connection".into(),
                 Err(error) => format!("{error:#}"),

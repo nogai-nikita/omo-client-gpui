@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use gpui_kit::Image;
 use serde_json::Value;
 
@@ -214,6 +214,8 @@ pub struct Sent {
 pub struct Transcript {
     /// Where it says that the latest reply failed.
     failed: Option<usize>,
+    /// The failed request that the running one repeats.
+    retried: Option<usize>,
     items: Vec<Item>,
     details: HashMap<usize, Details>,
     todos: Vec<Phase>,
@@ -285,6 +287,21 @@ impl Transcript {
         });
     }
 
+    /// Adds a notice unless the thread already shows it.
+    pub fn push_once(&mut self, text: impl Into<String>, error: bool) {
+        let text = text.into();
+        let shown =
+            |item: &Item| matches!(item, Item::Notice { text: notice, .. } if *notice == text);
+        if !self.items.iter().any(shown) {
+            self.push_notice(text, error);
+        }
+    }
+
+    fn push_fallback(&mut self, switch: &Value) {
+        let (from, to) = (model_name(&switch["from"]), model_name(&switch["to"]));
+        self.push_notice(format!("{from} failed, so {to} answers for now."), false);
+    }
+
     /// Builds the thread that ends at `leaf`. Stored entries form a tree, because
     /// an edited message starts a new branch.
     pub fn from_entries(entries: &[Value], leaf: Option<&str>) -> Self {
@@ -323,6 +340,12 @@ impl Transcript {
         for entry in branch.into_iter().rev() {
             match entry["type"].as_str() {
                 Some("message") => thread.load(&entry["message"], stored_at(entry)),
+                Some("custom_message")
+                    if entry["customType"] == "model_switch"
+                        && entry["details"]["reason"] == "fallback" =>
+                {
+                    thread.push_fallback(&entry["details"]);
+                }
                 Some("custom_message") if entry["display"] == true => {
                     thread.push_notice(text_of(entry), false);
                 }
@@ -391,6 +414,14 @@ impl Transcript {
     /// Where the thread says that its latest reply failed.
     pub fn failed(&self) -> Option<usize> {
         self.failed
+    }
+
+    /// Why the latest reply failed.
+    pub fn failure(&self) -> Option<&str> {
+        match &self.items[self.failed?] {
+            Item::Notice { text, .. } => Some(text),
+            _ => None,
+        }
     }
 
     /// The last message you sent.
@@ -464,7 +495,8 @@ impl Transcript {
             .streaming
             .values_mut()
             .chain(self.tools.values_mut())
-            .chain(&mut self.failed);
+            .chain(&mut self.failed)
+            .chain(&mut self.retried);
         for ix in indexes {
             *ix = *ix + older.len() - 1;
         }
@@ -488,7 +520,9 @@ impl Transcript {
                     stored_at,
                 );
             }
-            _ => self.start_message(message, stored_at),
+            _ => {
+                self.start_message(message, stored_at);
+            }
         }
     }
 
@@ -535,7 +569,30 @@ impl Transcript {
     pub fn apply(&mut self, record: &Value) -> Option<Changed> {
         match record["type"].as_str()? {
             "message_start" => {
-                self.start_message(&record["message"], Utc::now().timestamp_millis());
+                self.start_message(&record["message"], Utc::now().timestamp_millis())
+            }
+            "retry_fallback_applied" => {
+                self.push_fallback(record);
+                None
+            }
+            "retry_fallback_exhausted" => {
+                let failures = record["failures"].as_array().into_iter().flatten();
+                let mut models: Vec<_> = failures.map(|f| model_name(&f["model"])).collect();
+                models.dedup();
+                let text = if models.is_empty() {
+                    "The fallback models failed too.".into()
+                } else {
+                    format!("No model could answer. Tried {}.", models.join(", "))
+                };
+                self.push_notice(text, true);
+                None
+            }
+            "retry_fallback_unavailable" => {
+                let reset = record["resetAt"].as_i64();
+                let reset = reset.and_then(DateTime::from_timestamp_millis)?;
+                let reset = reset.with_timezone(&Local).format("%a %H:%M");
+                let model = model_name(&record["model"]);
+                self.push_notice(format!("The limit of {model} resets {reset}."), true);
                 None
             }
             "message_update" => self.stream(&record["assistantMessageEvent"]),
@@ -569,14 +626,27 @@ impl Transcript {
         }
     }
 
-    fn start_message(&mut self, message: &Value, at: i64) {
+    /// Another request follows the failed one, so that is no problem anymore.
+    fn retry_failed(&mut self) -> Option<Changed> {
+        let ix = self.failed.take()?;
+        let Item::Notice { text, error } = &mut self.items[ix] else {
+            return None;
+        };
+        *text = format!("Tried again after: {text}");
+        *error = false;
+        self.retried = Some(ix);
+        Some(Changed(ix))
+    }
+
+    fn start_message(&mut self, message: &Value, at: i64) -> Option<Changed> {
         match message["role"].as_str() {
             Some("assistant") => {
-                self.failed = None;
                 self.streaming.clear();
+                return self.retry_failed();
             }
             Some("user") => {
                 self.failed = None;
+                self.retried = None;
                 // A message that steers a running turn doesn't start a new one.
                 if self.turn.input == 0 {
                     self.turn_started = message["timestamp"].as_i64();
@@ -600,6 +670,7 @@ impl Transcript {
             }
             _ => {}
         }
+        None
     }
 
     fn stream(&mut self, event: &Value) -> Option<Changed> {
@@ -625,8 +696,9 @@ impl Transcript {
     /// Reconciles streamed text with the finished message, which is authoritative.
     fn finish_assistant(&mut self, message: &Value, finished_at: i64) -> Option<Changed> {
         let streamed = std::mem::take(&mut self.streaming);
-        self.failed = None;
-        let mut change = None;
+        // Stored replies have no start.
+        let mut change = self.retry_failed();
+        let retried = self.retried.take();
         for (index, block) in message["content"]
             .as_array()
             .into_iter()
@@ -670,8 +742,20 @@ impl Transcript {
                 let reason = message["errorMessage"]
                     .as_str()
                     .unwrap_or("The model request failed.");
-                self.failed = Some(self.items.len());
-                self.push_notice(reason, true);
+                let text = readable(reason);
+                // Failures in a row share one notice.
+                let quiet = |ix: &usize| {
+                    let after = &self.items[ix + 1..];
+                    after.iter().all(|item| matches!(item, Item::Stats(_)))
+                };
+                if let Some(ix) = retried.filter(quiet) {
+                    self.items[ix] = Item::Notice { text, error: true };
+                    self.failed = Some(ix);
+                    change = Some(Changed(ix));
+                } else {
+                    self.failed = Some(self.items.len());
+                    self.push_notice(text, true);
+                }
             }
             Some("aborted") => self.push_notice("Stopped", false),
             _ => {}
@@ -751,6 +835,22 @@ impl Transcript {
         let found = self.unconfirmed.iter().position(|sent| sent == text);
         found.and_then(|ix| self.unconfirmed.remove(ix)).is_some()
     }
+}
+
+/// A model as `provider/id`, without the provider.
+fn model_name(model: &Value) -> &str {
+    let model = model.as_str().unwrap_or("a model");
+    model.split_once('/').map_or(model, |(_, id)| id)
+}
+
+/// An error of a provider with the message out of its JSON.
+fn readable(error: &str) -> String {
+    let (status, body) = error.split_at(error.find('{').unwrap_or(error.len()));
+    let body: Value = serde_json::from_str(body).unwrap_or_default();
+    let message = body["error"]["message"].as_str();
+    message
+        .or(body["message"].as_str())
+        .map_or(error.into(), |message| format!("{status}{message}"))
 }
 
 /// When an entry was stored, in milliseconds since 1970.
@@ -966,6 +1066,57 @@ mod tests {
 
         entries.push(message("c", json!("b"), user));
         assert_eq!(Transcript::from_entries(&entries, None).failed(), None);
+    }
+
+    #[test]
+    fn a_repeated_request_is_no_problem_unless_it_fails_too() {
+        let user = json!({"role": "user", "content": "Hi"});
+        let failure = json!({"role": "assistant", "content": [], "stopReason": "error",
+            "errorMessage": "503: {\"message\":\"Overloaded\"}"});
+        let reply = json!({"role": "assistant", "content": [{"type": "text", "text": "Hello"}]});
+        let switch = json!({"from": "p/a", "to": "p/b", "reason": "fallback"});
+        let notice = |text: &str, error| Item::Notice {
+            text: text.into(),
+            error,
+        };
+        let failed = [Item::user("Hi"), notice("503: Overloaded", true)];
+        let answered = [
+            Item::user("Hi"),
+            notice("Tried again after: 503: Overloaded", false),
+            notice("a failed, so b answers for now.", false),
+            Item::Assistant("Hello".into()),
+        ];
+
+        let mut live = Transcript::default();
+        let mut run = |message: &Value| {
+            live.apply(&json!({"type": "message_start", "message": message}));
+            live.apply(&json!({"type": "message_end", "message": message}));
+            live.items().to_vec()
+        };
+        run(&user);
+        run(&failure);
+        assert_eq!(run(&failure), failed);
+        assert_eq!(live.failure(), Some("503: Overloaded"));
+        let mut applied = switch.clone();
+        applied["type"] = json!("retry_fallback_applied");
+        live.apply(&applied);
+        live.apply(&json!({"type": "message_start", "message": reply}));
+        live.apply(&json!({"type": "message_end", "message": reply}));
+        assert_eq!((live.items(), live.failed()), (&answered[..], None));
+
+        // The thread looks the same after it was opened again.
+        let entry = |id: &str, parent: Value, message: &Value| json!({"type": "message", "id": id, "parentId": parent, "message": message});
+        let entries = [
+            entry("a", Value::Null, &user),
+            entry("b", json!("a"), &failure),
+            entry("c", json!("b"), &failure),
+            json!({"type": "custom_message", "customType": "model_switch", "id": "d",
+                "parentId": "c", "display": false, "details": switch}),
+            entry("e", json!("d"), &reply),
+        ];
+        let stored = Transcript::from_entries(&entries[..3], None);
+        assert_eq!((stored.items(), stored.failed()), (&failed[..], Some(1)));
+        assert_eq!(Transcript::from_entries(&entries, None).items(), answered);
     }
 
     #[test]

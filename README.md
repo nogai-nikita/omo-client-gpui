@@ -127,7 +127,7 @@ Select a **step count** to expand the activity between replies. Failed steps and
 
 Select a thumbnail to inspect an image. Use ← and → to browse, scroll to zoom, drag to pan, and press `0` to fit. The viewer also has **Copy** and **Save as…** controls. Press Escape to close it.
 
-Hover over your message to copy it, edit it as a new draft, or **Resend** it. These actions never rewrite the original conversation. Finish or clear an existing draft before editing another message. Hover over a reply or code block to copy it. If a reply fails, **Retry** continues without resending your message. If the connection ends before the engine confirms a message, Vellkite keeps the message visible and warns you instead of sending it again.
+Hover over your message to copy it, edit it as a new draft, or **Resend** it. These actions never rewrite the original conversation. Finish or clear an existing draft before editing another message. Hover over a reply or code block to copy it. If a model request fails, omo may repeat it or switch to a fallback model. The thread shows when the next try starts and which model answers. If the reply still fails, **Retry** continues without resending your message. If omo can't save new messages, for example because the disk is full, the thread warns you. If the connection ends before the engine confirms a message, Vellkite keeps the message visible and warns you instead of sending it again.
 
 ### Monitor a project
 
