@@ -2,15 +2,15 @@
 
 # Vellkite
 
-A native desktop client for the [omo coding agent](https://github.com/code-yeongyu/oh-my-openagent) on **Windows and macOS**. Pick up a thread you started in the terminal or the OmO app, review the agent’s edits, and continue in the same project.
+A native desktop client for the [omo coding agent](https://github.com/code-yeongyu/oh-my-openagent) on **Windows and macOS**. Pick up a thread you started in the terminal, review the agent’s edits, and continue in the same project.
 
-Vellkite is built with Rust and [GPUI](https://github.com/zed-industries/gpui). It uses your existing omo engine and is an independent project, not made or endorsed by the makers of omo.
+Vellkite is built with Rust and [GPUI](https://github.com/zed-industries/gpui). It runs on the `omo` you use in the terminal and is an independent project, not made or endorsed by the makers of omo.
 
-[Quick start](#quick-start) · [Install](#install-and-update) · [Workspace](#workspace) · [Shortcuts](#keyboard-shortcuts) · [Engine](#engine-and-sessions)
+[Quick start](#quick-start) · [Install](#install-and-update) · [Workspace](#workspace) · [Approvals](#control-what-the-agent-may-do) · [Shortcuts](#keyboard-shortcuts) · [Engine](#engine-and-sessions) · [Features and roadmap](FEATURES.md)
 
 ## Quick start
 
-You need Rust and an omo engine. To install the `omo` CLI, use its installer:
+You need Rust and `omo`, the terminal version of the agent. Vellkite uses it as its engine. If you don’t have `omo` yet, use its installer:
 
 **PowerShell**
 
@@ -24,14 +24,14 @@ irm https://get.omo.dev/install.ps1 | iex
 curl -fsSL https://get.omo.dev/install.sh | bash
 ```
 
-If you don’t have the CLI, Vellkite uses the engine of the OmO desktop app.
+You don’t need the OmO desktop app. If `omo` is missing but the app is installed, Vellkite uses the engine inside the app.
 
 | Platform | Build requirements |
 | --- | --- |
 | Windows x64 | Rust via `rustup` and [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++** |
 | macOS on Apple silicon or Intel | Rust via `rustup`. If you installed `rustup` with Homebrew, add `/opt/homebrew/opt/rustup/bin` (Apple silicon) or `/usr/local/opt/rustup/bin` (Intel) to your `PATH`. |
 
-> **Updating omo:** Select **Check for omo updates** in the thread list. If Vellkite uses `omo` from your `PATH`, this runs `omo update`, which also updates the CLI you use in the terminal. The `omo-ai` package on npm and Bun can be older than the version from the installer. In that case, Vellkite tells you to install omo from `get.omo.dev`. If Vellkite uses the engine of the OmO app on macOS, this looks for a new version of the app, and **Open OmO to update** opens the app so it can install the version. Vellkite never updates omo by itself.
+> **Updating omo:** Select **Check for omo updates** in the thread list. This runs `omo update`, so it also updates the `omo` you use in the terminal. Vellkite never updates omo by itself. If you installed the `omo-ai` package from npm or Bun, it can be older than the version from the installer. In that case, Vellkite tells you to install omo from `get.omo.dev`.
 
 To try Vellkite without installing it, run these commands in PowerShell or a macOS terminal:
 
@@ -43,9 +43,7 @@ cargo run --release --locked
 
 Select an existing thread, or choose **New thread** and pick a project or folder. A new thread appears in the list after you send the first message.
 
-> **Check your approval mode before you start.** Threads from the OmO app keep the mode you chose there. Other threads use your omo settings. The mode in force appears below the message box. Select it to choose another mode for this thread. Vellkite remembers your choice until you change the thread's mode in the OmO app. In **Full access** and **Workspace**, the agent runs commands without asking.
-
-> **Trust only projects you know.** If a project brings its own skills, settings, or extensions, Vellkite asks whether you trust it. Until you do, omo skips or limits these files, because they can run commands on your computer. Your answer also applies to omo in the terminal. To change it, use `/trust`. In **Full access**, omo trusts projects without asking unless you refused.
+> **Check your approval mode before you start.** It appears below the message box. In **Full access** and **Workspace**, the agent runs commands without asking. Unless your omo settings say otherwise, new threads start in **Full access**. For details, see [Control what the agent may do](#control-what-the-agent-may-do).
 
 ## Install and update
 
@@ -106,9 +104,7 @@ Open the model picker to search by model or provider. Star a model to keep it in
 
 Images can total up to **11 MiB per message** across PNG, JPEG, GIF, and WebP files. For other files and folders, Vellkite inserts a local path for the agent to read. You can keep typing while files load. **Cancel** stops pending reads and keeps completed attachments.
 
-While a thread is paused, background commands and goals can't start the agent. Their updates wait, and the agent gets them when you send a message or select **Resume**.
-
-When the agent needs your approval, Vellkite shows the file, command, or code, and what **Allow always** would cover. If omo waits only for a limited time, the question says until when.
+While a thread is paused, background commands and goals can’t start the agent. Their updates wait, and the agent gets them when you send a message or select **Resume**.
 
 Type `$` to choose a skill or `/` at the start of a message to choose a command. Press Tab or Enter to accept a suggestion.
 
@@ -124,6 +120,27 @@ When the agent finishes, the empty message box proposes what you may want to say
 | `/compact keep the API decisions` | Summarize the thread and specify what to preserve. |
 | `/goal get the test suite passing` | Give the agent a goal to work toward. |
 
+### Control what the agent may do
+
+To change the approval mode for a thread, select the mode below the message box:
+
+| Mode | Without asking | Asks before |
+| --- | --- | --- |
+| **Full access** | Everything | Nothing |
+| **Workspace** | Reads and edits files, and runs commands | It uses files outside the project |
+| **Auto** | Reads and edits project files, and runs a few commands that only read | Most commands, and anything outside the project |
+| **Accept edits** | Reads and edits project files | It runs commands or uses files outside the project |
+| **Read only** | Reads project files | It edits files, runs commands, or uses files outside the project |
+| **Ask** | Nothing, unless your omo settings allow it | Each action |
+
+Permission rules in your omo settings can allow or refuse more than the mode does. The modes decide when the agent asks. They aren’t a sandbox.
+
+Threads from the OmO app start with the mode you chose there. Other threads use your omo settings. Vellkite remembers the mode you select until you change the thread’s mode in the OmO app. A new mode doesn’t answer a question that’s already open.
+
+When the agent asks, Vellkite shows the file, command, or code, and what **Allow always** covers. For code, that can be all code in the project. **Deny** can also refuse other requests that are waiting. The question says so if it does. If omo waits only for a limited time, the question says until when. Vellkite hides passwords and keys that a tool asks for while you type them.
+
+If a project brings its own skills, settings, or extensions, Vellkite asks whether you trust it. **Trust only projects you know**, because these files can run commands on your computer. Until you trust the project, omo skips or limits them. Your answer also applies to omo in the terminal. To change it, use `/trust`. In **Full access**, omo trusts projects without asking unless you refused.
+
 ### Review the agent’s work
 
 Each assistant turn starts with the kite logo. Progress updates use quieter text than final answers. Expand the timing line below a reply to see token usage, caching and speed when available. The view follows live work until a reply outgrows it, then stops with the start of the reply at the top. After that, it moves only when you do. **Jump to latest** returns to live output. If a new reply came in the meantime, the button reads **New reply** and goes to its start.
@@ -132,7 +149,13 @@ Select a **step count** to expand the activity between replies. Failed steps and
 
 Select a thumbnail to inspect an image. Use ← and → to browse, scroll to zoom, drag to pan, and press `0` to fit. The viewer also has **Copy** and **Save as…** controls. Press Escape to close it.
 
-Hover over your message to copy it, edit it as a new draft, or **Resend** it. These actions never rewrite the original conversation. Finish or clear an existing draft before editing another message. Hover over a reply or code block to copy it. If a model request fails, omo may repeat it or switch to a fallback model. The thread shows when the next try starts and which model answers. If the reply still fails, **Retry** continues without resending your message. If omo can't save new messages, for example because the disk is full, the thread warns you. If the connection ends before the engine confirms a message, Vellkite keeps the message visible. When you reconnect, it asks the engine and sends the message again only if it's missing. If the engine can't tell, Vellkite warns you instead.
+Hover over your message to copy it, edit it as a new draft, or **Resend** it. These actions never rewrite the original conversation. Finish or clear an existing draft before editing another message. Hover over a reply or code block to copy it.
+
+### Recover from problems
+
+- **A model request fails:** omo may repeat it or switch to a fallback model. The thread shows when the next try starts and which model answers. If the reply still fails, **Retry** continues without resending your message.
+- **The connection ends:** select **Reconnect**. If the engine didn’t confirm your last message, Vellkite asks whether the engine has it and sends it again only if it’s missing. If the engine can’t tell, Vellkite warns you, and you decide. Reconnect before you quit Vellkite, because it forgets unconfirmed messages when it closes.
+- **omo can’t save messages:** the thread warns you, for example if the disk is full.
 
 ### Monitor a project
 
@@ -179,11 +202,10 @@ In the composer, **Enter** sends, **Shift+Enter** inserts a line break, and **�
 
 ### Choose an engine
 
-Vellkite checks these locations in order:
+Vellkite uses the `omo` on your `PATH`, the same one that your terminal runs. Two cases differ:
 
-1. The executable specified by `OMO_BIN`.
-2. The `omo` executable on your `PATH`.
-3. The engine bundled with the OmO desktop app.
+- If you set `OMO_BIN`, Vellkite uses that executable instead.
+- If there’s no `omo` on your `PATH`, Vellkite uses the engine inside the OmO desktop app. On macOS, **Check for omo updates** then looks for a new version of the app, and **Open OmO to update** opens the app so it can install the version.
 
 To use a specific build, set `OMO_BIN` to its absolute path:
 
@@ -202,9 +224,9 @@ OMO_BIN=/path/to/omo cargo run --release --locked
 
 Vellkite doesn’t offer updates for that build, or for the engine bundled with OmO on Windows. If omo is updated while work is running, Vellkite keeps the active engine until that work ends. If the selected engine lacks a thread’s previous model, Vellkite tells you when it switches models.
 
-### Share threads with OmO
+### Share threads with the OmO app
 
-Vellkite reads thread titles, approval modes, and archive information from `~/.omo/desktop` when available.
+If you also use the OmO desktop app, Vellkite reads thread titles, approval modes, and archive information from `~/.omo/desktop` when available.
 
 - If OmO already has the thread open, Vellkite joins that engine. Both apps show new messages.
 - Otherwise, Vellkite opens the thread in its own engine. OmO can’t open that thread while Vellkite’s engine holds it.
@@ -221,6 +243,10 @@ cargo run --release --locked -- --fork SESSION_ID ../my-project
 ```
 
 ## Development
+
+[Features and roadmap](FEATURES.md) lists what omo offers, how much of it Vellkite supports, and what’s planned. Update it when support changes.
+
+Before you push, run the same checks as CI, which tests Windows and macOS on Apple silicon and Intel:
 
 ```sh
 cargo fmt --check
