@@ -1137,9 +1137,17 @@ impl ThreadView {
         .detach();
     }
 
+    /// Ends the turn and pauses the thread, so background work and goals don't start
+    /// the agent again. A message or [`Self::end_pause`] ends the pause.
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.session
-            .request(json!({"type": "abort"}), Request::Abort);
+            .request(json!({"type": "abort", "intent": "stop"}), Request::Abort);
+        cx.notify();
+    }
+
+    fn end_pause(&mut self, cx: &mut Context<Self>) {
+        self.session
+            .request(json!({"type": "resume_session"}), Request::Resume);
         cx.notify();
     }
 
@@ -1422,6 +1430,32 @@ impl ThreadView {
             .tooltip(move |window, cx| Tooltip::new(meaning).build(window, cx))
             .child(label)
             .test_support()
+    }
+
+    /// That the thread is paused, and how to continue it.
+    fn render_paused(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let waiting = self.session.paused.filter(|_| !self.session.busy)?;
+        let text = match waiting {
+            0 => "Paused. Send a message or resume to continue.".into(),
+            1 => "Paused with 1 update waiting. Send a message or resume to continue.".into(),
+            _ => format!(
+                "Paused with {waiting} updates waiting. Send a message or resume to continue."
+            ),
+        };
+        let resume = Button::new("resume")
+            .small()
+            .outline()
+            .label("Resume")
+            .on_click(cx.listener(|this, _, _, cx| this.end_pause(cx)));
+        Some(
+            h_flex()
+                .gap_2()
+                .px_1()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(div().min_w_0().flex_1().child(text))
+                .child(resume),
+        )
     }
 
     /// The sign-in that runs, or the accounts that keep this thread's model from answering.
@@ -2304,6 +2338,7 @@ impl Render for ThreadView {
                             }),
                     )
                     .children(self.render_accounts(cx))
+                    .children(self.render_paused(cx))
                     .children(
                         self.session
                             .dialogs
@@ -2705,6 +2740,52 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_paused_thread_offers_to_resume_once_its_turn_ended(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (engine, sent) = Engine::recording();
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let thread = cx.new(|cx| ThreadView::new(window, cx));
+            view = Some(thread.clone());
+            Root::new(thread, window, cx)
+        });
+        let view = view.unwrap();
+        let offers = |busy: bool, cx: &mut TestAppContext| {
+            view.update(cx, |view, cx| {
+                view.session.busy = busy;
+                cx.notify();
+            });
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("resume").is_some()
+            })
+            .unwrap()
+        };
+        assert!(!offers(false, cx));
+        view.update(cx, |view, cx| {
+            view.session.phase = Phase::Ready;
+            view.session.engine = Some(engine);
+            let paused = json!({"type": "session_paused", "noticeCount": 0});
+            view.receive(vec![EngineEvent::Record(paused)], cx);
+        });
+        assert!(!offers(true, cx));
+        assert!(offers(false, cx));
+        cx.update_window(window.into(), |_, window, cx| window.click("resume", cx))
+            .unwrap();
+        let resume: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(resume["type"], "resume_session");
+        view.update(cx, |view, cx| {
+            let refused = json!({"type": "response", "id": resume["id"], "success": true,
+                "data": {"resumed": false, "reason": "resume_through_parent"}});
+            view.receive(vec![EngineEvent::Record(refused)], cx);
+            let Some(Item::Notice { text, .. }) = view.session.transcript.items().last() else {
+                panic!("no notice");
+            };
+            assert_eq!(text, "Could not resume: resume through parent");
+        });
+    }
+
+    #[gpui_kit::test]
     fn follows_a_thread_in_omos_engine_until_its_work_ends(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (engine, sent) = Engine::recording_for_omo();
@@ -2889,7 +2970,11 @@ mod tests {
         act(&|window, cx| window.click("send", cx));
         assert_eq!(next()["streamingBehavior"], "steer");
         act(&|window, cx| window.click("stop", cx));
-        assert_eq!(next()["type"], "abort");
+        let stop = next();
+        assert_eq!(
+            (&stop["type"], &stop["intent"]),
+            (&json!("abort"), &json!("stop"))
+        );
 
         act(&|_, cx| {
             let dialog = json!({"type": "extension_ui_request", "id": "d", "method": "select",

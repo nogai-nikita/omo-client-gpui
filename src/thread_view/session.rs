@@ -15,6 +15,7 @@ pub(super) enum Request {
     SetThinking(String),
     Prompt(Sent),
     Abort,
+    Resume,
     Stats,
     Limits,
     Compact,
@@ -141,6 +142,8 @@ pub(super) struct Session {
     pub(super) label: SharedString,
     pub(super) phase: Phase,
     pub(super) busy: bool,
+    /// How many updates wait for the thread to continue. None if it isn't paused.
+    pub(super) paused: Option<u64>,
     /// The engine closed the thread, but it can be opened again.
     pub(super) closed: bool,
     /// The engine still works on something, and keeps the thread.
@@ -187,6 +190,7 @@ impl Session {
             label: "Starting…".into(),
             phase: Phase::Opening,
             busy: false,
+            paused: None,
             closed: false,
             kept: false,
             preview: Vec::new(),
@@ -354,6 +358,12 @@ impl Session {
                 self.dialogs
                     .retain(|dialog| !dialog.questions.is_empty() || dialog.sign_in);
             }
+            "session_paused" => self.paused = record["noticeCount"].as_u64(),
+            // The engine also sends these for updates that the agent got after a pause.
+            "session_notice" if self.paused.is_some() => {
+                self.paused = record["noticeCount"].as_u64();
+            }
+            "session_resumed" => self.paused = None,
             "turn_end" => self.request_stats(),
             "question_resolved" => {
                 let request = &record["requestId"];
@@ -443,6 +453,7 @@ impl Session {
                     "Message not sent"
                 }
                 Request::Abort => "Could not stop",
+                Request::Resume => "Could not resume",
                 Request::State => "Could not read the session state",
                 Request::Approval => {
                     self.approval = None;
@@ -491,6 +502,9 @@ impl Session {
         match request {
             Request::State => {
                 self.busy = data["isStreaming"] == true;
+                self.paused = data["pausedNoticeCount"]
+                    .as_u64()
+                    .filter(|_| data["paused"] == true);
                 self.compacting = data["isCompacting"] == true;
                 self.auto_compaction = data["autoCompactionEnabled"] != false;
                 self.show_model(&data["model"]);
@@ -511,6 +525,11 @@ impl Session {
                 self.read_goal();
             }
             Request::Approval => self.show_approval(data),
+            Request::Resume if data["resumed"] != true => {
+                let reason = data["reason"].as_str().unwrap_or("unknown reason");
+                let text = format!("Could not resume: {}", reason.replace('_', " "));
+                self.transcript.push_notice(text, true);
+            }
             Request::Prompt(_) => {
                 self.unlisted = false;
                 self.uncertain.clear();
@@ -567,7 +586,7 @@ impl Session {
                 });
                 self.models = models.collect();
             }
-            Request::History | Request::Abort | Request::SetModel => {}
+            Request::History | Request::Abort | Request::Resume | Request::SetModel => {}
             Request::Compact | Request::Retry => {}
             Request::Unload => self.kept = true,
         }
@@ -722,6 +741,7 @@ impl Session {
     pub(super) fn disconnect(&mut self) {
         self.engine = None;
         self.busy = false;
+        self.paused = None;
         self.compacting = false;
         let requests = self.requests.drain();
         self.uncertain
@@ -781,9 +801,35 @@ mod tests {
     }
 
     #[test]
+    fn follows_a_pause_and_what_waits_for_its_end() {
+        let (mut session, _sent) = session();
+        let mut state = |paused: bool| {
+            session.request(json!({"type": "get_state"}), Request::State);
+            let id = session.requests.keys().next().unwrap().clone();
+            // The engine still names the count of a pause that is over.
+            let data = json!({"paused": paused, "pausedNoticeCount": 3});
+            session.receive_record(
+                &json!({"type": "response", "id": id, "success": true, "data": data}),
+            );
+            session.paused
+        };
+        assert_eq!((state(true), state(false)), (Some(3), None));
+        for (record, paused) in [
+            (json!({"type": "session_paused", "noticeCount": 0}), Some(0)),
+            (json!({"type": "session_notice", "noticeCount": 1}), Some(1)),
+            (json!({"type": "session_resumed"}), None),
+            (json!({"type": "session_notice", "noticeCount": 0}), None),
+        ] {
+            session.receive_record(&record);
+            assert_eq!(session.paused, paused);
+        }
+    }
+
+    #[test]
     fn a_lost_engine_leaves_nothing_pending_but_the_message() {
         let (mut session, _sent) = session();
         session.busy = true;
+        session.paused = Some(1);
         session.compacting = true;
         session.stopping = Some(("st_1".into(), StopStep::Select));
         session.approval = Some("ask".into());
@@ -796,7 +842,7 @@ mod tests {
         session.request(json!({"type": "compact"}), Request::Compact);
         session.lose("gone");
         assert!(session.requests.is_empty() && session.stopping.is_none());
-        assert!(!session.busy && !session.compacting);
+        assert!(!session.busy && !session.compacting && session.paused.is_none());
         assert_eq!((session.status(), session.approval), (None, None));
         let uncertain: Vec<_> = session.uncertain.iter().map(|sent| &*sent.text).collect();
         assert_eq!(uncertain, ["hi"]);

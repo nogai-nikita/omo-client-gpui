@@ -327,8 +327,10 @@ fn greet(dir: &Path, stream: Socket) -> Result<(Connection, Value)> {
         &mut writer,
         json!({"type": "authenticate", "client_proof": proof}),
     )?;
-    let client =
-        json!({"type": "set_client_info", "capabilities": ["question", "extension_events"]});
+    // Only the client of a person may pause a thread, and only a person's message
+    // resumes one. The engine holds back messages from any other client.
+    let capabilities = ["question", "extension_events", "interactive_user"];
+    let client = json!({"type": "set_client_info", "capabilities": capabilities});
     call(&mut reader, &mut writer, client)?;
     let connection = Connection {
         reader,

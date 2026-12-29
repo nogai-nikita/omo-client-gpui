@@ -162,6 +162,10 @@ fn joins_the_engine_that_has_the_thread() {
     // Without the instance, a host that restarted would open a second copy.
     assert_eq!(open["expectedHostInstance"], "omo");
     assert_eq!(open["retain_on_disconnect"], true);
+    // Without this role, the engine refuses to pause and holds back messages.
+    let (_, client) = &fake.seen("set_client_info")[0];
+    let mut capabilities = client["capabilities"].as_array().unwrap().iter();
+    assert!(capabilities.any(|capability| capability == "interactive_user"));
 }
 
 #[test]
