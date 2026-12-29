@@ -2277,13 +2277,6 @@ impl ThreadView {
                                 .child(dialog.subject.clone()),
                         )
                     })
-                    .when(!dialog.details.is_empty(), |pane| {
-                        pane.child(
-                            div()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(dialog.details.clone()),
-                        )
-                    })
                     .children(
                         dialog
                             .questions
@@ -2292,6 +2285,18 @@ impl ThreadView {
                             .map(|(ix, question)| self.render_question(ix, question, cx)),
                     ),
             )
+            // Stays in view however long the code above is.
+            .when(!dialog.details.is_empty(), |pane| {
+                pane.child(
+                    div()
+                        .id("dialog-details")
+                        .max_h(px(96.))
+                        .overflow_y_scroll()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(dialog.details.clone()),
+                )
+            })
             .when(typed && !dialog.secret, |pane| {
                 pane.child(Textarea::new(&self.answer_input))
             })
@@ -2341,7 +2346,7 @@ fn approval(mode: Option<&str>) -> (SharedString, &'static str) {
         ),
         Some("workspace") => (
             "Workspace",
-            "Runs commands and edits files without asking. Asks before it leaves the folder.",
+            "Edits and runs commands. Asks before it leaves the folder.",
         ),
         Some("accept-edits") => (
             "Accept edits",
@@ -2354,7 +2359,7 @@ fn approval(mode: Option<&str>) -> (SharedString, &'static str) {
         Some("ask") => ("Ask", "Asks before each action."),
         Some("auto") => (
             "Auto",
-            "Reads and edits project files without asking. Asks before most commands.",
+            "Edits project files without asking. Asks before most commands.",
         ),
         Some(other) => {
             return (

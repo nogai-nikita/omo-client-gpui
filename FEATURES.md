@@ -36,7 +36,7 @@ Proposed: Vellkite is ready for v1 when both of these are true.
 - [x] Every **Must** feature has full support (now 9 of 9).
 - [x] **Approval mode** and **Safe resend** have full support (now 2 of 2).
 
-**Current verdict: the criteria are met.** Before you release v1, check the approval dialogs, the approval mode menu, and the paused and retry messages on screen. The tests cover what they do, not how they look.
+**Current verdict: the criteria are met.** The approval dialogs, the approval mode menu, and the paused and retry messages were also checked on screen, on macOS in dark mode.
 
 ## Roadmap
 
