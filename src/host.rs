@@ -331,7 +331,13 @@ fn greet(dir: &Path, stream: Socket) -> Result<(Connection, Value)> {
     )?;
     // Only the client of a person may pause a thread, and only a person's message
     // resumes one. The engine holds back messages from any other client.
-    let capabilities = ["question", "extension_events", "interactive_user"];
+    let capabilities = [
+        "question",
+        "extension_events",
+        "interactive_user",
+        "grant_select",
+        "secret_input_v1",
+    ];
     let client = json!({"type": "set_client_info", "capabilities": capabilities});
     call(&mut reader, &mut writer, client)?;
     let connection = Connection {

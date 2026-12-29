@@ -39,6 +39,9 @@ pub(super) enum Request {
         asked: bool,
     },
     SetTrust,
+    SetApproval(&'static str),
+    /// Your answer to a dialog.
+    Answer,
     Unload,
 }
 
@@ -83,6 +86,14 @@ pub(super) struct Dialog {
     /// Questions from the agent. They stay until someone answers, also after the turn.
     pub(super) questions: Vec<Question>,
     pub(super) title: SharedString,
+    /// The command, code or files that the agent asks about.
+    pub(super) subject: SharedString,
+    /// What else to know before you answer.
+    pub(super) details: SharedString,
+    /// The tool call that waits for this.
+    pub(super) tool: Option<String>,
+    /// What you type must not be shown or kept.
+    pub(super) secret: bool,
     /// The text to start from, when the agent asks for a typed answer.
     pub(super) typed: Option<String>,
     /// Each button's label and the answer it sends.
@@ -132,6 +143,8 @@ pub(super) struct Session {
     pub(super) unlisted: bool,
     pub(super) events: Vec<ThreadEvent>,
     pub(super) dialogs: VecDeque<Dialog>,
+    /// New dialogs that the engine stops waiting for, and when.
+    pub(super) expiring: Vec<(String, Duration)>,
     pub(super) usage: Usage,
     pub(super) compacting: bool,
     pub(super) auto_compaction: bool,
@@ -196,6 +209,7 @@ impl Session {
             unlisted: false,
             events: Vec::new(),
             dialogs: VecDeque::new(),
+            expiring: Vec::new(),
             usage: Usage::default(),
             compacting: false,
             auto_compaction: true,
@@ -368,6 +382,15 @@ impl Session {
         if record["type"] == "entry_appended" && record["entry"]["type"] == "message" {
             self.unsaved = false;
         }
+        let approved = record["type"] == "tool_hook_status"
+            && record["phase"] == "end"
+            && record["extensionPath"] == "<builtin:permission-system>";
+        if approved || record["type"] == "tool_execution_end" {
+            // Another app may have answered.
+            let call = record["toolCallId"].as_str();
+            self.dialogs
+                .retain(|dialog| dialog.tool.is_none() || dialog.tool.as_deref() != call);
+        }
         match record["type"].as_str()? {
             "response" => self.receive_response(record),
             "agent_start" => {
@@ -433,6 +456,9 @@ impl Session {
                 let request = &record["requestId"];
                 self.dialogs.retain(|dialog| *request != *dialog.request);
             }
+            "secret_input_settled" => {
+                self.dialogs.retain(|dialog| record["id"] != *dialog.id);
+            }
             "session_lifecycle" => {
                 self.jobs = background::jobs(&record["lifecycle"]);
                 self.events.push(ThreadEvent::Changed);
@@ -480,7 +506,9 @@ impl Session {
                 self.receive_ui_request(record);
                 if let Some(dialog) = self.dialogs.get(known) {
                     let question = dialog.questions.first().map(|question| &question.text);
-                    let text = question.unwrap_or(&dialog.title).to_string();
+                    let text = question.unwrap_or(&dialog.title);
+                    let subject = dialog.subject.lines().next().unwrap_or_default();
+                    let text = format!("{text} {subject}").trim().to_string();
                     self.events.push(ThreadEvent::Asks(text));
                 }
             }
@@ -549,6 +577,17 @@ impl Session {
                 Request::Commands => "Could not list the skills and commands",
                 Request::Trust { .. } => "Could not read whether the project is trusted",
                 Request::SetTrust => "Could not save whether the project is trusted",
+                Request::SetApproval(_) => "Could not change the approval mode",
+                Request::Answer => {
+                    let error = record["error"].as_str().unwrap_or_default();
+                    let late = ["unknown_extension_ui_request", "question_already_resolved"];
+                    if late.contains(&error) {
+                        let text = "Your answer came too late. The question had ended or was answered in another app.";
+                        self.transcript.push_notice(text, true);
+                        return;
+                    }
+                    "Could not answer"
+                }
                 Request::AutoCompaction(_) => "Could not change automatic compaction",
                 Request::Unload => {
                     self.kept = true;
@@ -641,7 +680,22 @@ impl Session {
                 self.transcript.push_notice(text, false);
                 self.request(json!({"type": "get_commands"}), Request::Commands);
             }
-            Request::SignIn | Request::CancelSignIn => {}
+            Request::SetApproval(mode) => {
+                self.approval = Some(mode.into());
+                if let Some(config) = &mut self.config {
+                    config.permission = Some(mode);
+                }
+                let saved = self.session_id.as_ref();
+                let saved = saved.map(|id| threads::set_approval(id, mode));
+                if let Some(Err(error)) = saved {
+                    let text = format!(
+                        "The approval mode counts only until the thread closes, because Vellkite could not save it: {error:#}"
+                    );
+                    self.transcript.push_notice(text, true);
+                }
+                self.events.push(ThreadEvent::Changed);
+            }
+            Request::SignIn | Request::CancelSignIn | Request::Answer => {}
             Request::Stats => self.usage.set_stats(data),
             Request::Limits => self.usage.set_accounts(&data["accounts"]),
             Request::AutoCompaction(on) => self.auto_compaction = on,
@@ -790,6 +844,29 @@ impl Session {
         }
     }
 
+    /// Sends your answer to a dialog that is no longer shown.
+    pub(super) fn answer(&mut self, dialog: &Dialog, mut answer: Value) {
+        let Some(engine) = &self.engine else { return };
+        let mut id = dialog.id.clone();
+        if dialog.secret {
+            answer["secret"] = json!(true);
+            answer["uiRequestId"] = json!(id);
+            id = format!("answer-{id}");
+            answer["answerId"] = json!(id);
+        }
+        engine.answer(&id, answer);
+        self.requests.insert(id, Request::Answer);
+    }
+
+    /// Takes away a dialog that the engine no longer waits for.
+    pub(super) fn expire(&mut self, id: &str) {
+        let found = self.dialogs.iter().position(|dialog| dialog.id == id);
+        if let Some(dialog) = found.and_then(|ix| self.dialogs.remove(ix)) {
+            let text = format!("Nobody answered in time: {}", dialog.title);
+            self.transcript.push_notice(text, false);
+        }
+    }
+
     pub(super) fn receive_ui_request(&mut self, record: &Value) {
         // An open request comes again with the state after connecting.
         if self.dialogs.iter().any(|dialog| record["id"] == *dialog.id) {
@@ -822,7 +899,10 @@ impl Session {
                 let mut choices: Vec<(SharedString, Value)> = options
                     .map(|option| (option.to_string().into(), json!({"value": option})))
                     .collect();
-                choices.push(cancel());
+                // An approval has Deny for that.
+                if record["permissionRequest"].is_null() {
+                    choices.push(cancel());
+                }
                 choices
             }
             Some("confirm") => vec![
@@ -833,17 +913,34 @@ impl Session {
             Some("question") => vec![("Dismiss".into(), json!({"cancelled": true}))],
             _ => return,
         };
-        let title = [text("title"), text("message")].join("\n");
+        let mut title = [text("title"), text("message")].join("\n");
+        let (mut subject, mut details) = (String::new(), Vec::new());
+        if record["permissionRequest"].is_object() {
+            (title, subject, details) = describe_approval(&record["permissionRequest"]);
+        }
+        // A question says itself when it ends.
+        let timeout = record["timeout"].as_u64().map(Duration::from_millis);
+        if let Some(timeout) = timeout.filter(|_| record["method"] != "question") {
+            let end = (Local::now() + timeout).format("%H:%M:%S");
+            details.push(format!("omo waits for an answer until {end}."));
+            self.expiring.push((text("id"), timeout));
+        }
         let typed = matches!(record["method"].as_str(), Some("input" | "editor"));
         let questions = record["questions"].as_array().into_iter().flatten();
         self.dialogs.push_back(Dialog {
             id: text("id"),
             request: text("requestId"),
-            // Only prompts of a sign-in name the connection that asked for it.
-            sign_in: self.signing_in.is_some() && record["raisedBy"].is_string(),
+            // A prompt of a sign-in names who asked for it, and belongs to no tool.
+            sign_in: self.signing_in.is_some()
+                && record["raisedBy"].is_string()
+                && record["toolCallId"].is_null(),
             questions: questions.map(Question::new).collect(),
             typed: typed.then(|| text("prefill")),
             title: title.trim().to_string().into(),
+            subject: subject.into(),
+            details: details.join("\n").into(),
+            tool: record["toolCallId"].as_str().map(str::to_string),
+            secret: record["secret"] == true,
             choices,
         });
     }
@@ -897,6 +994,43 @@ impl Session {
         self.late_entries.clear();
         self.preview.clear();
     }
+}
+
+/// The question of an approval, what it is about, and what the answers mean.
+fn describe_approval(request: &Value) -> (String, String, Vec<String>) {
+    let list = |value: &Value, separator: &str| {
+        let values = value.as_array().into_iter().flatten();
+        let values: Vec<_> = values.filter_map(Value::as_str).collect();
+        values.join(separator)
+    };
+    let title = match request["permission"].as_str().unwrap_or("this") {
+        "edit" => "Allow the agent to change this file?".into(),
+        "read" => "Allow the agent to read this?".into(),
+        "bash" => "Allow the agent to run this command?".into(),
+        "eval" => "Allow the agent to run this code?".into(),
+        "external_directory" => "Allow the agent to use this folder outside the project?".into(),
+        other => format!("Allow the agent to use {other}?"),
+    };
+    let subject = request["preview"]["text"].as_str().map(str::to_string);
+    let subject = subject.unwrap_or_else(|| list(&request["target"]["values"], "\n"));
+    let mut details = Vec::new();
+    details.extend(request["description"].as_str().map(str::to_string));
+    let always = list(&request["always"], ", ");
+    if always == "*" {
+        details.push("Allow always counts for every request of this kind in this project.".into());
+    } else if !always.is_empty() {
+        details.push(format!("Allow always counts for this project: {always}"));
+    }
+    let wider = &request["widerAlways"];
+    if let Some(label) = wider["label"].as_str() {
+        details.push(format!("{label}: {}", list(&wider["patterns"], ", ")));
+    }
+    match request["pendingRejectCount"].as_u64() {
+        None | Some(0) => {}
+        Some(1) => details.push("Deny also refuses 1 other request.".into()),
+        Some(count) => details.push(format!("Deny also refuses {count} other requests.")),
+    }
+    (title, subject, details)
 }
 
 impl Question {
@@ -1018,6 +1152,62 @@ mod tests {
             let (trust, notices) = ask(true, fixed);
             assert!(trust.is_none() && notices == 1);
         }
+    }
+
+    #[test]
+    fn an_approval_says_what_it_allows_until_someone_answers() {
+        let prompt = json!({"type": "extension_ui_request", "id": "d", "method": "select",
+            "title": "Permission required: bash", "options": ["Allow once", "Deny"],
+            "toolCallId": "t", "raisedBy": "agent", "permissionRequest": {
+                "permission": "bash", "always": ["git *"], "description": "Shows changes",
+                "target": {"kind": "command", "values": ["git diff"]},
+                "preview": {"language": "bash", "text": "git diff\ngit log"},
+                "pendingRejectCount": 2}});
+        let hook = |extension: &str| {
+            json!({"type": "tool_hook_status", "phase": "end",
+            "toolCallId": "t", "extensionPath": extension})
+        };
+        let (mut session, _sent) = session();
+        session.receive_record(&prompt);
+        session.receive_record(&hook("<builtin:hooks>"));
+        let dialog = &session.dialogs[0];
+        assert_eq!(&*dialog.title, "Allow the agent to run this command?");
+        assert_eq!(&*dialog.subject, "git diff\ngit log");
+        assert_eq!(
+            &*dialog.details,
+            "Shows changes\nAllow always counts for this project: git *\nDeny also refuses 2 other requests."
+        );
+        assert_eq!(dialog.choices.len(), 2);
+        assert!(matches!(&session.events[0], ThreadEvent::Asks(text)
+            if text == "Allow the agent to run this command? git diff"));
+        session.receive_record(&hook("<builtin:permission-system>"));
+        assert!(session.dialogs.is_empty());
+    }
+
+    #[test]
+    fn a_secret_goes_only_into_its_answer() {
+        let (mut session, sent) = session();
+        let prompt = json!({"type": "extension_ui_request", "id": "d", "method": "input",
+            "secret": true, "title": "Key", "timeout": 1000});
+        session.receive_record(&prompt);
+        assert_eq!(session.expiring.len(), 1);
+        let dialog = session.dialogs.pop_front().unwrap();
+        session.answer(&dialog, json!({"value": "x"}));
+        let answer: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let expected = json!({"type": "extension_ui_response", "id": "answer-d",
+            "answerId": "answer-d", "uiRequestId": "d", "secret": true, "value": "x"});
+        assert_eq!(answer, expected);
+        session.receive_record(
+            &json!({"type": "response", "id": "answer-d", "success": false,
+            "error": "unknown_extension_ui_request"}),
+        );
+        let Some(Item::Notice { text, .. }) = session.transcript.items().last() else {
+            panic!("no notice");
+        };
+        assert!(text.contains("too late"));
+        session.receive_record(&prompt);
+        session.receive_record(&json!({"type": "secret_input_settled", "id": "d"}));
+        assert!(session.dialogs.is_empty());
     }
 
     #[test]

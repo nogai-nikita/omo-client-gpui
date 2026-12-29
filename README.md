@@ -43,7 +43,7 @@ cargo run --release --locked
 
 Select an existing thread, or choose **New thread** and pick a project or folder. A new thread appears in the list after you send the first message.
 
-> **Check your approval mode before you start.** Threads from the OmO app keep the mode you chose there. Other threads use your omo settings. The mode in force appears below the message box. In **Full access** and **Workspace**, the agent runs commands without asking.
+> **Check your approval mode before you start.** Threads from the OmO app keep the mode you chose there. Other threads use your omo settings. The mode in force appears below the message box. Select it to choose another mode for this thread. Vellkite remembers your choice until you change the thread's mode in the OmO app. In **Full access** and **Workspace**, the agent runs commands without asking.
 
 > **Trust only projects you know.** If a project brings its own skills, settings, or extensions, Vellkite asks whether you trust it. Until you do, omo skips or limits these files, because they can run commands on your computer. Your answer also applies to omo in the terminal. To change it, use `/trust`. In **Full access**, omo trusts projects without asking unless you refused.
 
@@ -107,6 +107,8 @@ Open the model picker to search by model or provider. Star a model to keep it in
 Images can total up to **11 MiB per message** across PNG, JPEG, GIF, and WebP files. For other files and folders, Vellkite inserts a local path for the agent to read. You can keep typing while files load. **Cancel** stops pending reads and keeps completed attachments.
 
 While a thread is paused, background commands and goals can't start the agent. Their updates wait, and the agent gets them when you send a message or select **Resume**.
+
+When the agent needs your approval, Vellkite shows the file, command, or code, and what **Allow always** would cover. If omo waits only for a limited time, the question says until when.
 
 Type `$` to choose a skill or `/` at the start of a message to choose a command. Press Tab or Enter to accept a suggestion.
 

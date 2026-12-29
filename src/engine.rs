@@ -41,6 +41,16 @@ pub enum Source {
     },
 }
 
+/// The engine's names for what the agent may do without asking, from most to least.
+pub const APPROVAL_MODES: [&str; 6] = [
+    "full-access",
+    "workspace",
+    "auto",
+    "accept-edits",
+    "read-only",
+    "ask",
+];
+
 #[derive(Clone)]
 pub struct EngineConfig {
     pub program: PathBuf,

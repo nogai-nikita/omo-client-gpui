@@ -8,12 +8,12 @@ Last reviewed: 2026-12-29, against omo 5.1.201 (engine 2026.12.27-15). The suppo
 
 | Category | Full | Partial | None | Total |
 | --- | --- | --- | --- | --- |
-| Must | 8 | 1 | 0 | 9 |
-| Should | 2 | 9 | 0 | 11 |
+| Must | 9 | 0 | 0 | 9 |
+| Should | 3 | 8 | 0 | 11 |
 | Can | 0 | 2 | 5 | 7 |
 | Nice to have | 0 | 0 | 8 | 8 |
 
-Vellkite sends 29 of the engine's 147 commands. Don't treat that as a score: many of the others are in [Shouldn't support](#shouldnt-support).
+Vellkite sends 30 of the engine's 147 commands. Don't treat that as a score: many of the others are in [Shouldn't support](#shouldnt-support).
 
 **Categories**
 
@@ -33,10 +33,10 @@ Vellkite sends 29 of the engine's 147 commands. Don't treat that as a score: man
 
 Proposed: Vellkite is ready for v1 when both of these are true.
 
-- [ ] Every **Must** feature has full support (now 8 of 9).
-- [ ] **Approval mode** and **Safe resend** have full support (now 0 of 2).
+- [x] Every **Must** feature has full support (now 9 of 9).
+- [ ] **Approval mode** and **Safe resend** have full support (now 1 of 2).
 
-**Current verdict: not ready.** Steps 4 and 5 of the roadmap close the gaps.
+**Current verdict: not ready.** Step 5 of the roadmap closes the last gap.
 
 ## Roadmap
 
@@ -45,7 +45,7 @@ Proposed: Vellkite is ready for v1 when both of these are true.
 | 1 (done) | Declare `interactive_user`, send Stop with `intent: "stop"`, and show and resume paused threads | Send and steer, Stop and resume | Yes |
 | 2 (done) | Show messages that weren't saved, automatic retries, and fallback models | Failures and recovery | Yes |
 | 3 (done) | Ask whether to trust a project | Project trust | Yes |
-| 4 | Complete the approval dialogs and let people change the approval mode | Approvals and questions, Approval mode | Yes |
+| 4 (done) | Complete the approval dialogs and let people change the approval mode | Approvals and questions, Approval mode | Yes |
 | 5 | Send `clientMessageId` and resend safely after a lost connection | Safe resend | Yes |
 | 6 | Show, edit, and remove queued messages | Queued messages | No |
 | 7 | Follow threads with `subscribe_sessions`, and store titles and **Done** in the engine | Live thread status, Titles and **Done** | No |
@@ -60,7 +60,7 @@ Proposed: Vellkite is ready for v1 when both of these are true.
 | Compaction | Full | `compact`, `set_auto_compaction`, `compaction_start`, `compaction_end` | |
 | Send and steer | Full | `prompt` | |
 | Stop and resume | Full | `abort`, `interrupt`, `resume_session` | A thread that omo stopped for starting too many turns on its own (`engineTurnCap`) isn't shown as paused. |
-| Approvals and questions | Partial | `extension_ui_response`, `extension_ui_progress` | Ignores timeouts, rejected answers, and `permissionRequest`. Doesn't declare `grant_select` or `secret_input_v1`. |
+| Approvals and questions | Full | `extension_ui_response`, `extension_ui_progress` | Permanent grants for project skills (`grant_select`) are declared but not tested with a real skill. Typing an answer doesn't extend a question's time limit. |
 | Failures and recovery | Full | `continue_from_leaf`, `auto_retry_start`, `auto_retry_end`, `retry_fallback_applied`, `retry_fallback_exhausted`, `retry_fallback_unavailable`, `summarization_retry_scheduled`, `summarization_retry_attempt_start`, `summarization_retry_finished`, `transcript_write_failed`, `session_recovered`, `extension_error` | |
 | Project trust | Full | `get_project_trust`, `set_project_trust` | |
 
@@ -70,7 +70,7 @@ Proposed: Vellkite is ready for v1 when both of these are true.
 | --- | --- | --- | --- |
 | Skills and commands | Full | `get_commands`, `commands_changed` | |
 | Usage and limits | Full | `get_session_stats`, `get_subscription_limits`, `subscription_limits` | |
-| Approval mode | Partial | `set_permission_preset` | Shown, but can't be changed. |
+| Approval mode | Full | `set_permission_preset` | |
 | Safe resend | Partial | `get_pending_inputs`, `get_effect_status` | Vellkite warns about uncertain messages. `clientMessageId` would let it resend without duplicates. |
 | Queued messages | Partial | `queue_update`, `dequeue_message`, `edit_queued_message`, `clear_queue`, `get_steering_messages`, `get_follow_up_messages` | You can steer, but not see, edit, or remove what is queued. |
 | Live thread status | Partial | `subscribe_sessions`, `unsubscribe_sessions`, `session_status`, `session_opened` | Vellkite reads files and keeps connections open instead. A subscription covers only one host. |

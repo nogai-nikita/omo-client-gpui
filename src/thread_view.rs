@@ -21,11 +21,13 @@ use gpui_kit::{
         clipboard::Clipboard,
         diff::{Diff, DiffFile, DiffState},
         h_flex,
-        input::{Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState},
+        input::{
+            Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Textarea,
+            TextareaState,
+        },
         menu::{DropdownMenu as _, PopupMenuItem},
         switch::Switch,
         text::{CaretAffinity, TextView, TextViewState},
-        tooltip::Tooltip,
         v_flex,
     },
     div, img,
@@ -38,7 +40,7 @@ use crate::{
     accounts::{self, Problem},
     attachments::{self, Attachment},
     background::{self, Job, Kind},
-    engine::{Engine, EngineConfig, EngineEvent, Source},
+    engine::{APPROVAL_MODES, Engine, EngineConfig, EngineEvent, Source},
     folder::{self, Git},
     goal::{self, Goal},
     menu::Menu,
@@ -155,6 +157,8 @@ pub struct ThreadView {
     compact_input: Entity<TextareaState>,
     /// Holds the typed answer to the dialog named in `answering`.
     answer_input: Entity<TextareaState>,
+    /// Hides what you type for the agent's tools.
+    secret_input: Entity<InputState>,
     answering: Option<String>,
     show_todos: bool,
     show_subagents: bool,
@@ -168,12 +172,13 @@ pub struct ThreadView {
     picker_scroll: ScrollHandle,
     model_picker: Option<Entity<models::ModelPicker>>,
     thinking_menu: Menu,
+    approval_menu: Menu,
     /// The thread is out of view, and its engine was asked to let go of it.
     releasing: bool,
     _releasing: Task<()>,
     _deadline: Task<()>,
     _events: Task<()>,
-    _input_events: [Subscription; 2],
+    _input_events: [Subscription; 3],
 }
 
 impl ThreadView {
@@ -204,6 +209,12 @@ impl ThreadView {
                 .auto_grow(1, 10)
                 .submit_on_enter(true)
                 .placeholder("Type an answer")
+        });
+        let secret_input = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let secret_events = cx.subscribe_in(&secret_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.answer_secret(window, cx);
+            }
         });
         let answer_events = cx.subscribe_in(&answer_input, window, |this, _, event, _, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
@@ -254,6 +265,7 @@ impl ThreadView {
                     .placeholder("What to keep (optional)")
             }),
             answer_input,
+            secret_input,
             answering: None,
             show_todos: false,
             show_subagents: false,
@@ -265,11 +277,12 @@ impl ThreadView {
             picker_scroll: ScrollHandle::new(),
             model_picker: None,
             thinking_menu: Menu::default(),
+            approval_menu: Menu::default(),
             releasing: false,
             _releasing: Task::ready(()),
             _deadline: Task::ready(()),
             _events: Task::ready(()),
-            _input_events: [input_events, answer_events],
+            _input_events: [input_events, answer_events, secret_events],
         }
     }
 
@@ -1175,6 +1188,20 @@ impl ThreadView {
             }
         }
         self.receive_events(events, cx);
+        for (id, timeout) in std::mem::take(&mut self.session.expiring) {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(timeout).await;
+                // Fails only if the window closed meanwhile.
+                let _ = this.update(cx, |this, cx| {
+                    this.change(cx, |this| {
+                        this.session.expire(&id);
+                        Vec::new()
+                    });
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         if self.session.engine.is_none() {
             self.disconnect();
         }
@@ -1252,7 +1279,14 @@ impl ThreadView {
         if id == self.answering {
             return;
         }
+        // Nothing of a secret stays behind, however its question ended.
+        self.secret_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         match asked {
+            Some(dialog) if dialog.secret => {
+                self.secret_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
             Some(dialog) => self.answer_input.update(cx, |input, cx| {
                 input.set_value(dialog.typed.clone().unwrap_or_default(), window, cx);
                 // A question can come at any time, so it must not catch what you type.
@@ -1310,10 +1344,19 @@ impl ThreadView {
         } else if answers.is_empty() {
             return;
         }
-        if let (Some(engine), Some(dialog)) =
-            (&self.session.engine, self.session.dialogs.pop_front())
-        {
-            engine.answer(&dialog.id, answer);
+        if let Some(dialog) = self.session.dialogs.pop_front() {
+            self.session.answer(&dialog, answer);
+        }
+        cx.notify();
+    }
+
+    fn answer_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let secret = self.secret_input.read(cx).value().to_string();
+        let asked = |dialog: &mut Dialog| dialog.secret && !secret.is_empty();
+        if let Some(dialog) = self.session.dialogs.pop_front_if(asked) {
+            self.secret_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.session.answer(&dialog, json!({"value": secret}));
         }
         cx.notify();
     }
@@ -1332,9 +1375,8 @@ impl ThreadView {
             .session
             .dialogs
             .pop_front_if(|dialog| dialog.typed.is_some())
-            && let Some(engine) = &self.session.engine
         {
-            engine.answer(&dialog.id, json!({"value": text}));
+            self.session.answer(&dialog, json!({"value": text}));
         }
         cx.notify();
     }
@@ -1418,22 +1460,62 @@ impl ThreadView {
         );
     }
 
-    fn render_approval(&self, cx: &App) -> impl IntoElement + use<> {
+    /// Changes this thread only. It counts from the agent's next request.
+    fn set_approval(&mut self, mode: &'static str, cx: &mut Context<Self>) {
+        let command = json!({"type": "set_permission_preset", "permissionPreset": mode});
+        self.session.request(command, Request::SetApproval(mode));
+        cx.notify();
+    }
+
+    fn open_approval(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (view, current) = (cx.entity(), self.session.approval.clone());
+        let back = self.input.focus_handle(cx);
+        Menu::open(
+            self,
+            |this| &mut this.approval_menu,
+            Some(back),
+            move |menu, _, _| {
+                APPROVAL_MODES.iter().fold(menu, |menu, mode| {
+                    let view = view.clone();
+                    let (label, meaning) = approval(Some(mode));
+                    let item = PopupMenuItem::new(format!("{label}: {meaning}"))
+                        .checked(current.as_deref() == Some(mode))
+                        .on_click(move |_, _, cx| {
+                            view.update(cx, |view, cx| view.set_approval(mode, cx));
+                        });
+                    menu.item(item)
+                })
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn render_approval(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (label, meaning) = approval(self.session.approval.as_deref());
         let color = match self.session.approval.as_deref() {
             Some("full-access") | None => cx.theme().warning,
             _ => cx.theme().muted_foreground,
         };
-        div()
-            .id("approval")
-            .flex_none()
-            .px_1()
-            .text_sm()
+        let button = Button::new("approval")
+            .ghost()
+            .small()
+            .dropdown_caret(true)
             .text_color(color)
-            .aria_label(format!("Approval mode: {label}. {meaning}"))
-            .tooltip(move |window, cx| Tooltip::new(meaning).build(window, cx))
-            .child(label)
-            .test_support()
+            .accessibility_label(format!("Approval mode: {label}. {meaning}"))
+            .tooltip(meaning)
+            .label(label)
+            .disabled(self.session.phase != Phase::Ready);
+        let toggle = cx.listener(|this, open: &bool, window, cx| {
+            if *open {
+                this.open_approval(window, cx);
+            } else {
+                this.approval_menu.close();
+                cx.notify();
+            }
+        });
+        self.approval_menu
+            .render("approval-menu", Anchor::BottomLeft, button, toggle, cx)
     }
 
     /// Saves an answer for this folder, also for omo in the terminal.
@@ -1667,10 +1749,9 @@ impl ThreadView {
     }
 
     fn answer(&mut self, choice: usize, cx: &mut Context<Self>) {
-        if let Some(mut dialog) = self.session.dialogs.pop_front()
-            && let Some(engine) = &self.session.engine
-        {
-            engine.answer(&dialog.id, dialog.choices.swap_remove(choice).1);
+        if let Some(mut dialog) = self.session.dialogs.pop_front() {
+            let (_, answer) = dialog.choices.swap_remove(choice);
+            self.session.answer(&dialog, answer);
         }
         cx.notify();
     }
@@ -2177,6 +2258,24 @@ impl ThreadView {
                     .when(!dialog.title.is_empty(), |pane| {
                         pane.child(dialog.title.clone())
                     })
+                    .when(!dialog.subject.is_empty(), |pane| {
+                        pane.child(
+                            div()
+                                .my_2()
+                                .p_2()
+                                .rounded_md()
+                                .bg(cx.theme().muted)
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .child(dialog.subject.clone()),
+                        )
+                    })
+                    .when(!dialog.details.is_empty(), |pane| {
+                        pane.child(
+                            div()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(dialog.details.clone()),
+                        )
+                    })
                     .children(
                         dialog
                             .questions
@@ -2185,18 +2284,27 @@ impl ThreadView {
                             .map(|(ix, question)| self.render_question(ix, question, cx)),
                     ),
             )
-            .when(typed, |pane| pane.child(Textarea::new(&self.answer_input)))
+            .when(typed && !dialog.secret, |pane| {
+                pane.child(Textarea::new(&self.answer_input))
+            })
+            .when(dialog.secret, |pane| {
+                pane.child(Input::new(&self.secret_input))
+            })
             .child(
                 h_flex()
                     .flex_wrap()
                     .gap_2()
                     .when(typed, |row| {
-                        row.child(
-                            Button::new("answer")
-                                .primary()
-                                .label("Answer")
-                                .on_click(cx.listener(|this, _, _, cx| this.answer_typed(cx))),
-                        )
+                        row.child(Button::new("answer").primary().label("Answer").on_click(
+                            cx.listener(|this, _, window, cx| {
+                                let asked = this.session.dialogs.front();
+                                if asked.is_some_and(|dialog| dialog.secret) {
+                                    this.answer_secret(window, cx);
+                                } else {
+                                    this.answer_typed(cx);
+                                }
+                            }),
+                        ))
                     })
                     .children(
                         dialog
@@ -2236,7 +2344,10 @@ fn approval(mode: Option<&str>) -> (SharedString, &'static str) {
             "Reads files without asking. Asks before edits and commands.",
         ),
         Some("ask") => ("Ask", "Asks before each action."),
-        Some("auto") => ("Auto", "The auto mode of omo."),
+        Some("auto") => (
+            "Auto",
+            "Reads and edits project files without asking. Asks before most commands.",
+        ),
         Some(other) => {
             return (
                 other.to_string().into(),
@@ -2808,6 +2919,68 @@ mod tests {
             assert!(window.try_find("approval").is_some());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hides_a_secret_and_drops_a_question_that_ended(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (engine, sent) = Engine::recording();
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let thread = cx.new(|cx| ThreadView::new(window, cx));
+            view = Some(thread.clone());
+            Root::new(thread, window, cx)
+        });
+        let view = view.unwrap();
+        let ask = |record: Value, cx: &mut TestAppContext| {
+            view.update(cx, |view, cx| {
+                view.receive(vec![EngineEvent::Record(record)], cx);
+            });
+            cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        };
+        view.update(cx, |view, _| {
+            view.session.phase = Phase::Ready;
+            view.session.engine = Some(engine);
+        });
+        let secret = json!({"type": "extension_ui_request", "id": "s", "method": "input",
+            "secret": true, "title": "Key"});
+        ask(secret, cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.input("hunter2", cx);
+            assert_eq!(view.read(cx).answer_input.read(cx).value(), "");
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let answer: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            (&answer["value"], &answer["secret"]),
+            (&json!("hunter2"), &json!(true))
+        );
+        view.update(cx, |view, cx| {
+            assert_eq!(view.secret_input.read(cx).value(), "");
+            assert!(view.session.dialogs.is_empty());
+        });
+
+        let timed = json!({"type": "extension_ui_request", "id": "t", "method": "confirm",
+            "title": "Sure?", "timeout": 1500});
+        ask(timed, cx);
+        view.update(cx, |view, _| assert_eq!(view.session.dialogs.len(), 1));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1500));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert!(view.session.dialogs.is_empty());
+            view.set_approval("read-only", cx);
+        });
+        let set: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(set["permissionPreset"], "read-only");
+        view.update(cx, |view, cx| {
+            let done = json!({"type": "response", "id": set["id"], "success": true, "data": {}});
+            view.receive(vec![EngineEvent::Record(done)], cx);
+            assert_eq!(view.session.approval.as_deref(), Some("read-only"));
+        });
     }
 
     #[gpui_kit::test]

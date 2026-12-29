@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
-use crate::{host, transcript};
+use crate::{engine::APPROVAL_MODES, host, transcript};
 
 /// Enough for the last screens of a thread, and quick to parse.
 const PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
@@ -73,6 +73,16 @@ impl ThreadInfo {
                 .auto_title
                 .as_ref()
                 .is_some_and(|auto| auto.text.is_some())
+    }
+
+    /// Uses the approval mode you chose here, unless the thread's mode in the OmO app
+    /// changed since. An old choice must not allow more than a later one there.
+    fn apply_approval(&mut self, note: &Value) {
+        let chosen = &note["approval"];
+        if chosen["app"].as_str() == self.permission {
+            let mode = APPROVAL_MODES.iter().find(|mode| chosen["mode"] == **mode);
+            self.permission = mode.copied().or(self.permission);
+        }
     }
 
     /// Apply local preferences to a fresh title from OmO or the session file.
@@ -152,6 +162,9 @@ fn combine(
         let note = &notes[&thread.session_id];
         let done_at = done_in_app.get(&thread.session_id).copied();
         thread.apply_notes(note, done_at.unwrap_or_default());
+        if !unsure {
+            thread.apply_approval(note);
+        }
     }
     threads.sort_by_key(|thread| std::cmp::Reverse(thread.active));
     (threads, problems)
@@ -354,6 +367,19 @@ pub fn set_done(session_id: &str, done: bool) -> Result<()> {
 
 pub fn set_auto_compaction(session_id: &str, on: bool) -> Result<()> {
     note(&notes_file()?, session_id, "autoCompaction", json!(on))
+}
+
+pub fn set_approval(session_id: &str, mode: &str) -> Result<()> {
+    let threads = app_threads()?;
+    let mut threads = threads.iter().map(|(thread, ..)| thread);
+    let app = threads.find(|thread| thread.session_id == session_id);
+    let app = app.and_then(|thread| thread.permission);
+    note(
+        &notes_file()?,
+        session_id,
+        "approval",
+        json!({"mode": mode, "app": app}),
+    )
 }
 
 /// None if nobody chose for this thread.
@@ -780,6 +806,39 @@ mod tests {
         let expected = [("bc", false), ("a", true), ("c", false)];
         assert_eq!(parts, expected.map(|(ids, whole)| (ids.into(), whole)));
         assert_eq!(missing, ("abcd".into(), true));
+    }
+
+    #[test]
+    fn a_chosen_approval_mode_counts_until_it_changes_in_the_app() {
+        let folder = std::env::temp_dir().join(format!("vk-approval-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let notes = folder.join("notes.json");
+        let chosen = json!({"mode": "full-access", "app": "ask"});
+        fs::write(&notes, json!({"id": {"approval": chosen}}).to_string()).unwrap();
+        let opens_in = |app: Result<&'static str>| {
+            let app = app.map(|mode| {
+                let thread = ThreadInfo {
+                    title: String::new(),
+                    project: String::new(),
+                    cwd: PathBuf::new(),
+                    file: PathBuf::new(),
+                    session_id: "id".into(),
+                    permission: Some(mode),
+                    active: 0,
+                    done: false,
+                    pinned: false,
+                    renamed: false,
+                    auto_title: None,
+                };
+                vec![(thread, true, 0)]
+            });
+            let (threads, _) = combine(app, &folder.join("sessions"), &notes);
+            threads.first().and_then(|thread| thread.permission)
+        };
+        assert_eq!(opens_in(Ok("ask")), Some("full-access"));
+        assert_eq!(opens_in(Ok("read-only")), Some("read-only"));
+        assert_eq!(opens_in(Err(anyhow::anyhow!("locked"))), None);
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
