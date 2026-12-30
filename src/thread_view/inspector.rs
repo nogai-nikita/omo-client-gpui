@@ -21,6 +21,8 @@ pub(super) struct Inspector {
 enum Content {
     Images(Gallery),
     Output(String, Entity<TextareaState>),
+    /// All changes in the thread's folder, and their text.
+    Changes(Entity<DiffState>, Arc<str>),
 }
 
 struct Gallery {
@@ -74,6 +76,28 @@ impl Inspector {
             source: None,
             file: None,
             notice: String::new(),
+        }
+    }
+
+    pub(super) fn changes(
+        files: Vec<DiffFile>,
+        text: Arc<str>,
+        left_out: usize,
+        window: &mut Window,
+        cx: &mut Context<ThreadView>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        Self {
+            focus,
+            content: Content::Changes(cx.new(|cx| DiffState::new(files, cx)), text),
+            source: None,
+            file: None,
+            notice: match left_out {
+                0 => String::new(),
+                1 => "1 new file is too large to show".into(),
+                _ => format!("{left_out} new files are too large or too many to show"),
+            },
         }
     }
 
@@ -446,7 +470,7 @@ impl ThreadView {
     fn gallery(&mut self) -> Option<&mut Gallery> {
         match &mut self.inspector.as_mut()?.content {
             Content::Images(gallery) => Some(gallery),
-            Content::Output(..) => None,
+            Content::Output(..) | Content::Changes(..) => None,
         }
     }
 
@@ -486,6 +510,7 @@ impl ThreadView {
                 ClipboardItem::new_image(image)
             }
             Content::Output(_, state) => ClipboardItem::new_string(state.read(cx).value().into()),
+            Content::Changes(_, text) => ClipboardItem::new_string(text.to_string()),
         };
         cx.write_to_clipboard(item);
         inspector.notice = "Copied".into();
@@ -598,6 +623,30 @@ impl ThreadView {
                             .h(relative(1.)),
                     )
             }
+            Content::Changes(state, _) => {
+                bar = bar
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child("Changes since the last commit"),
+                    )
+                    .child(
+                        Button::new("refresh-changes")
+                            .small()
+                            .ghost()
+                            .label("Refresh")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_changes(window, cx);
+                            })),
+                    );
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(Diff::new(state).size_full().text_sm())
+            }
         };
         bar = bar
             .children(inspector.file.clone().map(|file| {
@@ -623,7 +672,7 @@ impl ThreadView {
                     IconName::Copy,
                     match inspector.content {
                         Content::Images(_) => "Copy image",
-                        Content::Output(..) => "Copy all",
+                        Content::Output(..) | Content::Changes(..) => "Copy all",
                     },
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.copy_inspector(cx))),
@@ -635,7 +684,7 @@ impl ThreadView {
         Some(Overlay {
             focus: inspector.focus.clone(),
             initial: match &inspector.content {
-                Content::Images(_) => inspector.focus.clone(),
+                Content::Images(_) | Content::Changes(..) => inspector.focus.clone(),
                 Content::Output(_, state) => state.focus_handle(cx),
             },
             body: body.child(bar).child(content),

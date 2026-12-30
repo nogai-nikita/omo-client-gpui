@@ -207,6 +207,7 @@ pub struct ThreadView {
     /// What a summary should keep.
     compact_input: Entity<TextareaState>,
     /// Holds the typed answer to the dialog named in `answering`.
+    _changes: Task<()>,
     answer_input: Entity<TextareaState>,
     /// The queued message that you change, as it was, and its new text.
     editing: Option<Queued>,
@@ -344,6 +345,7 @@ impl ThreadView {
             }),
             answer_input,
             editing: None,
+            _changes: Task::ready(()),
             queue_input,
             secret_input,
             answering: None,

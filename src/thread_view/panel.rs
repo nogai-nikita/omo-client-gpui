@@ -5,7 +5,7 @@ use gpui_kit::{
     component::{TitleBar, progress::Progress},
 };
 
-use super::*;
+use super::{inspector::Inspector, *};
 use crate::layout::{self, Layout, Side};
 
 /// Reserve space for window controls when no sidebar holds them.
@@ -129,6 +129,43 @@ impl ThreadView {
         });
     }
 
+    /// Opens everything that changed since the last commit, whoever changed it.
+    pub(super) fn show_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(config) = &self.session.config else {
+            return;
+        };
+        let folder = config.cwd.clone();
+        let reading = cx.background_spawn(async move {
+            let (text, left_out) = folder::changes(&folder)?;
+            let files = DiffFile::parse(&text).unwrap_or_default();
+            anyhow::Ok((files, Arc::<str>::from(text), left_out))
+        });
+        self.read_git(cx);
+        self._changes = cx.spawn_in(window, async move |this, cx| {
+            let read = reading.await;
+            // Fails only if the window closed meanwhile.
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.inspector = Some(match read {
+                    Ok((files, text, left_out)) if !files.is_empty() => {
+                        Inspector::changes(files, text, left_out, window, cx)
+                    }
+                    // Without files, git's own text says the most.
+                    read => {
+                        let text = match read {
+                            Ok((_, text, _)) if text.is_empty() => {
+                                "Nothing changed since the last commit.".into()
+                            }
+                            Ok((_, text, _)) => text.to_string(),
+                            Err(error) => format!("Vellkite can't show the changes. {error:#}"),
+                        };
+                        Inspector::output("Changes since the last commit".into(), text, window, cx)
+                    }
+                });
+                cx.notify();
+            });
+        });
+    }
+
     pub(super) fn render_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (background, border) = (theme.sidebar, theme.border);
@@ -177,9 +214,34 @@ impl ThreadView {
             let name = config.cwd.file_name()?;
             Some(name.to_string_lossy().into_owned())
         });
-        let git = self.git.as_ref().map(|git| match git.changed {
-            0 => format!("{} · clean", git.branch),
-            changed => format!("{} · {changed} changed", git.branch),
+        let git = self.git.as_ref().map(|git| {
+            let line = h_flex()
+                .gap_1()
+                .text_xs()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_color(cx.theme().muted_foreground)
+                .child(div().min_w_0().truncate().child(git.branch.clone()))
+                .child("·");
+            if git.changed == 0 {
+                return line.child("clean");
+            }
+            let (link, hover) = (cx.theme().link, cx.theme().link_hover);
+            line.child(
+                div()
+                    .id("show-changes")
+                    .flex_none()
+                    .tab_index(0)
+                    .role(Role::Button)
+                    .aria_label(format!("Show {} changed files", git.changed))
+                    .cursor_pointer()
+                    .occlude()
+                    .underline()
+                    .text_color(link)
+                    .hover(move |text| text.text_color(hover))
+                    .focus_visible(|text| text.bg(cx.theme().muted))
+                    .child(format!("{} changed", git.changed))
+                    .on_click(cx.listener(|this, _, window, cx| this.show_changes(window, cx))),
+            )
         });
         // On Windows, the window buttons take the end of this row.
         let (name_width, end) = if cfg!(windows) {
@@ -205,14 +267,7 @@ impl ThreadView {
                             .truncate()
                             .child(name.unwrap_or("Thread".into())),
                     )
-                    .children(git.map(|git| {
-                        div()
-                            .text_xs()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(cx.theme().muted_foreground)
-                            .truncate()
-                            .child(git)
-                    })),
+                    .children(git),
             )
             .child(
                 Button::new("hide-panel")
