@@ -187,6 +187,8 @@ pub struct Details {
     pub progress: bool,
     /// The id that the app which sent this message gave it.
     pub sent_id: Option<String>,
+    /// The id of the stored message.
+    pub entry: Option<String>,
 }
 
 #[derive(Default)]
@@ -214,6 +216,8 @@ pub struct Sent {
     pub images: Vec<Arc<Image>>,
     /// In milliseconds since 1970.
     pub at: i64,
+    /// The agent gets it only when it is done with everything else.
+    pub later: bool,
 }
 
 #[derive(Default)]
@@ -357,7 +361,10 @@ impl Transcript {
         }
         for entry in branch.into_iter().rev() {
             match entry["type"].as_str() {
-                Some("message") => thread.load(&entry["message"], stored_at(entry)),
+                Some("message") => {
+                    thread.load(&entry["message"], stored_at(entry));
+                    thread.identify(entry);
+                }
                 Some("custom_message")
                     if entry["customType"] == "model_switch"
                         && entry["details"]["reason"] == "fallback" =>
@@ -544,6 +551,57 @@ impl Transcript {
         }
     }
 
+    /// Notes which items show a message that was just stored.
+    fn identify(&mut self, entry: &Value) {
+        let Some(id) = entry["id"].as_str() else {
+            return;
+        };
+        let message = &entry["message"];
+        let mut shown = Vec::new();
+        match message["role"].as_str() {
+            Some("user") => {
+                let (sent, text) = (message["clientMessageId"].as_str(), text_of(message));
+                let matches = |ix: &usize| {
+                    let info = self.details.get(ix);
+                    let sent_as = info.and_then(|info| info.sent_id.as_deref());
+                    matches!(&self.items[*ix], Item::User { text: shown, .. }
+                        if info.is_none_or(|info| info.entry.is_none())
+                            && if sent.is_some() { sent_as == sent } else { *shown == text })
+                };
+                shown.extend((0..self.items.len()).rev().find(matches));
+            }
+            Some("assistant") => {
+                for (ix, item) in self.items.iter().enumerate().rev() {
+                    let info = self.details.get(&ix);
+                    if matches!(item, Item::User { .. })
+                        || info.is_some_and(|info| info.entry.is_some())
+                    {
+                        break;
+                    }
+                    if matches!(item, Item::Assistant(_)) {
+                        shown.push(ix);
+                    }
+                }
+            }
+            _ => {}
+        }
+        for ix in shown {
+            self.details.entry(ix).or_default().entry = Some(id.into());
+        }
+    }
+
+    /// The text of the stored reply that this item belongs to.
+    pub fn reply_text(&self, entry: &str) -> String {
+        let parts = self.items.iter().enumerate().filter_map(|(ix, item)| {
+            let shown = self.details.get(&ix)?.entry.as_deref() == Some(entry);
+            match item {
+                Item::Assistant(text) if shown => Some(text.as_str()),
+                _ => None,
+            }
+        });
+        parts.collect::<Vec<_>>().join("\n\n")
+    }
+
     pub fn push_compaction(&mut self, result: &Value) {
         let compaction = Compaction::new(result);
         self.unsized_compaction = true;
@@ -611,6 +669,10 @@ impl Transcript {
                 let reset = reset.with_timezone(&Local).format("%a %H:%M");
                 let model = model_name(&record["model"]);
                 self.push_notice(format!("The limit of {model} resets {reset}."), true);
+                None
+            }
+            "entry_appended" if record["entry"]["type"] == "message" => {
+                self.identify(&record["entry"]);
                 None
             }
             "message_update" => self.stream(&record["assistantMessageEvent"]),
@@ -983,6 +1045,7 @@ mod tests {
             text: "hi".into(),
             images: Vec::new(),
             at: 1,
+            later: false,
         });
         let echo = json!({"type": "message_start", "message":
             {"role": "user", "content": [{"type": "text", "text": "hi"}]}});
@@ -990,6 +1053,35 @@ mod tests {
         assert_eq!(thread.items(), [Item::user("hi")]);
         thread.apply(&echo);
         assert_eq!(thread.items().len(), 2);
+    }
+
+    #[test]
+    fn knows_the_stored_message_behind_each_item() {
+        let mut thread = Transcript::default();
+        for (id, text) in [("m1", "same"), ("m2", "same")] {
+            thread.push_sent(&Sent {
+                id: id.into(),
+                thread: None,
+                text: text.into(),
+                images: Vec::new(),
+                at: 1,
+                later: false,
+            });
+        }
+        let stored = |id: &str, role: &str, sent: Option<&str>| {
+            json!({"type": "entry_appended", "entry": {"type": "message", "id": id,
+                "message": {"role": role, "clientMessageId": sent, "content": "same"}}})
+        };
+        thread.apply(&stored("a", "user", Some("m1")));
+        thread.apply(&stored("b", "user", Some("m2")));
+        for text in ["One", "Two"] {
+            thread.apply(&end(json!([{"type": "text", "text": text}])));
+        }
+        thread.apply(&stored("c", "assistant", None));
+        let entry = |ix| thread.details(ix).and_then(|info| info.entry.as_deref());
+        assert_eq!([entry(0), entry(1)], [Some("a"), Some("b")]);
+        assert_eq!([entry(2), entry(3)], [Some("c"), Some("c")]);
+        assert_eq!(thread.reply_text("c"), "One\n\nTwo");
     }
 
     #[test]
@@ -1007,6 +1099,7 @@ mod tests {
                 text: text.into(),
                 images: Vec::new(),
                 at,
+                later: false,
             })
             .into();
         thread.retain_missing(&mut sent);
@@ -1028,6 +1121,7 @@ mod tests {
                 text: text.into(),
                 images: Vec::new(),
                 at: 9,
+                later: false,
             })
             .into();
         thread.retain_missing(&mut sent);

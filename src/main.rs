@@ -122,7 +122,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<EngineCon
     Ok(Some(EngineConfig {
         program: engine::default_program(),
         cwd,
-        source: fork.map_or(Source::New, Source::Fork),
+        source: fork.map_or(Source::New, |from| Source::Fork { from, before: None }),
         permission: None,
     }))
 }

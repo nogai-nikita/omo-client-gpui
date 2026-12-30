@@ -60,11 +60,13 @@ mod find;
 mod inspector;
 mod models;
 mod panel;
+mod rules;
 mod scroll;
 #[cfg(test)]
 mod scroll_tests;
 mod session;
 mod sign_ins;
+mod surfaces;
 mod turns;
 
 pub use panel::window_bar;
@@ -82,6 +84,13 @@ const REVEAL_INTERVAL: Duration = Duration::from_millis(30);
 /// While there is no connection.
 const UNCONFIRMED: &str = "The engine didn't confirm the last message. When you reconnect, Vellkite sends it again if the engine doesn't have it.";
 const UNCERTAIN: &str = "The engine didn't confirm the last message. Check whether the agent got it before you send it again.";
+
+/// Sends a message for when the agent is done.
+const LATER_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌘Enter"
+} else {
+    "Ctrl+Enter"
+};
 
 /// How many images a message or step shows before you open them.
 const MAX_THUMBNAILS: usize = 4;
@@ -126,6 +135,15 @@ impl ComposerLayout {
     }
 }
 
+/// A message of the thread that gets a new text. What follows it goes away.
+#[derive(Clone)]
+struct Revising {
+    /// The id of the stored message.
+    entry: String,
+    /// The agent wrote it.
+    reply: bool,
+}
+
 pub struct ThreadView {
     session: Session,
     title: String,
@@ -166,6 +184,10 @@ pub struct ThreadView {
     /// Hides what you type for the agent's tools.
     secret_input: Entity<InputState>,
     answering: Option<String>,
+    /// The message box holds a new text for a message of the thread.
+    revising: Option<Revising>,
+    /// The engine takes the thread back to an earlier message.
+    rewinding: Task<()>,
     show_todos: bool,
     show_subagents: bool,
     show_goal: bool,
@@ -239,8 +261,11 @@ impl ThreadView {
         });
         let input_events =
             cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
-                InputEvent::PressEnter { shift: false, .. } if !this.pick(window, cx) => {
-                    this.submit(window, cx);
+                InputEvent::PressEnter {
+                    shift: false,
+                    secondary,
+                } if !this.pick(window, cx) => {
+                    this.submit(*secondary, window, cx);
                 }
                 InputEvent::Change => {
                     this.picked = 0;
@@ -285,6 +310,8 @@ impl ThreadView {
             queue_input,
             secret_input,
             answering: None,
+            revising: None,
+            rewinding: Task::ready(()),
             show_todos: false,
             show_subagents: false,
             show_goal: false,
@@ -405,6 +432,7 @@ impl ThreadView {
             .request(json!({"type": "get_commands"}), Request::Commands);
         self.session.request_trust(false);
         self.session.request_accounts();
+        self.session.request_surfaces();
         self.load_subagents();
         self.read_git(cx);
         cx.notify();
@@ -781,10 +809,7 @@ impl ThreadView {
             self.diffs.retain(|ix, _| *ix < kept);
             self.open_groups.retain(|ix| *ix < kept);
             if kept == 0 {
-                self.rows = activity::rows(self.session.transcript.items(), &self.open_groups);
-                self.open_scroll(cx);
-                self.restore_uncertain(cx);
-                self.refresh_find(cx);
+                self.show_anew(cx);
             } else {
                 let changed = (kept..self.session.transcript.items().len()).collect();
                 self.sync_rows(None);
@@ -948,14 +973,24 @@ impl ThreadView {
     fn can_send(&self, cx: &App) -> bool {
         self.session.phase == Phase::Ready
             && self.reading_file.is_none()
+            && self.rewinding.is_ready()
+            && !(self.revising.is_some() && self.session.busy)
             && (!self.attachments.is_empty() || !self.input.read(cx).value().trim().is_empty())
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Sends what is in the message box. `later` lets a running agent finish first.
+    fn submit(&mut self, later: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_send(cx) {
             return;
         }
         let text = self.input.read(cx).value().trim().to_string();
+        if let Some(revising) = self.revising.take() {
+            self.input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            let images = std::mem::take(&mut self.attachments);
+            self.revise(revising, text, images, window, cx);
+            return;
+        }
         if self.session.busy && text.split_whitespace().next() == Some("/compact") {
             self.notice(
                 "You can compact the thread after the agent finishes.",
@@ -970,7 +1005,124 @@ impl ThreadView {
             return;
         }
         let images = std::mem::take(&mut self.attachments);
-        self.send(text, images, cx);
+        self.send_when(later, text, images, cx);
+    }
+
+    /// Takes the thread back to a message, and goes on from there with a new text. The
+    /// engine keeps the replaced messages in the thread's file.
+    fn revise(
+        &mut self,
+        revising: Revising,
+        text: String,
+        images: Vec<Arc<Image>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let command = if revising.reply {
+            json!({"type": "edit_assistant_message", "entryId": revising.entry, "text": text})
+        } else {
+            json!({"type": "navigate_tree", "entryId": revising.entry})
+        };
+        let changed = self.session.ask(command);
+        self.rewinding = cx.spawn_in(window, async move |this, cx| {
+            let answer = changed.recv().await.unwrap_or_default();
+            let moved = answer["success"] == true && answer["data"]["outcome"] != "cancelled";
+            // Fails only if the window closed meanwhile, here and below.
+            let history = if moved {
+                let read = json!({"type": "get_entries", "tail": 1000});
+                let Ok(history) = this.update(cx, |this, _| this.session.ask(read)) else {
+                    return;
+                };
+                history.recv().await.unwrap_or_default()
+            } else {
+                Value::Null
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if history["success"] != true {
+                    let answer = if moved { &history } else { &answer };
+                    let reason = answer["error"].as_str().unwrap_or("omo didn't answer");
+                    this.notice(format!("Could not change the message: {reason}"), true, cx);
+                    this.insert_prompt(&text, window, cx);
+                    this.attachments.extend(images);
+                    // The thread already ends before the message, so the text is a new one.
+                    this.revising = (!moved).then_some(revising);
+                    return;
+                }
+                this.rewind(&history["data"], cx);
+                if !revising.reply {
+                    this.send(text, images, cx);
+                }
+            });
+        });
+        cx.notify();
+    }
+
+    /// Shows the thread as it is after the engine went back to an earlier message.
+    fn rewind(&mut self, data: &Value, cx: &mut Context<Self>) {
+        let entries = data["entries"].as_array();
+        // Without a leaf, the thread has no messages anymore.
+        self.session.transcript = match (entries, data["leafId"].as_str()) {
+            (Some(entries), Some(leaf)) => Transcript::from_entries(entries, Some(leaf)),
+            _ => Transcript::default(),
+        };
+        self.markdown.clear();
+        self.reveals.clear();
+        self.expanded.clear();
+        self.diffs.clear();
+        self.open_groups.clear();
+        self.show_anew(cx);
+        self.session.request_stats();
+        cx.notify();
+    }
+
+    /// Lists the thread from scratch, after another one took its place.
+    fn show_anew(&mut self, cx: &mut Context<Self>) {
+        self.rows = activity::rows(self.session.transcript.items(), &self.open_groups);
+        self.open_scroll(cx);
+        self.restore_uncertain(cx);
+        self.refresh_find(cx);
+    }
+
+    fn stop_revising(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.revising = None;
+        self.attachments.clear();
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn render_revising(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let text = if self.revising.as_ref()?.reply {
+            "Your text replaces this reply and everything after it. The agent continues from it when you send a message."
+        } else {
+            "Your text replaces this message and everything after it. Files that the agent changed stay as they are."
+        };
+        let cancel = Button::new("stop-revising")
+            .ghost()
+            .small()
+            .label("Cancel")
+            .on_click(cx.listener(|this, _, window, cx| this.stop_revising(window, cx)));
+        Some(
+            h_flex()
+                .gap_2()
+                .px_1()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(div().min_w_0().flex_1().child(text))
+                .child(cancel),
+        )
+    }
+
+    /// Fills the message box of a thread that was just forked.
+    pub fn prefill(
+        &mut self,
+        text: &str,
+        images: Vec<Arc<Image>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_prompt(text, window, cx);
+        self.attachments = images;
     }
 
     /// Runs a command that the engine leaves to its clients. False if it's none.
@@ -981,6 +1133,11 @@ impl ThreadView {
             "/model" => self.open_models(window, cx),
             "/thinking" => self.open_thinking(window, cx),
             "/trust" => self.session.request_trust(true),
+            // With more words, omo itself can do something.
+            "/mcp" if rest.trim().is_empty() => {
+                let view = cx.entity();
+                window.defer(cx, move |window, cx| surfaces::open(view, window, cx));
+            }
             "/login" => {
                 let view = cx.entity();
                 window.defer(cx, move |window, cx| sign_ins::open(view, window, cx));
@@ -997,6 +1154,27 @@ impl ThreadView {
         });
     }
 
+    /// Sends your last message again in its place. After a canceled retry, the engine has
+    /// no reply that it could continue.
+    fn repeat_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.session.transcript.items().iter().enumerate().rev();
+        let last = items.filter_map(|(ix, item)| match item {
+            Item::User { text, images } => Some((ix, text.clone(), images.clone())),
+            _ => None,
+        });
+        let Some((ix, text, images)) = last.take(1).next() else {
+            return;
+        };
+        let info = self.session.transcript.details(ix);
+        if let Some(entry) = info.and_then(|info| info.entry.clone()) {
+            let revising = Revising {
+                entry,
+                reply: false,
+            };
+            self.revise(revising, text, images, window, cx);
+        }
+    }
+
     /// Continues after a failed reply, without another message.
     fn retry(&mut self, cx: &mut Context<Self>) {
         self.session
@@ -1006,7 +1184,7 @@ impl ThreadView {
 
     /// What Escape does if no menu or list is open.
     pub fn escape(&mut self, cx: &mut Context<Self>) {
-        if self.editing.take().is_some() {
+        if self.editing.take().is_some() || self.revising.take().is_some() {
             cx.notify();
         } else if self.peeking {
             self.peeking = false;
@@ -1116,6 +1294,16 @@ impl ThreadView {
     }
 
     fn send(&mut self, text: String, images: Vec<Arc<Image>>, cx: &mut Context<Self>) {
+        self.send_when(false, text, images, cx);
+    }
+
+    fn send_when(
+        &mut self,
+        later: bool,
+        text: String,
+        images: Vec<Arc<Image>>,
+        cx: &mut Context<Self>,
+    ) {
         self.drop_proposal();
         if !self.session.busy {
             self.scroll.follow();
@@ -1128,6 +1316,7 @@ impl ThreadView {
             text,
             images,
             at: chrono::Utc::now().timestamp_millis(),
+            later,
         };
         // The agent gets it later, so until then it's in the queue.
         if !self.session.busy {
@@ -1351,6 +1540,14 @@ impl ThreadView {
         }
         self.session.request(command, Request::Compact);
         self.session.compacting = true;
+        cx.notify();
+    }
+
+    fn cancel_compaction(&mut self, cx: &mut Context<Self>) {
+        self.session.request(
+            json!({"type": "abort_compaction"}),
+            Request::CancelCompaction,
+        );
         cx.notify();
     }
 
@@ -1598,7 +1795,7 @@ impl ThreadView {
             |this| &mut this.approval_menu,
             Some(back),
             move |menu, _, _| {
-                APPROVAL_MODES.iter().fold(menu, |menu, mode| {
+                let menu = APPROVAL_MODES.iter().fold(menu, |menu, mode| {
                     let view = view.clone();
                     let (label, meaning) = approval(Some(mode));
                     let item = PopupMenuItem::new(format!("{label}: {meaning}"))
@@ -1607,7 +1804,13 @@ impl ThreadView {
                             view.update(cx, |view, cx| view.set_approval(mode, cx));
                         });
                     menu.item(item)
-                })
+                });
+                let view = view.clone();
+                let rules = PopupMenuItem::new("Always allowed in this project…");
+                menu.separator().item(rules.on_click(move |_, window, cx| {
+                    let view = view.clone();
+                    window.defer(cx, move |window, cx| rules::open(view, window, cx));
+                }))
             },
             window,
             cx,
@@ -1727,11 +1930,14 @@ impl ThreadView {
     /// The messages that the agent gets later. You can still change or remove them.
     fn render_queue(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let queue = &self.session.queue;
-        let title = if self.session.busy {
-            "Queued. The agent gets this after its current step."
-        } else {
+        let title = if !self.session.busy {
             "Queued. The agent gets this when it continues."
+        } else if queue.iter().all(|message| message.later) {
+            "Queued. The agent gets this when it's done."
+        } else {
+            "Queued. The agent gets this after its current step."
         };
+        let mixed = queue.iter().any(|message| !message.later);
         let editing = self.editing.as_ref().map(|message| &message.id);
         let rows = queue.iter().enumerate().map(|(ix, message)| {
             if editing == Some(&message.id) {
@@ -1782,6 +1988,13 @@ impl ThreadView {
                     .gap_1()
                     .items_start()
                     .child(text.child(message.text.clone()))
+                    .children((mixed && message.later).then(|| {
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("When it's done")
+                    }))
                     .child(edit)
                     .child(remove),
             )
@@ -2610,12 +2823,19 @@ impl Render for ThreadView {
         }
         self.prepare_pictures(self.attachments.clone(), cx);
         self.prepare_queue_pictures(cx);
+        if std::mem::take(&mut self.session.repeats) {
+            cx.defer_in(window, |this, window, cx| this.repeat_last(window, cx));
+        }
         if !self.session.returned.is_empty() {
             cx.defer_in(window, |this, window, cx| this.take_back(window, cx));
         }
         let view = cx.entity();
         let can_send = self.can_send(cx);
-        let send_label = if self.session.busy { "Steer" } else { "Send" };
+        let send_label = match (&self.revising, self.session.busy) {
+            (Some(_), _) => "Replace",
+            (None, true) => "Steer",
+            (None, false) => "Send",
+        };
         let status = match (self.session.compacting, self.session.busy) {
             (true, _) => "Compacting…",
             (_, true) => "Working…",
@@ -2725,14 +2945,26 @@ impl Render for ThreadView {
                     .children(self.render_paused(cx))
                     .children(self.render_queue(cx))
                     .children(self.session.retry.clone().map(|text| {
-                        div()
+                        let cancel = Button::new("cancel-retry")
+                            .ghost()
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.session
+                                    .request(json!({"type": "abort_retry"}), Request::CancelRetry);
+                                cx.notify();
+                            }));
+                        h_flex()
                             .id("retry-wait")
+                            .gap_2()
                             .px_1()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child(text)
+                            .child(div().min_w_0().flex_1().child(text))
+                            .child(cancel)
                             .test_support()
                     }))
+                    .children(self.render_revising(cx))
                     .children(
                         self.session
                             .dialogs
@@ -2880,6 +3112,17 @@ impl Render for ThreadView {
                                             )
                                             .when(!compact || self.session.compacting, |row| {
                                                 row.child(status)
+                                            })
+                                            .when(self.session.compacting, |row| {
+                                                row.child(
+                                                    Button::new("cancel-compaction")
+                                                        .ghost()
+                                                        .small()
+                                                        .label("Cancel")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.cancel_compaction(cx)
+                                                        })),
+                                                )
                                             }),
                                     )
                                     .child(
@@ -2917,6 +3160,18 @@ impl Render for ThreadView {
                                                         },
                                                     )),
                                             )
+                                            .children((self.session.busy && can_send).then(|| {
+                                                Button::new("send-later")
+                                                    .ghost()
+                                                    .when(compact, |button| button.small())
+                                                    .label("Later")
+                                                    .tooltip(format!(
+                                                        "Send when the agent is done ({LATER_KEYS})"
+                                                    ))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.submit(true, window, cx)
+                                                    }))
+                                            }))
                                             .children((!self.session.busy || can_send).then(
                                                 || {
                                                     Button::new("send")
@@ -2936,7 +3191,7 @@ impl Render for ThreadView {
                                                         .disabled(!can_send)
                                                         .on_click(cx.listener(
                                                             |this, _, window, cx| {
-                                                                this.submit(window, cx)
+                                                                this.submit(false, window, cx)
                                                             },
                                                         ))
                                                 },
@@ -2998,7 +3253,7 @@ mod tests {
                 for path in &paths {
                     view.queue_files([Ok(Attachment::File(path.clone()))], window, cx);
                 }
-                view.submit(window, cx);
+                view.submit(false, window, cx);
                 assert_eq!(view.input.read(cx).value(), "draft");
                 assert!(view.reading_file.is_some());
             });
@@ -3621,6 +3876,7 @@ mod tests {
             "get_project_trust",
             "get_provider_accounts",
             "get_provider_accounts",
+            "get_loaded_surfaces",
         ] {
             assert_eq!(next()["type"], kind);
         }
@@ -3670,6 +3926,9 @@ mod tests {
         act(&|window, _| assert_eq!(window.find("send").label(), Some("Steer")));
         act(&|window, cx| window.click("send", cx));
         assert_eq!(next()["streamingBehavior"], "steer");
+        act(&|window, cx| window.input("after that", cx));
+        act(&|window, cx| window.click("send-later", cx));
+        assert_eq!(next()["streamingBehavior"], "followUp");
         act(&|window, cx| window.click("stop", cx));
         let stop = next();
         assert_eq!(

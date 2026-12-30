@@ -33,7 +33,12 @@ pub enum Updates {
 pub enum Source {
     New,
     /// A session to copy history from. The engine only reads the source.
-    Fork(String),
+    Fork {
+        /// Its id or file.
+        from: String,
+        /// The id of your message that the copy ends before. None copies everything.
+        before: Option<String>,
+    },
     /// An existing thread to continue in place.
     Session {
         file: PathBuf,

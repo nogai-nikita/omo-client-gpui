@@ -5,7 +5,7 @@ use std::path::Path;
 
 use chrono::{DateTime, Local, TimeDelta};
 
-use super::*;
+use super::{surfaces::Surfaces, *};
 
 /// What a pending command asked for, so its response can be handled.
 pub(super) enum Request {
@@ -38,6 +38,9 @@ pub(super) enum Request {
     SignIn,
     CancelSignIn,
     StopJob,
+    CancelRetry,
+    CancelCompaction,
+    Surfaces,
     Subagents,
     StopSubagent(String),
     Providers,
@@ -112,6 +115,13 @@ pub(super) struct Trust {
 }
 
 pub enum ThreadEvent {
+    /// Copy the thread up to this message, and continue there.
+    Fork {
+        /// The id of the stored message.
+        before: String,
+        text: String,
+        images: Vec<Arc<Image>>,
+    },
     /// The stored thread changed, for example its title.
     Changed,
     /// The thread with this session id got a message.
@@ -188,6 +198,7 @@ pub(super) struct Session {
     /// A sign-in page to open.
     pub(super) page: Option<String>,
     pub(super) commands: Vec<Entry>,
+    pub(super) surfaces: Surfaces,
     /// Asks whether you trust the project.
     pub(super) trust: Option<Trust>,
     /// The model, or what the engine is doing.
@@ -198,6 +209,8 @@ pub(super) struct Session {
     pub(super) paused: Option<u64>,
     /// When the engine repeats a failed request, while it waits for that.
     pub(super) retry: Option<String>,
+    /// Your last message must be sent again in its place.
+    pub(super) repeats: bool,
     /// The engine failed to store the latest message.
     pub(super) unsaved: bool,
     /// What the engine repaired in the stored thread, until the history is here.
@@ -255,12 +268,14 @@ impl Session {
             signing_in: None,
             page: None,
             commands: Vec::new(),
+            surfaces: Surfaces::default(),
             trust: None,
             label: "Starting…".into(),
             phase: Phase::Opening,
             busy: false,
             paused: None,
             retry: None,
+            repeats: false,
             unsaved: false,
             recovered: None,
             closed: false,
@@ -413,6 +428,10 @@ impl Session {
         self.request(command, Request::ThinkingLevels);
     }
 
+    pub(super) fn request_surfaces(&mut self) {
+        self.request(json!({"type": "get_loaded_surfaces"}), Request::Surfaces);
+    }
+
     pub(super) fn request_stats(&mut self) {
         self.request(json!({"type": "get_session_stats"}), Request::Stats);
     }
@@ -457,7 +476,8 @@ impl Session {
         let mut command =
             json!({"type": "prompt", "message": sent.text, "clientMessageId": sent.id});
         if steer {
-            command["streamingBehavior"] = json!("steer");
+            let behavior = if sent.later { "followUp" } else { "steer" };
+            command["streamingBehavior"] = json!(behavior);
         }
         if !sent.images.is_empty() {
             let images = sent.images.iter();
@@ -678,6 +698,7 @@ impl Session {
                 self.events.push(ThreadEvent::Changed);
             }
             "commands_changed" => self.commands = picker::entries(&record["commands"]),
+            "loaded_surfaces_changed" => self.request_surfaces(),
             "auth_accounts_changed" => self.request_accounts(),
             "auth_login_url" | "device_code" | "auth_login_progress" | "auth_login_end" => {
                 self.follow_sign_in(record);
@@ -789,7 +810,18 @@ impl Session {
                 Request::Limits => "Could not read the subscription limits",
                 Request::Compact => {
                     self.compacting = false;
+                    if record["error"] == "Compaction cancelled" {
+                        self.transcript.push_notice("Canceled compacting.", false);
+                        return;
+                    }
                     "Could not compact"
+                }
+                Request::Surfaces => "Could not list the extensions and MCP servers",
+                Request::CancelRetry => "Could not cancel the retry",
+                Request::CancelCompaction => "Could not cancel compacting",
+                Request::Retry if record["errorCode"] == "leaf_not_assistant" => {
+                    self.repeats = true;
+                    return;
                 }
                 Request::Retry => "Could not retry",
                 Request::Command => "The engine refused the command",
@@ -848,7 +880,10 @@ impl Session {
                 self.paused = data["pausedNoticeCount"]
                     .as_u64()
                     .filter(|_| data["paused"] == true);
-                self.show_retry(&data["retryWait"]);
+                // The engine still names the last wait after someone canceled it.
+                if self.busy {
+                    self.show_retry(&data["retryWait"]);
+                }
                 self.compacting = data["isCompacting"] == true;
                 self.auto_compaction = data["autoCompactionEnabled"] != false;
                 self.show_model(&data["model"]);
@@ -998,7 +1033,9 @@ impl Session {
             }
             Request::Delivery(sent) => self.receive_delivery(sent, record),
             Request::History | Request::Abort | Request::Resume | Request::SetModel => {}
-            Request::Compact | Request::Retry => {}
+            Request::Compact | Request::Retry | Request::CancelCompaction => {}
+            Request::CancelRetry => self.retry = None,
+            Request::Surfaces => self.surfaces = Surfaces::new(data),
             Request::Unload => self.kept = true,
         }
     }
@@ -1279,6 +1316,8 @@ pub(super) struct Queued {
     pub(super) text: SharedString,
     /// Tells whether another app changed it meanwhile.
     pub(super) revision: Option<u64>,
+    /// The agent gets it only when it is done with everything else.
+    pub(super) later: bool,
 }
 
 fn is_unknown(refusal: &Value) -> bool {
@@ -1294,6 +1333,7 @@ fn queued(ordered: &Value) -> Vec<Queued> {
             sent_id: message["clientMessageId"].as_str().map(str::to_string),
             text: message["text"].as_str()?.to_string().into(),
             revision: message["revision"].as_u64(),
+            later: message["mode"] == "followUp",
         })
     });
     messages.collect()
@@ -1568,6 +1608,7 @@ mod tests {
             text: "hi".into(),
             images: Vec::new(),
             at: 1,
+            later: false,
         };
         session.request(json!({"type": "prompt"}), Request::Prompt(sent));
         session.request(json!({"type": "compact"}), Request::Compact);
@@ -1602,6 +1643,7 @@ mod tests {
                 text: id.into(),
                 images: Vec::new(),
                 at: 1,
+                later: false,
             };
             before.deliver(sent, false);
         }
@@ -1653,6 +1695,7 @@ mod tests {
                 text: id.into(),
                 images: Vec::new(),
                 at: 1,
+                later: false,
             })
             .into();
         session.check_uncertain();

@@ -2,7 +2,7 @@
 
 This file lists what the omo engine offers over RPC, how much of it Vellkite supports, and what is planned. Use it to spot new engine features, measure support, and decide when Vellkite is ready for v1.
 
-Last reviewed: 2026-12-29, against omo 5.1.202 (engine 2026.12.29-2). The support levels come from reading the code and the engine's `rpc.md`, not from testing each feature in the app.
+Last reviewed: 2026-12-30, against omo 5.1.203 (engine 2026.12.29-3). The support levels come from reading the code and the engine's `rpc.md`, not from testing each feature in the app.
 
 ## Summary
 
@@ -10,10 +10,10 @@ Last reviewed: 2026-12-29, against omo 5.1.202 (engine 2026.12.29-2). The suppor
 | --- | --- | --- | --- | --- |
 | Must | 9 | 0 | 0 | 9 |
 | Should | 11 | 0 | 0 | 11 |
-| Can | 0 | 2 | 5 | 7 |
-| Nice to have | 0 | 0 | 8 | 8 |
+| Can | 6 | 0 | 0 | 6 |
+| Nice to have | 0 | 0 | 7 | 7 |
 
-Vellkite sends 46 of the engine's 147 commands. Don't treat that as a score: many of the others are in [Shouldn't support](#shouldnt-support).
+Vellkite sends 53 of the engine's 147 commands. Don't treat that as a score: many of the others are in [Shouldn't support](#shouldnt-support).
 
 **Categories**
 
@@ -50,6 +50,7 @@ Vellkite was ready for v1 when both of these were true.
 | 6 (done) | Show, edit, and remove queued messages | Queued messages | No |
 | 7 (done) | Follow threads with `subscribe_sessions`, and store titles and **Done** in the engine | Live thread status, Titles and **Done** | No |
 | 8 (done) | Close the gaps in the **Should** features: output of subagents and code, accounts and API keys, unconfirmed messages after quitting, images in the queue, archiving, and notifications for more threads | Safe resend, Queued messages, Live thread status, Titles, **Done**, and archive, Background work, Subagents, Goals, Accounts | No |
+| 9 (done) | Build the **Can** features: fork, edit in place, send later, "Always allow" rules, cancel retries and compaction, and extensions and MCP servers | All **Can** features | No |
 
 ## Must support
 
@@ -85,13 +86,12 @@ Vellkite was ready for v1 when both of these were true.
 
 | Feature | Support | Engine names | Gaps |
 | --- | --- | --- | --- |
-| Fork a thread | Partial | `fork`, `clone`, `get_fork_messages` | Only whole threads, and only from the command line (`--fork`). |
-| Edit a message in place | Partial | `edit_user_message`, `edit_assistant_message` | An edited message is sent as a new one. |
-| Send after the current turn | None | `follow_up` | |
-| Review "Always allow" rules | None | `list_remembered_permissions`, `remove_remembered_permission` | |
-| Control retries and cancel compaction | None | `abort_retry`, `set_auto_retry`, `abort_compaction` | |
-| Show loaded extensions and MCP servers | None | `get_loaded_surfaces`, `loaded_surfaces_changed` | |
-| Load images on demand | None | `get_media` | Uses `media_placeholders`. Measure threads with many images first. |
+| Fork a thread | Full | `fork`, `clone`, `get_fork_messages` | Uses `forkFrom` of `open_session` instead, because these commands would replace the open thread. |
+| Edit a message in place | Full | `edit_user_message`, `edit_assistant_message` | Your messages use `navigate_tree` and `prompt`, because no turn can start after `edit_user_message`. You can't go back to the replaced messages in Vellkite. In the terminal, use `/tree`. |
+| Send after the current turn | Full | `follow_up` | Uses `prompt` with `streamingBehavior`. |
+| Review "Always allow" rules | Full | `list_remembered_permissions`, `remove_remembered_permission` | Shows the rules of the thread's folder. |
+| Control retries and cancel compaction | Full | `abort_retry`, `set_auto_retry`, `abort_compaction` | `rpc.md` doesn't describe `abort_compaction`. Vellkite has no switch for automatic retries: `set_auto_retry` changes the settings of all of omo, and the engine doesn't report the current value. |
+| Show loaded extensions and MCP servers | Full | `get_loaded_surfaces`, `loaded_surfaces_changed` | You can't add or change servers. |
 
 ## Nice to have
 
@@ -101,7 +101,6 @@ Vellkite was ready for v1 when both of these were true.
 | Branch view | None | `get_tree`, `navigate_tree`, `set_label`, `abort_branch_summary` | |
 | Export a thread | None | `export_html`, `export_jsonl` | |
 | "Waiting for the provider" status | None | `provider_wait` | |
-| Output of running eval cells | None | `eval_cells.peek` | |
 | Job progress widgets and inline HTML pages | None | None: uses `job_widget_state` and `inline_html` | |
 | Open file paths from messages | None | `resolve_path` | |
 | Warm the prompt cache while you type | None | `record_user_activity` | |
@@ -114,6 +113,7 @@ Vellkite was ready for v1 when both of these were true.
 | Engine internals | `pause_for_run`, `cancel_for_run`, `resume_for_run`, `request_self_settle`, `hold_input`, `withdraw_held_input`, `warm`, `park_session`, `claim_session`, `set_session_context`, `list_session_spawns`, `memory_report`, `reload`, `check_reload_veto`, `drain_if_idle`, `get_recovery_page`, `release_recovery`, `cancel_attempt`, `reset_stream`, `release_tool_barrier`, `tool_barrier_waiting`, `tool_barrier_expired`, `append_session_entry`, `append_user_message`, `send_custom_message`, `set_retry_fallback`, `host_stalled`, `host_memory_pressure`, `host_trimmed` | For omo's own processes and for programs that control sessions. |
 | Covered another way | `steer`, `new_session`, `switch_session`, `import_jsonl`, `attach_session`, `reclaim_session`, `release_attachment`, `detach_connection`, `close_session`, `retire_session`, `find_session`, `get_messages`, `get_snapshot`, `get_last_assistant_text`, `cycle_model`, `cycle_thinking_level`, `get_model_thinking_level`, `agent_end`, `turn_start`, `command_invocation`, `skill_invocation` | The commands and events that Vellkite uses already do this. |
 | Editors for settings, skills, and MCP servers | `get_project_settings`, `set_project_setting`, `read_project_file`, `write_project_file`, `get_project_mcp_servers`, `set_project_mcp_servers`, `read_project_skill_file`, `write_project_skill_file`, `read_user_skill_file`, `write_user_skill_file`, `set_favorite_models`, `set_scoped_models`, `set_steering_mode`, `set_follow_up_mode` | A code editor or omo itself does this better. |
+| Images on demand | `get_media` | `media_placeholders` would save at most 0.35 seconds in the background when an 87 MB thread with 90 images opens. omo already limits the history that it sends to about 8 MB, and Vellkite shows the end of the thread from its file first. |
 | Direct shell and realtime audio | `bash`, `abort_bash`, `record_bash_result`, `cleanup_bash_output`, `bash_execution_update`, `realtime` | Vellkite supervises an agent. It isn't a terminal, and shared hosts refuse realtime audio. |
 | Features of omo's own apps | `read_extension_state`, `set_telemetry_consent` | For example onboarding, feedback, telemetry, and browser control. |
 
@@ -135,13 +135,13 @@ The first line is always the engine version. If it's missing, the engine didn't 
 The engine doesn't list its events. To find new ones, set `DOCS` to the `docs` folder of the new version and run this command:
 
 ```sh
-DOCS=~/.omo/binary-runtime/5.1.202/docs
+DOCS=~/.omo/binary-runtime/5.1.203/docs
 sed -n '/^### Event Types/,/^### session_closed/p' "$DOCS/rpc.md" |
   grep -oE '^\| `[a-z_]+`' | tr -d '|` ' | sort -u |
   while read -r name; do grep -qF "\`$name\`" FEATURES.md || echo "$name"; done
 ```
 
-These checks don't find new options of known commands, new events of extensions, or removed features. They also miss capabilities that only a shared host reports, such as `socket_auth`: 9 of the 116 in omo 5.1.202. For those, read `CHANGELOG.md` next to the `docs` folder.
+These checks don't find new options of known commands, new events of extensions, or removed features. They also miss capabilities that only a shared host reports, such as `socket_auth`: 9 of the 116 in omo 5.1.203. For those, read `CHANGELOG.md` next to the `docs` folder.
 
 ### Record a change
 
@@ -151,7 +151,7 @@ These checks don't find new options of known commands, new events of extensions,
 
 ### Known capabilities
 
-The capabilities that omo 5.1.202 reports. They tell a client what the engine can do, and most belong to a feature above.
+The capabilities that omo 5.1.203 reports. They tell a client what the engine can do, and most belong to a feature above.
 
 <details>
 <summary>116 capabilities</summary>

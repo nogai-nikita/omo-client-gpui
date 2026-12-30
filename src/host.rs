@@ -131,7 +131,7 @@ fn open_own(dir: &Path, own: &Path, config: &EngineConfig) -> Result<Connection>
     let mut open = json!({"cwd": config.cwd, "kind": "interactive"});
     match &config.source {
         Source::New => {}
-        Source::Fork(source) => open["forkFrom"] = json!(source),
+        Source::Fork { from, .. } => open["forkFrom"] = json!(from),
         Source::Session { file, .. } => open["sessionPath"] = json!(file),
     }
     if let Some(permission) = config.permission {
@@ -146,7 +146,35 @@ fn open_own(dir: &Path, own: &Path, config: &EngineConfig) -> Result<Connection>
         }
     };
     connection.own = true;
-    open_session(connection, open)
+    let mut connection = open_session(connection, open)?;
+    if let Source::Fork { before, .. } = &config.source {
+        prepare_copy(&mut connection, before.as_deref())?;
+    }
+    Ok(connection)
+}
+
+/// Gives a copied thread its own title, and takes it back to before a message.
+fn prepare_copy(connection: &mut Connection, before: Option<&str>) -> Result<()> {
+    connection
+        .writer
+        .set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    let session = connection.session.clone();
+    let mut ask = |mut command: Value| {
+        command["sessionId"] = json!(session);
+        call(&mut connection.reader, &mut connection.writer, command)
+    };
+    if let Some(message) = before {
+        ask(json!({"type": "navigate_tree", "entryId": message}))
+            .context("could not go back to that message")?;
+    }
+    let state = ask(json!({"type": "get_state"}))?;
+    // Without a title, the list shows the first message.
+    if let Some(title) = state["sessionName"].as_str() {
+        let title = format!("Copy of {}", title.trim_start_matches("Copy of "));
+        ask(json!({"type": "set_session_name", "name": title}))?;
+    }
+    connection.writer.set_read_timeout(None)?;
+    Ok(())
 }
 
 /// Joins the engine that has the thread open. None if no running engine has.

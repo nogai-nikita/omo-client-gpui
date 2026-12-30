@@ -156,7 +156,8 @@ impl ThreadView {
                     .children(self.render_goal(cx))
                     .children(self.render_todos(cx))
                     .children(self.render_subagents(cx))
-                    .children(self.render_jobs(cx)),
+                    .children(self.render_jobs(cx))
+                    .children(self.render_servers(cx)),
             )
             .child(
                 part()
@@ -634,6 +635,35 @@ impl ThreadView {
                 .into_any_element()
         });
         Some(section("In the background", all, cx).child(rows))
+    }
+
+    /// The MCP servers that need your attention.
+    fn render_servers(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let servers = self.session.surfaces.servers.iter();
+        let failed: Vec<_> = servers.filter(|server| server.failed).collect();
+        if failed.is_empty() {
+            return None;
+        }
+        let danger = cx.theme().danger;
+        let rows = failed.into_iter().map(|server| {
+            let details = div()
+                .text_xs()
+                .text_color(danger)
+                .line_clamp(3)
+                .text_ellipsis();
+            entry(server.name.clone(), details.child(server.state.clone()))
+        });
+        let rows = v_flex().gap_2().children(rows);
+        let all = Button::new("show-servers")
+            .ghost()
+            .small()
+            .label("Show all")
+            .on_click(cx.listener(|_, _, window, cx| {
+                let view = cx.entity();
+                window.defer(cx, move |window, cx| surfaces::open(view, window, cx));
+            }))
+            .into_any_element();
+        Some(section("MCP servers", Some(all), cx).child(rows))
     }
 
     fn output_button(

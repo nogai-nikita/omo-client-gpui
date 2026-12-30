@@ -88,6 +88,13 @@ impl ThreadView {
         if send {
             self.send(text.clone(), images.clone(), cx);
         } else {
+            let info = self.session.transcript.details(ix);
+            self.revising = info
+                .and_then(|info| info.entry.clone())
+                .map(|entry| Revising {
+                    entry,
+                    reply: false,
+                });
             self.attachments = images.clone();
             self.input
                 .update(cx, |input, cx| input.insert(text.clone(), window, cx));
@@ -96,13 +103,46 @@ impl ThreadView {
         }
     }
 
+    /// Puts a reply of the agent in the message box, to replace it.
+    fn edit_reply(&mut self, entry: String, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.session.transcript.reply_text(&entry);
+        self.revising = Some(Revising { entry, reply: true });
+        self.input
+            .update(cx, |input, cx| input.insert(text, window, cx));
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    fn has_text(&self, cx: &App) -> bool {
+        !self.input.read(cx).value().is_empty()
+            || !self.attachments.is_empty()
+            || self.reading_file.is_some()
+    }
+
     pub(super) fn user_message(&self, ix: usize, keyboard: bool, cx: &Context<Self>) -> Div {
         let Item::User { text, images } = &self.session.transcript.items()[ix] else {
             unreachable!()
         };
-        let draft = !self.input.read(cx).value().is_empty()
-            || !self.attachments.is_empty()
-            || self.reading_file.is_some();
+        let draft = self.has_text(cx);
+        let info = self.session.transcript.details(ix);
+        let fork = info.and_then(|info| info.entry.clone()).map(|before| {
+            Button::new(("fork", ix))
+                .ghost()
+                .xsmall()
+                .label("Fork")
+                .tooltip("Try another message in a copy of the thread")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Item::User { text, images } = &this.session.transcript.items()[ix] {
+                        let (text, images) = (text.clone(), images.clone());
+                        let before = before.clone();
+                        cx.emit(ThreadEvent::Fork {
+                            before,
+                            text,
+                            images,
+                        });
+                    }
+                }))
+        });
         let disabled = draft || self.session.phase != Phase::Ready;
         let time = timestamp(self.session.transcript.details(ix).and_then(|info| info.at));
         let actions = h_flex()
@@ -123,13 +163,13 @@ impl ThreadView {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Pencil)
-                    .accessibility_label("Edit as new message")
+                    .accessibility_label("Edit the message")
                     .tooltip(if draft {
                         "Clear your draft before editing"
                     } else {
-                        "Edit as new message"
+                        "Edit, and continue from here"
                     })
-                    .disabled(disabled)
+                    .disabled(disabled || self.session.busy)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.reuse_message(ix, false, window, cx)
                     })),
@@ -144,7 +184,8 @@ impl ThreadView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.reuse_message(ix, true, window, cx)
                     })),
-            );
+            )
+            .children(fork);
         v_flex()
             .group("user-message")
             .pt_3()
@@ -171,21 +212,45 @@ impl ThreadView {
         let details = usage::turn_line(stats);
         let duration = details.split('·').next().unwrap_or_default().trim();
         let label = format!("{duration}  ·  {} tokens out", stats.output);
+        let mut before = (0..ix).rev();
+        let reply = before.find(|ix| {
+            let item = &self.session.transcript.items()[*ix];
+            matches!(item, Item::Assistant(_) | Item::User { .. })
+        });
+        let reply = reply
+            .filter(|ix| matches!(self.session.transcript.items()[*ix], Item::Assistant(_)))
+            .and_then(|ix| self.session.transcript.details(ix)?.entry.clone());
+        let blocked = self.session.busy || self.session.phase != Phase::Ready || self.has_text(cx);
+        let edit = reply.map(|entry| {
+            Button::new(("edit-reply", ix))
+                .ghost()
+                .xsmall()
+                .label("Edit reply")
+                .tooltip("Replace what the agent said, and continue from there")
+                .disabled(blocked)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.edit_reply(entry.clone(), window, cx);
+                }))
+        });
+        let usage = Button::new(("usage", ix))
+            .ghost()
+            .xsmall()
+            .icon(if expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .label(label)
+            .tooltip("Token usage and generation speed")
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)));
+        let edit = div()
+            .invisible()
+            .group_hover("turn-stats", |style| style.visible())
+            .children(edit);
         v_flex()
+            .group("turn-stats")
             .items_start()
-            .child(
-                Button::new(("usage", ix))
-                    .ghost()
-                    .xsmall()
-                    .icon(if expanded {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .label(label)
-                    .tooltip("Token usage and generation speed")
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx))),
-            )
+            .child(h_flex().gap_1().child(usage).child(edit))
             .children(expanded.then(|| {
                 div()
                     .pl_2()
@@ -198,7 +263,131 @@ impl ThreadView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{TestAppContext, base::Root};
+    use gpui_kit::{TestAppContext, base::Root, test::TestWindowExt as _};
+
+    fn entry(id: &str, parent: Option<&str>, role: &str, text: &str) -> Value {
+        json!({"type": "message", "id": id, "parentId": parent, "message": {"role": role,
+            "content": [{"type": "text", "text": text}], "stopReason": "stop"}})
+    }
+
+    #[gpui_kit::test]
+    fn an_edited_message_replaces_what_follows_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (engine, sent) = Engine::recording();
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let thread = cx.new(|cx| ThreadView::new(window, cx));
+            view = Some(thread.clone());
+            Root::new(thread, window, cx)
+        });
+        let view = view.unwrap();
+        let next = || -> Value { serde_json::from_str(&sent.try_recv().unwrap()).unwrap() };
+        let edit = |text: &str, cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.reuse_message(2, false, window, cx);
+                    assert_eq!(this.input.read(cx).value(), "two");
+                    this.input
+                        .update(cx, |input, cx| input.set_value(text, window, cx));
+                    this.submit(false, window, cx);
+                    assert!(!this.can_send(cx));
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let answer = |request: &Value, mut answer: Value, cx: &mut TestAppContext| {
+            answer["type"] = json!("response");
+            answer["id"] = request["id"].clone();
+            view.update(cx, |view, cx| {
+                view.receive(vec![EngineEvent::Record(answer)], cx);
+            });
+            cx.run_until_parked();
+        };
+        let stored = [
+            entry("a", None, "user", "one"),
+            entry("b", Some("a"), "assistant", "first"),
+            entry("c", Some("b"), "user", "two"),
+            entry("d", Some("c"), "assistant", "second"),
+        ];
+        view.update(cx, |this, cx| {
+            this.session.phase = Phase::Ready;
+            this.session.engine = Some(engine);
+            this.show(Transcript::from_entries(&stored, None), cx);
+        });
+
+        edit("other", cx);
+        let go = next();
+        assert_eq!(
+            (&go["type"], &go["entryId"]),
+            (&json!("navigate_tree"), &json!("c"))
+        );
+        let refused = json!({"success": false, "error": "A response is in flight"});
+        answer(&go, refused, cx);
+        assert!(sent.try_recv().is_err());
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |this, cx| {
+                assert_eq!(this.input.read(cx).value(), "other");
+                assert!(this.revising.is_some());
+                this.stop_revising(window, cx);
+            });
+        })
+        .unwrap();
+
+        edit("other", cx);
+        let moved = json!({"success": true, "data": {"outcome": "navigated", "leafId": "b"}});
+        answer(&next(), moved, cx);
+        let read = next();
+        assert_eq!(read["type"], "get_entries");
+        let history = json!({"success": true, "data": {"entries": stored, "leafId": "b"}});
+        answer(&read, history, cx);
+        assert_eq!(next()["type"], "get_session_stats");
+        let prompt = next();
+        assert_eq!(
+            (&prompt["type"], &prompt["message"]),
+            (&json!("prompt"), &json!("other"))
+        );
+        view.update(cx, |this, _| {
+            let shown = [
+                Item::user("one"),
+                Item::Assistant("first".into()),
+                Item::user("other"),
+            ];
+            assert_eq!(this.session.transcript.items(), shown);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn retries_your_message_if_there_is_no_reply_to_continue(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (engine, sent) = Engine::recording();
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let thread = cx.new(|cx| ThreadView::new(window, cx));
+            view = Some(thread.clone());
+            Root::new(thread, window, cx)
+        });
+        let view = view.unwrap();
+        let next = || -> Value { serde_json::from_str(&sent.try_recv().unwrap()).unwrap() };
+        view.update(cx, |this, cx| {
+            this.session.phase = Phase::Ready;
+            this.session.engine = Some(engine);
+            let stored = [entry("a", None, "user", "one")];
+            this.show(Transcript::from_entries(&stored, None), cx);
+            this.retry(cx);
+            let refused = json!({"type": "response", "id": next()["id"], "success": false,
+                "errorCode": "leaf_not_assistant"});
+            this.receive(vec![EngineEvent::Record(refused)], cx);
+        });
+        cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        let go = next();
+        assert_eq!(
+            (&go["type"], &go["entryId"]),
+            (&json!("navigate_tree"), &json!("a"))
+        );
+    }
 
     #[gpui_kit::test]
     fn editing_preserves_drafts_and_resend_is_explicit(cx: &mut TestAppContext) {
@@ -221,6 +410,7 @@ mod tests {
                     text: "original".into(),
                     images: Vec::new(),
                     at: 1,
+                    later: false,
                 });
                 this.input
                     .update(cx, |input, cx| input.set_value("draft", window, cx));

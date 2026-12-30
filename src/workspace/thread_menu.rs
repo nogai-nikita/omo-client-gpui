@@ -48,8 +48,17 @@ pub(super) fn builder(
                 workspace.update(cx, |this, cx| this.set_archived(&thread, !archived, cx));
             })
         };
+        let fork = {
+            let (workspace, thread) = (workspace.clone(), thread.clone());
+            PopupMenuItem::new("Fork").on_click(move |_, window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.fork(config_of(&thread), None, window, cx);
+                });
+            })
+        };
         let (workspace, thread) = (workspace.clone(), thread.clone());
-        menu.separator()
+        menu.item(fork)
+            .separator()
             .item(
                 PopupMenuItem::new(if done { "Reopen" } else { "Done" }).on_click(
                     move |_, _, cx| {

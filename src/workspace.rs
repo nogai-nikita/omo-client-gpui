@@ -490,21 +490,37 @@ impl Workspace {
 
     fn new_view(&self, window: &mut Window, cx: &mut Context<Self>) -> Entity<ThreadView> {
         let view = cx.new(|cx| ThreadView::new(window, cx));
-        cx.subscribe(&view, |this, view, event, cx| {
+        cx.subscribe_in(&view, window, |this, view, event, window, cx| {
             match event {
+                ThreadEvent::Fork {
+                    before,
+                    text,
+                    images,
+                } => {
+                    let Some(config) = view.read(cx).resume_config() else {
+                        return;
+                    };
+                    this.fork(config, Some(before.clone()), window, cx);
+                    if let Some(copy) = &this.current {
+                        copy.update(cx, |copy, cx| {
+                            copy.prefill(text, images.clone(), window, cx);
+                        });
+                    }
+                    return;
+                }
                 ThreadEvent::Changed => {}
-                ThreadEvent::Finished(reply) => this.tell(&view, reply, cx),
+                ThreadEvent::Finished(reply) => this.tell(view, reply, cx),
                 ThreadEvent::Asks(question) => {
-                    this.tell(&view, &format!("Needs an answer: {question}"), cx);
+                    this.tell(view, &format!("Needs an answer: {question}"), cx);
                 }
                 ThreadEvent::Problem(text) => {
                     this.notice = Some((text.clone().into(), true));
                 }
                 ThreadEvent::Used(session_id) => {
-                    if this.current.as_ref() == Some(&view) {
+                    if this.current.as_ref() == Some(view) {
                         this.selected = Some(session_id.clone());
                     }
-                    this.drafts.retain(|draft| *draft != view);
+                    this.drafts.retain(|draft| draft != view);
                     this.keep_view(session_id.clone(), view.clone());
                     let mut listed = this.threads.iter();
                     let thread = listed.find(|thread| thread.session_id == *session_id);
@@ -522,7 +538,7 @@ impl Workspace {
                     }
                 }
             }
-            this.title_thread(&view, cx);
+            this.title_thread(view, cx);
             this.refresh(cx);
         })
         .detach();
@@ -794,6 +810,21 @@ impl Workspace {
         let view = self.new_view(window, cx);
         self.selected = None;
         self.show(view, config, window, cx);
+    }
+
+    /// Opens a copy of a thread, up to one of its messages or all of it.
+    fn fork(
+        &mut self,
+        mut config: EngineConfig,
+        before: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Source::Session { file, .. } = &config.source {
+            let from = file.display().to_string();
+            config.source = Source::Fork { from, before };
+            self.start(config, window, cx);
+        }
     }
 
     fn start_in(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {

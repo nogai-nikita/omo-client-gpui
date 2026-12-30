@@ -101,6 +101,7 @@ Open the model picker to search by model or provider. Star a model to keep it in
 | Bookmark · **Prompts** | Save the current message as a reusable prompt, or insert a saved prompt at the cursor. |
 | Paperclip · **Attach files** | Choose files. You can also paste images or drop files onto the window. |
 | Up arrow · **Send** | Send a message. During a running turn, **Steer** queues your follow-up for the working agent. |
+| **Later** | Send a message that the agent gets only when it’s done. Press ⌘Enter on macOS or Ctrl+Enter on Windows. |
 | **Stop** | Interrupt the current turn and pause the thread. Closing a preview or search with Escape does not interrupt the agent. |
 | **Resume** | Continue a paused thread without a new message. |
 
@@ -122,6 +123,7 @@ When the agent finishes, the empty message box proposes what you may want to say
 | `/thinking` | Choose a thinking level. |
 | `/trust` | Choose whether omo loads the skills and settings of this project. |
 | `/login` | Manage accounts and API keys. |
+| `/mcp` | Show the extensions and MCP servers that omo loaded. |
 | `/compact keep the API decisions` | Summarize the thread and specify what to preserve. |
 | `/goal get the test suite passing` | Give the agent a goal to work toward. |
 
@@ -142,9 +144,9 @@ Permission rules in your omo settings can allow or refuse more than the mode doe
 
 Threads from the OmO app start with the mode you chose there. Other threads use your omo settings. Vellkite remembers the mode you select until you change the thread’s mode in the OmO app. A new mode doesn’t answer a question that’s already open.
 
-When the agent asks, Vellkite shows the file, command, or code, and what **Allow always** covers. For code, that can be all code in the project. **Deny** can also refuse other requests that are waiting. The question says so if it does. If omo waits only for a limited time, the question says until when. Vellkite hides passwords and keys that a tool asks for while you type them.
+When the agent asks, Vellkite shows the file, command, or code, and what **Allow always** covers. For code, that can be all code in the project. To see or remove what you always allowed, open the approval mode menu and select **Always allowed in this project…**. **Deny** can also refuse other requests that are waiting. The question says so if it does. If omo waits only for a limited time, the question says until when. Vellkite hides passwords and keys that a tool asks for while you type them.
 
-If a project brings its own skills, settings, or extensions, Vellkite asks whether you trust it. **Trust only projects you know**, because these files can run commands on your computer. Until you trust the project, omo skips or limits them. Your answer also applies to omo in the terminal. To change it, use `/trust`. In **Full access**, omo trusts projects without asking unless you refused.
+If a project brings its own skills, settings, or extensions, Vellkite asks whether you trust it. **Trust only projects you know**, because these files can run commands on your computer. Until you trust the project, omo skips or limits them. Your answer also applies to omo in the terminal. To change it, use `/trust`.
 
 ### Review the agent’s work
 
@@ -154,11 +156,17 @@ Select a **step count** to expand the activity between replies. Failed steps and
 
 Select a thumbnail to inspect an image. Use ← and → to browse, scroll to zoom, drag to pan, and press `0` to fit. The viewer also has **Copy** and **Save as…** controls. Press Escape to close it.
 
-Hover over your message to copy it, edit it as a new draft, or **Resend** it. These actions never rewrite the original conversation. Finish or clear an existing draft before editing another message. Hover over a reply or code block to copy it.
+Hover over a reply or code block to copy it. Hover over your message to copy it, or to do one of the following:
+
+- **Edit** (the pencil) replaces the message and everything after it, and the agent answers the new text. Files that the agent changed stay as they are. omo keeps the replaced messages in the thread’s file. To go back to them, use `/tree` in the terminal version of omo.
+- **Resend** sends the message again at the end of the thread.
+- **Fork** opens a copy of the thread that ends before the message, with its text in the message box. The original thread doesn’t change. To copy a whole thread, select **Fork** in the thread’s menu.
+
+To change what the agent said, hover over the line below its reply and select **Edit reply**. The agent continues from your text when you send the next message. Finish or clear your draft before you edit.
 
 ### Recover from problems
 
-- **A model request fails:** omo may repeat it or switch to a fallback model. The thread shows when the next try starts and which model answers. If the reply still fails, **Retry** continues without resending your message.
+- **A model request fails:** omo may repeat it or switch to a fallback model. The thread shows when the next try starts and which model answers. To stop waiting, select **Cancel**. If the reply still fails, **Retry** asks for it again without repeating your message in the thread.
 - **The connection ends:** select **Reconnect**. If the engine didn’t confirm your last message, Vellkite asks whether the engine has it and sends it again only if it’s missing. If the engine can’t tell, Vellkite warns you, and you decide.
 - **Vellkite closes before the engine confirms a message:** open the thread again. If the engine didn’t get the message, it’s back in the message box, and Vellkite doesn’t send it by itself.
 - **omo can’t save messages:** the thread warns you, for example if the disk is full.
@@ -174,6 +182,7 @@ The right panel shows the working folder, Git branch, and changed file count. Th
 | **To-do** | Follow open tasks and reveal completed ones. |
 | **Subagents** | Stop individual agents started by the main agent, or select **Output** to read what they wrote. |
 | **In the background** | Track commands and watches that keep a thread in **Waiting**. **Stop** ends one job. omo can’t end one of several commands alone, so **Ask to stop** sends the agent a request instead. **Stop all** ends all commands and running code. For running code, **Output** shows what it printed. |
+| **MCP servers** | See which servers don’t work, and why. To see all of them, select **Show all**. |
 | **Limits used** | Check subscription usage across threads or select **Accounts** to sign in and manage accounts and API keys. |
 
 **Connected** with **Limits unavailable** means the engine hasn’t supplied usage figures. It doesn’t mean your quota is exhausted. If a sign-in is rejected, select **Sign in** and continue in your browser. After a blocked account’s limit resets, select **Unblock** and resend your message.

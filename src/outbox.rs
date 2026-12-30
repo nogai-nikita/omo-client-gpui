@@ -26,7 +26,7 @@ pub fn save(folder: &Path, thread: &str, messages: &[&Sent]) -> Result<()> {
     let messages = messages.iter().map(|sent| {
         let images = sent.images.iter().map(|image| attachments::encode(image));
         json!({"id": sent.id, "text": sent.text, "at": sent.at,
-            "images": images.collect::<Vec<_>>()})
+            "later": sent.later, "images": images.collect::<Vec<_>>()})
     });
     threads::write_json(&file, &messages.collect())
 }
@@ -47,6 +47,7 @@ pub fn load(folder: &Path, thread: &str) -> Result<Vec<Sent>> {
             text: message["text"].as_str()?.into(),
             images: images.filter_map(attachments::decode).collect(),
             at: message["at"].as_i64().unwrap_or_default(),
+            later: message["later"] == true,
         })
     });
     Ok(messages.collect())
@@ -71,6 +72,7 @@ mod tests {
             text: "Look".into(),
             images: vec![Image::from_bytes(ImageFormat::Png, png.clone()).into()],
             at: 7,
+            later: true,
         };
         save(&folder, "t", &[&sent]).unwrap();
         let kept = load(&folder, "t").unwrap();
@@ -80,6 +82,7 @@ mod tests {
         fs::remove_dir_all(&folder).unwrap();
         assert_eq!((kept.len(), left), (1, 0));
         assert_eq!((&*kept[0].id, &*kept[0].text, kept[0].at), ("m", "Look", 7));
+        assert!(kept[0].later);
         assert_eq!(kept[0].images[0].bytes, png);
     }
 }
