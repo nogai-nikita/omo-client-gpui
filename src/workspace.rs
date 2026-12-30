@@ -20,7 +20,7 @@ use gpui_kit::{
     assets::IconName,
     base::StyledExt as _,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _, TitleBar, VirtualListScrollHandle,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar, VirtualListScrollHandle,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp},
@@ -1160,9 +1160,12 @@ impl Workspace {
         let unread = self.unread.contains(&thread.session_id);
         let status = self.status_of(&thread, cx);
         let status = status.or(unread.then_some("Finished"));
-        let color = match status {
-            Some("Needs an answer") => theme.warning,
-            _ => theme.link,
+        let (icon, color) = match status {
+            Some("Needs an answer") => (IconName::MessageCircleQuestionMark, theme.warning),
+            Some("Waiting") => (IconName::Clock, theme.info),
+            Some("Paused") => (IconName::CirclePause, theme.muted_foreground),
+            Some("Finished") => (IconName::CircleCheck, theme.success),
+            _ => (IconName::LoaderCircle, theme.info),
         };
         // The list is narrow, so found text takes the place of the project.
         let details = found.as_deref().unwrap_or(&thread.project).to_string();
@@ -1227,9 +1230,14 @@ impl Workspace {
                             })
                             .child(details),
                     )
-                    .children(
-                        status.map(|status| div().flex_none().text_color(color).child(status)),
-                    ),
+                    .children(status.map(|status| {
+                        h_flex()
+                            .flex_none()
+                            .gap_1()
+                            .text_color(color)
+                            .child(Icon::new(icon).size(rems(0.75)))
+                            .child(status)
+                    })),
             );
         h_flex()
             .id(SharedString::from(format!("thread-{}", thread.session_id)))

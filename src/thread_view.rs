@@ -15,7 +15,7 @@ use gpui_kit::{
     SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
     Subscription, Task, Window,
     assets::IconName,
-    base::{StyledExt as _, TestSupportExt as _},
+    base::{Easing, StyledExt as _, TestSupportExt as _, TextView, TextViewMotion},
     component::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -28,7 +28,7 @@ use gpui_kit::{
         },
         menu::{DropdownMenu as _, PopupMenuItem},
         switch::Switch,
-        text::{CaretAffinity, TextView, TextViewState},
+        text::{CaretAffinity, TextViewState},
         v_flex,
     },
     div, img,
@@ -2644,7 +2644,17 @@ impl ThreadView {
                             .on_link_click(move |link, _, window, cx| {
                                 view.update(cx, |this, cx| this.open_link(link, window, cx));
                             })
-                            .stream_fade(!cx.reduce_motion())
+                            .motion(if cx.reduce_motion() {
+                                TextViewMotion::default()
+                            } else {
+                                TextViewMotion::default()
+                                    .with_stream_fade(Duration::from_millis(280))
+                                    .with_stream_fade_stagger(Duration::from_millis(10))
+                                    .with_stream_fade_easing(Easing::EaseOut)
+                            })
+                            // Each update would color all of a block again, which takes
+                            // longer than a frame for a hundred lines.
+                            .when(!done, |view| view.code_block_highlighter(|_| Vec::new()))
                             .code_block_actions(move |code, _, _| {
                                 let copy = Clipboard::new("copy-code").tooltip("Copy the code");
                                 copy_control(copy.value(code.code()))
@@ -2698,7 +2708,7 @@ impl ThreadView {
             } => {
                 let info = self.session.transcript.details(ix);
                 let (mark, color) = match status {
-                    ToolStatus::Running => ("Running", theme.link),
+                    ToolStatus::Running => ("Running", theme.info),
                     ToolStatus::Done => ("✓", theme.muted_foreground),
                     ToolStatus::Failed => ("Failed", theme.danger),
                 };
@@ -2903,10 +2913,16 @@ impl ThreadView {
     fn render_change(&self, change: &Arc<str>, room: f32, cx: &Context<Self>) -> Div {
         let (theme, count) = (cx.theme(), change.lines().count());
         let lines = change.lines().take(MAX_CHANGE_LINES).map(|line| {
-            div()
-                .min_h(rems(1.))
-                .when(line.starts_with('-'), |row| row.text_color(theme.danger))
-                .child(line.to_string())
+            let row = h_flex().items_start().min_h(rems(1.));
+            let color = match line.as_bytes().first() {
+                Some(b'+') => theme.success,
+                Some(b'-') => theme.danger,
+                _ => return row.child(line.to_string()),
+            };
+            let (sign, text) = line.split_at(1);
+            row.bg(color.opacity(0.14))
+                .child(div().flex_none().text_color(color).child(sign.to_string()))
+                .child(div().min_w_0().flex_1().child(text.to_string()))
         });
         v_flex()
             .p_2()

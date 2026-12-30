@@ -6,9 +6,10 @@ use gpui_kit::{
     App, Window,
     component::theme::{Theme, ThemeConfig},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
-/// Colors by appearance and by their name in the library's theme files.
+/// Colors by appearance and by their name in the library's theme files. Those of code
+/// are apart.
 const COLORS: &str = include_str!("theme.json");
 
 const CODE_SCALE: f32 = 15. / 18.;
@@ -16,8 +17,8 @@ const CODE_SCALE: f32 = 15. / 18.;
 pub fn set_size(size: u8, cx: &mut App) {
     let colors: Value = serde_json::from_str(COLORS).expect("theme.json is part of the client");
     let theme = Theme::global_mut(cx);
-    theme.light_theme = customize(&theme.light_theme, &colors["light"], size);
-    theme.dark_theme = customize(&theme.dark_theme, &colors["dark"], size);
+    theme.light_theme = customize(&theme.light_theme, &colors, "light", size);
+    theme.dark_theme = customize(&theme.dark_theme, &colors, "dark", size);
 }
 
 /// Follows the light or dark appearance of the system.
@@ -25,16 +26,19 @@ pub fn follow_system(window: &mut Window, cx: &mut App) {
     Theme::sync_system_appearance(Some(window), cx);
 }
 
-fn customize(config: &ThemeConfig, colors: &Value, size: u8) -> Rc<ThemeConfig> {
+fn customize(config: &ThemeConfig, colors: &Value, mode: &str, size: u8) -> Rc<ThemeConfig> {
     let mut changed = serde_json::to_value(config).expect("a theme is plain data");
     changed["font.size"] = size.into();
     changed["radius"] = 4.into();
     changed["radius.lg"] = 6.into();
     changed["shadow"] = false.into();
     changed["mono_font.size"] = (f32::from(size) * CODE_SCALE).into();
-    for (name, color) in colors.as_object().into_iter().flatten() {
+    for (name, color) in colors[mode].as_object().into_iter().flatten() {
         changed["colors"][name] = color.clone();
     }
+    let code = colors["syntax"][mode].as_object().into_iter().flatten();
+    let code = code.map(|(name, color)| (name.clone(), json!({"color": color})));
+    changed["highlight"]["syntax"] = Value::Object(code.collect());
     Rc::new(serde_json::from_value(changed).expect("theme.json holds color names and values"))
 }
 
@@ -74,8 +78,16 @@ mod tests {
             "link",
             "warning.background",
             "danger.background",
+            "info.background",
+            "success.background",
         ];
-        for (mode, colors) in colors.as_object().unwrap() {
+        for mode in ["light", "dark"] {
+            let (code, colors) = (&colors["syntax"][mode], &colors[mode]);
+            for (name, color) in code.as_object().unwrap() {
+                let back = colors["muted.background"].as_str().unwrap();
+                let ratio = contrast(color.as_str().unwrap(), back);
+                assert!(ratio >= 4.5, "{mode}: {name} in code is {ratio:.2}");
+            }
             let check = |front: &str, back: &str, least: f64| {
                 let ratio = contrast(
                     colors[front].as_str().unwrap(),

@@ -17,11 +17,14 @@ icon_assets!(
         Bookmark,
         Bot,
         Brain,
+        CirclePause,
+        Clock,
         CodeXml,
         FilePlus,
         FileText,
         Globe,
         ListTodo,
+        LoaderCircle,
         MessageCircleQuestionMark,
         Paperclip,
         Pencil,
@@ -125,6 +128,9 @@ mod tests {
             IconName::Calendar,
             IconName::Folder,
             IconName::Settings,
+            IconName::CirclePause,
+            IconName::Clock,
+            IconName::LoaderCircle,
         ]) {
             assert!(Icons.load(&icon.path()).unwrap().is_some(), "{icon:?}");
         }

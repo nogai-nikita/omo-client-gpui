@@ -32,7 +32,9 @@
     "table.head.foreground": "#5c5c66",
     "table.row.border": "#dcdce1",
     "progress.bar.background": "#303234",
-    "switch.background": "#8a8a94"
+    "switch.background": "#8a8a94",
+    "info.background": "#1d5a9e",
+    "success.background": "#1f6b35"
   },
   "dark": {
     "background": "#18191a",
@@ -67,6 +69,42 @@
     "table.head.foreground": "#a2a7ab",
     "table.row.border": "#303234",
     "progress.bar.background": "#e3e6e8",
-    "switch.background": "#73787d"
+    "switch.background": "#73787d",
+    "info.background": "#8cbcf2",
+    "success.background": "#86cf98"
+  },
+  "syntax": {
+    "light": {
+      "attribute": "#0f6068",
+      "boolean": "#8a4b00",
+      "comment": "#5a6065",
+      "comment.doc": "#5a6065",
+      "constant": "#8a4b00",
+      "constructor": "#0f6068",
+      "function": "#1d5296",
+      "keyword": "#6b3fa0",
+      "number": "#8a4b00",
+      "string": "#2a6a35",
+      "string.escape": "#8a4b00",
+      "string.regex": "#8a4b00",
+      "tag": "#1d5296",
+      "type": "#0f6068"
+    },
+    "dark": {
+      "attribute": "#7fd0cf",
+      "boolean": "#e5b878",
+      "comment": "#9aa0a5",
+      "comment.doc": "#9aa0a5",
+      "constant": "#e5b878",
+      "constructor": "#7fd0cf",
+      "function": "#8fbcf0",
+      "keyword": "#c4a7f0",
+      "number": "#e5b878",
+      "string": "#a3cf9b",
+      "string.escape": "#e5b878",
+      "string.regex": "#e5b878",
+      "tag": "#8fbcf0",
+      "type": "#7fd0cf"
+    }
   }
 }

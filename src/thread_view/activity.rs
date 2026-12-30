@@ -248,7 +248,7 @@ impl ThreadView {
             .filter_map(|ix| self.session.transcript.details(ix)?.elapsed)
             .sum();
         let theme = cx.theme();
-        let (muted, link, danger) = (theme.muted_foreground, theme.link, theme.danger);
+        let (muted, info, danger) = (theme.muted_foreground, theme.info, theme.danger);
         let row = h_flex()
             .id(("activity", start))
             .map(|row| disclosure(row, open, cx))
@@ -267,7 +267,7 @@ impl ThreadView {
                         .left_0()
                         .h_full()
                         .w(px(2.))
-                        .bg(if failed > 0 { danger } else { link }),
+                        .bg(if failed > 0 { danger } else { info }),
                 )
             })
             .text_xs()
@@ -284,7 +284,7 @@ impl ThreadView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_color(if active { link } else { muted })
+                    .text_color(if active { info } else { muted })
                     .child(text),
             )
             .children((failed > 0).then(|| {

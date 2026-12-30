@@ -13,7 +13,8 @@ base64 = "0.22"
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 dunce = "1.0.5"
 getrandom = "0.4.4"
-gpui-kit = "1.1.0"
+# Of its two ways to color code, syntect adds the least to the size of the app.
+gpui-kit = { version = "1.1.0", features = ["syntect"] }
 # Compiles shaders at startup, so building does not need Xcode's Metal Toolchain.
 gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
 hex = "0.4.3"
