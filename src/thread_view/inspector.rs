@@ -570,7 +570,8 @@ impl ThreadView {
             .flex_wrap()
             .gap_1()
             .px_3()
-            .py_2()
+            .py_1()
+            .min_h(TITLE_HEIGHT)
             .when(cfg!(target_os = "macos"), |bar| bar.pl(px(84.)))
             .border_b_1()
             .border_color(cx.theme().border);

@@ -51,7 +51,7 @@ cd omo-client-gpui
 cargo run --release --locked
 ```
 
-Select an existing thread, or choose **New thread** and pick a project or folder. A new thread appears in the list after you send the first message.
+Select an existing thread, or choose a recent project on the start screen. **New thread** lists all projects, and you can also pick a folder. A new thread appears in the list after you send the first message.
 
 > **Check your approval mode before you start.** It appears below the message box. In **Full access** and **Workspace**, the agent runs commands without asking. Unless your omo settings say otherwise, new threads start in **Full access**. For details, see [Control what the agent may do](#control-what-the-agent-may-do).
 
@@ -85,7 +85,7 @@ Run `git pull`, then rerun the same installer. If you used **omo client**, the p
 
 ## Workspace
 
-The Graphite interface keeps the conversation in the center, threads on the left, and project status on the right. It follows your system’s light or dark appearance.
+The Graphite interface keeps the conversation in the center, threads on the left, and project status on the right. It follows your system’s light or dark appearance. Color has a meaning: it marks code, changed lines, and the status of a thread.
 
 ### Find and organize threads
 
@@ -93,11 +93,11 @@ The Graphite interface keeps the conversation in the center, threads on the left
 - **Find in messages** (the magnifying glass in the conversation header) searches this thread’s messages rather than the thread list. Use ↑ and ↓ to move between matches. Escape returns to the composer.
 - **Drafts** keeps new threads that you leave before sending the first message. Drafts are lost when you quit Vellkite.
 - **Group by project** with the folder button beside Search. The calendar button switches back to date groups. Pinned threads stay at the top.
-- Right-click a thread or select **…** to **Pin**, **Rename**, or **Archive** it, or mark it **Done**. **Reset title** restores the original title. Pins are local to Vellkite.
+- Right-click a thread, or point to it and select **…**, to **Pin**, **Rename**, or **Archive** it, or mark it **Done**. **Reset title** restores the original title. Pins are local to Vellkite.
 - **Automatic titles** replace the first message as the title after your third message, or as soon as the thread has a goal. A new goal brings a new title. Titles that you choose stay, here or in the terminal, and after **Reset title** the thread keeps its original title.
 - To bring a thread back, select **Reopen** or **Unarchive**, or send it a message. Done and archived threads are at the end of the list.
 - **Titles, Done, and archived threads are shared with omo.** Vellkite saves them in omo’s own files, and shows changes that you make in the terminal. If omo can’t save a title or **Done**, Vellkite tells you and keeps it for itself. Titles that you chose before Vellkite shared them stay local until you rename the thread again.
-- **Status** shows which threads are working, waiting, paused, or need an answer, also if they run in a terminal or in another app. Threads that need an answer are at the top, under **Needs you**. A new engine can take a few seconds to appear.
+- **Status** shows which threads are working, waiting, paused, or need an answer, also if they run in a terminal or in another app. Each status has its own icon and color. Threads that need an answer are at the top, under **Needs you**. A new engine can take a few seconds to appear.
 - **Notifications** tell you when a thread that you aren’t looking at finishes or needs an answer, also if another app runs it. For threads in a terminal, look there. Select a notification to open the thread, or look for a bold title in the list. Notifications stop when you quit Vellkite.
 
 On macOS, allow notifications when prompted. When running from Cargo rather than the installed app, notifications may appear under **Script Editor** and won’t open the thread when clicked.
@@ -165,7 +165,7 @@ If a project brings its own skills, settings, or extensions, Vellkite asks wheth
 
 Each assistant turn starts with the kite logo. Progress updates use quieter text than final answers. Expand the timing line below a reply to see token usage, caching, and speed when available. The view follows live work until a reply outgrows it, then stops with the start of the reply at the top. After that, it moves only when you do. **Jump to latest** returns to live output. If a new reply came in the meantime, the button reads **New reply** and goes to its start.
 
-Select a **step count** to expand the activity between replies. Failed steps, HTML pages, and a compact image gallery stay visible when the group is closed. Select a step for its command, output, or diff. **Open** shows the available text in a full-window viewer.
+Select a **step count** to expand the activity between replies. Failed steps, HTML pages, and a compact image gallery stay visible when the group is closed. Select a step for its command, output, or diff. **Open** shows the available text in a full-window viewer. Code in a reply gets its colors when the reply is complete.
 
 Select a thumbnail to inspect an image. Use ← and → to browse, scroll to zoom, drag to pan, and press `0` to fit. The viewer also has **Copy** and **Save as…** controls. Press Escape to close it.
 
@@ -195,7 +195,7 @@ The right panel shows the working folder, Git branch, and changed file count. Se
 
 | Section | What you can do |
 | --- | --- |
-| **Context** | Compare the current context with cumulative token totals. The API equivalent is an estimate, not a bill. Expand **Compact context** to specify what to keep or change automatic compaction. |
+| **Context** | Compare the current context with cumulative token totals. The API equivalent is an estimate, not a bill. Expand **Compact context** to specify what to keep or change automatic compaction. From 65%, the meter changes color and the button gets a border. |
 | **Goal** | Pause, resume, or clear the current goal. |
 | **To-do** | Follow open tasks and reveal completed ones. |
 | **Subagents** | Stop individual agents started by the main agent, or select **Output** to read what they wrote. |
@@ -220,7 +220,7 @@ The gear button above the thread list opens **Settings**, where you change the t
 
 ### Adjust the layout
 
-Drag either sidebar’s inner edge to resize it, or double-click to reset its width. Vellkite remembers sidebar widths, visibility, and text size. To change the text size, use the shortcuts below or **Settings**. **Focus** hides both sidebars temporarily; **Exit focus** restores the previous layout.
+Drag either sidebar’s inner edge to resize it, or double-click to reset its width. Vellkite remembers sidebar widths, visibility, and text size. To change the text size, use the shortcuts below or **Settings**. The size is that of the conversation. The sidebars and controls are a little smaller and change with it. **Focus** hides both sidebars temporarily; **Exit focus** restores the previous layout.
 
 In small windows, the thread list collapses to a strip. Select the sidebar icon to expand it. Select the context percentage in the composer to open the right panel over the conversation.
 

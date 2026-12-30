@@ -1948,7 +1948,9 @@ impl ThreadView {
             self,
             |this| &mut this.approval_menu,
             Some(back),
-            move |menu, _, _| {
+            move |menu, _, cx| {
+                // The library's limit would cut off the longest line.
+                let menu = menu.max_w(px(Layout::get(cx).rem() * 36.));
                 let menu = APPROVAL_MODES.iter().fold(menu, |menu, mode| {
                     let view = view.clone();
                     let (label, meaning) = approval(Some(mode));
@@ -2569,15 +2571,9 @@ impl ThreadView {
         self.prepare_diff(ix, cx);
         let theme = cx.theme();
         let item = &self.session.transcript.items()[ix];
-        // Adjacent steps share a continuous rail, even when rendered individually.
         let activity = matches!(item, Item::Thinking(_) | Item::Tool { .. });
         let row = if activity {
-            div()
-                .w_full()
-                .border_l_2()
-                .border_color(theme.border)
-                .px_3()
-                .text_color(theme.muted_foreground)
+            div().w_full().px_3().text_color(theme.muted_foreground)
         } else {
             div().w_full().px_5().py_1()
         };
@@ -2692,14 +2688,7 @@ impl ThreadView {
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
                         .test_support(),
                     )
-                    .children(expanded.then(|| {
-                        div()
-                            .mt_1()
-                            .pl_3()
-                            .border_l_2()
-                            .border_color(theme.border)
-                            .child(text.trim().to_string())
-                    }))
+                    .children(expanded.then(|| div().mt_1().pl_3().child(text.trim().to_string())))
                     .into_any_element()
             }
             Item::Tool {
@@ -2744,14 +2733,11 @@ impl ThreadView {
                                     .child(format!("+{} −{}", patch.added, patch.removed))
                             }))
                             .children(info.and_then(|i| i.elapsed).map(|ms| {
-                                div()
-                                    .flex_none()
-                                    .font_family(theme.mono_font_family.clone())
-                                    .child(if ms < 1000 {
-                                        format!("{ms}ms")
-                                    } else {
-                                        format!("{:.1}s", ms as f64 / 1000.)
-                                    })
+                                div().flex_none().child(if ms < 1000 {
+                                    format!("{ms}ms")
+                                } else {
+                                    format!("{:.1}s", ms as f64 / 1000.)
+                                })
                             }))
                             .child(div().flex_none().text_color(color).child(mark))
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
@@ -3237,7 +3223,7 @@ impl Render for ThreadView {
             .children(
                 (self.rows.is_empty() && self.session.phase == Phase::Ready).then(|| {
                     v_flex()
-                        .px_5()
+                        .px(layout.margin())
                         .pt_4()
                         .gap_1()
                         .child(div().font_semibold().child("Start a conversation"))

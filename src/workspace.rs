@@ -97,6 +97,9 @@ pub fn bind_keys(cx: &mut App) {
 /// How many threads without work stay loaded after you leave them.
 const IDLE_VIEWS: usize = 5;
 
+/// How many projects the window offers before you open a thread.
+const START_PROJECTS: usize = 5;
+
 /// A line of the thread list.
 enum Row {
     Heading(String),
@@ -1066,6 +1069,51 @@ impl Workspace {
         );
     }
 
+    /// What is there before you open a thread.
+    fn render_start(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        let projects = self.projects.iter().take(START_PROJECTS).enumerate();
+        let projects: Vec<_> = projects
+            .map(|(ix, (title, folder))| {
+                let folder = folder.clone();
+                Button::new(("start-in", ix))
+                    .ghost()
+                    .icon(IconName::Folder)
+                    .label(title.clone())
+                    .tooltip(folder.display().to_string())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_in(&folder, window, cx);
+                    }))
+            })
+            .collect();
+        let choose = Button::new("start-choose")
+            .outline()
+            .label("Choose folder…")
+            .on_click(cx.listener(|this, _, window, cx| this.choose_folder(window, cx)));
+        let about = if projects.is_empty() {
+            "Choose the folder that the agent should work in."
+        } else {
+            "Choose a project, or open a thread from the list."
+        };
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .child(img(LOGO.clone()).size(rems(3.)))
+            .child(
+                div()
+                    .pt_3()
+                    .text_lg()
+                    .font_semibold()
+                    .child("Start a new thread"),
+            )
+            .child(div().pb_3().text_sm().text_color(muted).child(about))
+            .child(v_flex().items_start().children(projects))
+            .child(div().pt_2().child(choose))
+    }
+
     fn render_draft(
         &self,
         view: &Entity<ThreadView>,
@@ -1096,7 +1144,6 @@ impl Workspace {
                     .w_full()
                     .text_xs()
                     .truncate()
-                    .font_family(theme.mono_font_family.clone())
                     .text_color(theme.muted_foreground)
                     .child(folder),
             )
@@ -1177,6 +1224,13 @@ impl Workspace {
             .icon(IconName::Ellipsis)
             .accessibility_label("Thread actions")
             .tooltip("Thread actions")
+            // Hidden, but there for the keyboard.
+            .when(!selected, |button| {
+                button
+                    .opacity(0.)
+                    .group_hover("thread", |button| button.opacity(1.))
+                    .focus_visible(|button| button.opacity(1.))
+            })
             .dropdown_menu_with_anchor(Anchor::TopRight, actions.clone());
         let body = v_flex()
             .id("open")
@@ -1208,7 +1262,6 @@ impl Workspace {
                         div()
                             .flex_none()
                             .text_xs()
-                            .font_family(theme.mono_font_family.clone())
                             .text_color(theme.muted_foreground)
                             .child(time),
                     ),
@@ -1218,16 +1271,7 @@ impl Workspace {
                     .gap_1()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .when(found.is_none(), |text| {
-                                text.font_family(theme.mono_font_family.clone())
-                            })
-                            .child(details),
-                    )
+                    .child(div().min_w_0().flex_1().truncate().child(details))
                     .children(status.map(|status| {
                         h_flex()
                             .flex_none()
@@ -1239,6 +1283,7 @@ impl Workspace {
             );
         h_flex()
             .id(SharedString::from(format!("thread-{}", thread.session_id)))
+            .group("thread")
             .relative()
             .w_full()
             .h(rems(3.))
@@ -1563,14 +1608,9 @@ impl Render for Workspace {
                                             .px_3()
                                             .pb_1()
                                             .text_xs()
-                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .font_semibold()
                                             .text_color(muted)
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .child(text.to_uppercase()),
-                                            )
+                                            .child(div().min_w_0().truncate().child(text.clone()))
                                             .into_any_element(),
                                         Row::Draft(view) => {
                                             this.render_draft(view, highlighted, cx)
@@ -1597,12 +1637,11 @@ impl Render for Workspace {
             .child(div().flex_1().min_w_0().h_full().map(|pane| {
                 match &self.current {
                     Some(thread) => pane.child(thread.clone()),
-                    None => pane.children(thread_view::window_bar(window, cx)).child(
-                        div()
-                            .p_5()
-                            .text_color(muted)
-                            .child("Select a thread to continue it, or start a new one."),
-                    ),
+                    None => pane
+                        .flex()
+                        .flex_col()
+                        .children(thread_view::window_bar(window, cx))
+                        .child(self.render_start(cx)),
                 }
             }))
     }

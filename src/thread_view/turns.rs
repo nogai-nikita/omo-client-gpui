@@ -199,8 +199,6 @@ impl ThreadView {
                     .py_2()
                     .rounded_sm()
                     .bg(cx.theme().muted)
-                    .border_l_2()
-                    .border_color(cx.theme().muted_foreground)
                     .text_size(rems(1.))
                     .child(text.clone())
             }))

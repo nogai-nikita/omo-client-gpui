@@ -36,9 +36,8 @@ fn section(title: &'static str, aside: Option<AnyElement>, cx: &App) -> Div {
             .justify_between()
             .gap_2()
             .text_color(cx.theme().foreground)
-            .font_family(cx.theme().mono_font_family.clone())
             .text_xs()
-            .child(div().font_semibold().child(title.to_uppercase()))
+            .child(div().font_semibold().child(title))
             .children(aside),
     )
 }
@@ -370,23 +369,29 @@ impl ThreadView {
                 metric("Failed requests", failed.to_string(), cx).text_color(cx.theme().warning)
             }))
             .child(
-                Button::new("toggle-compaction")
-                    .small()
-                    .outline()
-                    .icon(if self.session.usage.show_compaction {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .label(if self.session.compacting {
-                        "Compacting…"
-                    } else {
-                        "Compact context"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.session.usage.show_compaction = !this.session.usage.show_compaction;
-                        cx.notify();
-                    })),
+                h_flex().child(
+                    Button::new("toggle-compaction")
+                        .small()
+                        .map(|button| match self.session.usage.level() {
+                            Level::Normal => button.ghost().px_0(),
+                            Level::High | Level::Critical => button.outline(),
+                        })
+                        .icon(if self.session.usage.show_compaction {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .label(if self.session.compacting {
+                            "Compacting…"
+                        } else {
+                            "Compact context"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.session.usage.show_compaction =
+                                !this.session.usage.show_compaction;
+                            cx.notify();
+                        })),
+                ),
             )
             .children(
                 self.session

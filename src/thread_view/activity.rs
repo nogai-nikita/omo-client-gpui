@@ -259,23 +259,11 @@ impl ThreadView {
             .border_t_1()
             .border_b_1()
             .border_color(theme.border)
-            .when(failed > 0 || active, |row| {
-                row.relative().pl_2().child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .h_full()
-                        .w(px(2.))
-                        .bg(if failed > 0 { danger } else { info }),
-                )
-            })
             .text_xs()
             .text_color(muted)
             .child(
                 div()
                     .flex_none()
-                    .font_family(theme.mono_font_family.clone())
                     .font_medium()
                     .child(format!("{arrow}  {count} {unit}")),
             )
@@ -300,7 +288,6 @@ impl ThreadView {
                 .then(|| {
                     div()
                         .flex_none()
-                        .font_family(theme.mono_font_family.clone())
                         .child(format!("{:.1}s total", elapsed as f64 / 1000.))
                 }),
             )

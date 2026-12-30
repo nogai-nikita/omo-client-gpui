@@ -152,18 +152,9 @@ impl ThreadView {
         {
             div()
                 .w_full()
-                .relative()
+                .rounded_md()
                 .bg(cx.theme().accent)
                 .child(body)
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .w(px(2.))
-                        .h_full()
-                        .bg(cx.theme().ring),
-                )
                 .into_any_element()
         } else {
             body
