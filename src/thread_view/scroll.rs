@@ -737,6 +737,8 @@ struct Probe {
     found: Cell<Option<Bounds<Pixels>>>,
 }
 
+/// The rows of the thread. Their text has the size you chose, and the rest of the window
+/// is smaller.
 struct TranscriptElement {
     view: Entity<ThreadView>,
     probe: Rc<Probe>,
@@ -755,7 +757,8 @@ impl TranscriptElement {
                 view.highlight_match(row, body, cx)
             });
             // A row of the list has no parent that could center it.
-            let item = div().w_full().max_w(READING_WIDTH).child(item);
+            let width = Layout::get(cx).reading_width();
+            let item = div().w_full().max_w(width).child(item);
             let item = div().w_full().flex().justify_center().child(item);
             RowElement {
                 child: item.into_any_element(),
@@ -775,6 +778,31 @@ impl TranscriptElement {
 }
 
 impl TranscriptElement {
+    /// Lays out the rows so that the line you read keeps its place.
+    fn place(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let view = self.view.clone();
+        let selected = TextSelection::has_selection(window, cx);
+        let mut goal = view.update(cx, |view, cx| view.before_layout(bounds, selected, cx));
+        // At the ends of the thread, the line may have no way back to its place.
+        let mut tries = 2;
+        self.list = loop {
+            if let Some(goal) = goal {
+                self.reach(goal, bounds, window, cx);
+            }
+            let list = window.transact(|window| {
+                let list = self.lay_out(bounds, window, cx);
+                let drifted = tries > 0 && view.update(cx, |view, _| view.has_drifted(bounds));
+                if drifted { Err(()) } else { Ok(list) }
+            });
+            if let Ok(list) = list {
+                break Some(list);
+            }
+            tries -= 1;
+            goal = view.update(cx, |view, cx| view.aim(bounds, cx));
+        };
+        view.update(cx, |view, cx| view.after_layout(bounds, cx));
+    }
+
     /// Finds a goal in a layout that is not drawn, and scrolls to it.
     fn reach(&self, goal: Goal, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let list = self.view.read(cx).scroll.list.clone();
@@ -789,8 +817,17 @@ impl TranscriptElement {
             let extra = goal
                 .height
                 .map_or(px(0.), |height| height - line.size.height);
-            let within = line.top() - extra / 2.;
+            let mut within = line.top() - extra / 2.;
             let height = list.bounds_for_item(row.item_ix).map(|row| row.size.height);
+            // Around inline code, that is only about right. If only something above or
+            // below the text changed, its old place tells the new one exactly.
+            if let (Some((old_top, old_height)), Some(height)) = (goal.row, height) {
+                let below = top - old_top;
+                let places = [below, below + height - old_height];
+                let mut close = places.into_iter();
+                let exact = close.find(|place| (*place - within).abs() <= extra.abs());
+                within = exact.unwrap_or(within);
+            }
             list.scroll_to(row);
             list.scroll_by(within - top);
             self.view.update(cx, |view, _| {
@@ -840,27 +877,8 @@ impl Element for TranscriptElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let view = self.view.clone();
-        let selected = TextSelection::has_selection(window, cx);
-        let mut goal = view.update(cx, |view, cx| view.before_layout(bounds, selected, cx));
-        // At the ends of the thread, the line may have no way back to its place.
-        let mut tries = 2;
-        self.list = loop {
-            if let Some(goal) = goal {
-                self.reach(goal, bounds, window, cx);
-            }
-            let list = window.transact(|window| {
-                let list = self.lay_out(bounds, window, cx);
-                let drifted = tries > 0 && view.update(cx, |view, _| view.has_drifted(bounds));
-                if drifted { Err(()) } else { Ok(list) }
-            });
-            if let Ok(list) = list {
-                break Some(list);
-            }
-            tries -= 1;
-            goal = view.update(cx, |view, cx| view.aim(bounds, cx));
-        };
-        view.update(cx, |view, cx| view.after_layout(bounds, cx));
+        let size = px(f32::from(Layout::get(cx).size));
+        window.with_rem_size(Some(size), |window| self.place(bounds, window, cx));
     }
 
     fn paint(
@@ -874,7 +892,8 @@ impl Element for TranscriptElement {
         cx: &mut App,
     ) {
         if let Some(list) = &mut self.list {
-            list.paint(window, cx);
+            let size = px(f32::from(Layout::get(cx).size));
+            window.with_rem_size(Some(size), |window| list.paint(window, cx));
         }
         self.view.update(cx, |view, cx| {
             view.scroll.line = view.first_line(bounds, cx);

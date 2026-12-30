@@ -3,10 +3,14 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Window,
+    App, HighlightStyle, Hsla, StyleRefinement, Styled as _, Window,
+    base::TextViewStyle,
     component::theme::{Theme, ThemeConfig},
+    px,
 };
 use serde_json::{Value, json};
+
+use crate::layout::Layout;
 
 /// Colors by appearance and by their name in the library's theme files. Those of code
 /// are apart.
@@ -14,11 +18,39 @@ const COLORS: &str = include_str!("theme.json");
 
 const CODE_SCALE: f32 = 15. / 18.;
 
-pub fn set_size(size: u8, cx: &mut App) {
+pub fn set_size(layout: Layout, cx: &mut App) {
     let colors: Value = serde_json::from_str(COLORS).expect("theme.json is part of the client");
     let theme = Theme::global_mut(cx);
-    theme.light_theme = customize(&theme.light_theme, &colors, "light", size);
-    theme.dark_theme = customize(&theme.dark_theme, &colors, "dark", size);
+    theme.light_theme = customize(&theme.light_theme, &colors, "light", layout);
+    theme.dark_theme = customize(&theme.dark_theme, &colors, "dark", layout);
+}
+
+/// The library's look of formatted text, except for table cells: it expects their
+/// padding in pixels, so with a rem other than 16 pixels, text that fits would wrap.
+pub fn prose(theme: &Theme, color: Hsla) -> TextViewStyle {
+    let rounded = || StyleRefinement::default().rounded(theme.radius);
+    TextViewStyle::default()
+        .with_foreground(color)
+        .with_muted_foreground(theme.muted_foreground)
+        .with_link(theme.link)
+        .with_link_hover(theme.link_hover)
+        .with_selection(theme.selection)
+        .with_code_background(theme.muted)
+        .with_border(theme.border)
+        .with_code_block(rounded())
+        .with_table(rounded())
+        .with_table_head(
+            StyleRefinement::default()
+                .bg(theme.table_head)
+                .text_color(theme.table_head_foreground),
+        )
+        .with_table_cell(StyleRefinement::default().px(px(12.)))
+        .with_table_row_hover(theme.table_hover)
+        .with_inline_code(HighlightStyle {
+            background_color: Some(theme.accent),
+            ..HighlightStyle::default()
+        })
+        .with_dark(theme.is_dark())
 }
 
 /// Follows the light or dark appearance of the system.
@@ -26,13 +58,13 @@ pub fn follow_system(window: &mut Window, cx: &mut App) {
     Theme::sync_system_appearance(Some(window), cx);
 }
 
-fn customize(config: &ThemeConfig, colors: &Value, mode: &str, size: u8) -> Rc<ThemeConfig> {
+fn customize(config: &ThemeConfig, colors: &Value, mode: &str, layout: Layout) -> Rc<ThemeConfig> {
     let mut changed = serde_json::to_value(config).expect("a theme is plain data");
-    changed["font.size"] = size.into();
+    changed["font.size"] = layout.rem().into();
     changed["radius"] = 4.into();
     changed["radius.lg"] = 6.into();
     changed["shadow"] = false.into();
-    changed["mono_font.size"] = (f32::from(size) * CODE_SCALE).into();
+    changed["mono_font.size"] = (f32::from(layout.size) * CODE_SCALE).into();
     for (name, color) in colors[mode].as_object().into_iter().flatten() {
         changed["colors"][name] = color.clone();
     }

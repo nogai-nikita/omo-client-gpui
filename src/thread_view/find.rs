@@ -180,23 +180,25 @@ impl ThreadView {
     ) -> impl IntoElement + use<> {
         let tight = self.composer_layout.is_some_and(|l| l.tight);
         let actions = if focus { 9. } else { 3. };
-        let size = f32::from(crate::layout::Layout::get(cx).size);
+        let layout = Layout::get(cx);
+        let size = layout.rem();
         let reserved = if controls { 140. / size } else { 0. };
         // The title starts where the messages do.
-        let start = ((width - READING_WIDTH.0) / 2.).max(0.) * size + 12.;
+        let beside = (width * size - f32::from(layout.reading_width())) / 2.;
+        let start = beside.max(0.) + f32::from(layout.margin());
         let start = start.max(inset);
         TitleBar::new()
             .window_controls(controls)
             .pl(px(start))
-            .h(rems(if tight { 2. } else { 2.5 }))
+            .h(if tight { px(32.) } else { TITLE_HEIGHT })
             .bg(cx.theme().background)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .max_w(rems((width - actions - reserved - start / size).max(1.)))
-                    .px_2()
-                    .text_sm()
+                    .pr_2()
+                    .text_size(rems(1.))
                     .font_semibold()
                     .truncate()
                     .child(self.title.clone()),

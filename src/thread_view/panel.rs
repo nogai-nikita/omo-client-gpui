@@ -6,7 +6,7 @@ use gpui_kit::{
 };
 
 use super::{inspector::Inspector, *};
-use crate::layout::{self, Layout, Side};
+use crate::layout::{self, Side};
 
 /// Reserve space for window controls when no sidebar holds them.
 pub fn window_bar(window: &Window, cx: &App) -> Option<impl IntoElement + use<>> {
@@ -216,6 +216,8 @@ impl ThreadView {
         });
         let git = self.git.as_ref().map(|git| {
             let line = h_flex()
+                .px_4()
+                .pb_2()
                 .gap_1()
                 .text_xs()
                 .font_family(cx.theme().mono_font_family.clone())
@@ -234,7 +236,6 @@ impl ThreadView {
                     .role(Role::Button)
                     .aria_label(format!("Show {} changed files", git.changed))
                     .cursor_pointer()
-                    .occlude()
                     .underline()
                     .text_color(link)
                     .hover(move |text| text.text_color(hover))
@@ -246,28 +247,25 @@ impl ThreadView {
         // On Windows, the window buttons take the end of this row.
         let (name_width, end) = if cfg!(windows) {
             (
-                Layout::get(cx).panel - 3. - 130. / f32::from(Layout::get(cx).size),
+                Layout::get(cx).panel - 3. - 130. / Layout::get(cx).rem(),
                 0.,
             )
         } else {
             (Layout::get(cx).panel - 6., 0.5)
         };
-        TitleBar::new()
-            .h(rems(3.25))
+        let title = TitleBar::new()
+            .h(TITLE_HEIGHT)
             .pl_4()
             .pr(rems(end))
             .border_0()
             .bg(cx.theme().sidebar)
             .child(
-                v_flex()
+                div()
                     .w(rems(name_width))
-                    .child(
-                        div()
-                            .font_semibold()
-                            .truncate()
-                            .child(name.unwrap_or("Thread".into())),
-                    )
-                    .children(git),
+                    .text_size(rems(1.))
+                    .font_semibold()
+                    .truncate()
+                    .child(name.unwrap_or("Thread".into())),
             )
             .child(
                 Button::new("hide-panel")
@@ -277,7 +275,8 @@ impl ThreadView {
                     .tooltip("Hide panel")
                     .accessibility_label("Hide panel")
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_panel(window, cx))),
-            )
+            );
+        v_flex().flex_none().child(title).children(git)
     }
 
     /// Stands for the panel while it's hidden, and opens it.

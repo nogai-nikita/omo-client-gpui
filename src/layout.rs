@@ -2,9 +2,9 @@
 use anyhow::Result;
 use gpui_kit::{
     App, AppContext as _, Axis, Context, DragMoveEvent, Global, InteractiveElement as _,
-    IntoElement, MouseButton, Render, Window,
+    IntoElement, MouseButton, Pixels, Render, Window,
     component::resizable::{HandleEdge, resize_handle},
-    div,
+    div, px,
 };
 use serde_json::{Value, json};
 
@@ -15,6 +15,11 @@ const CHAT: f32 = 32.;
 const LIST: f32 = 16.25;
 const PANEL: f32 = 18.75;
 const RAIL: f32 = 2.5;
+/// The size of what is around the conversation, compared to its text.
+const FRAME: f32 = 16. / 18.;
+/// The title rows of the list, the thread, and the panel. The window buttons of macOS
+/// are in the middle of this height, whatever the text size is.
+pub const TITLE_HEIGHT: Pixels = px(44.);
 
 pub struct SettingsFile(pub std::path::PathBuf);
 impl Global for SettingsFile {}
@@ -83,8 +88,24 @@ impl Layout {
         Ok(())
     }
 
+    /// The size of a rem outside the conversation.
+    pub fn rem(self) -> f32 {
+        (f32::from(self.size) * FRAME).max(14.)
+    }
+
+    /// The most width that the messages and the message box take. Lines get at most
+    /// about 90 characters, because longer ones are hard to read.
+    pub fn reading_width(self) -> Pixels {
+        px(f32::from(self.size) * 46.)
+    }
+
+    /// The space beside the messages and the message box.
+    pub fn margin(self) -> Pixels {
+        px(f32::from(self.size) * 1.25)
+    }
+
     pub fn width(self, window: &Window) -> f32 {
-        f32::from(window.viewport_size().width) / f32::from(self.size)
+        f32::from(window.viewport_size().width) / self.rem()
     }
 
     pub fn narrow(width: f32) -> bool {
@@ -172,7 +193,7 @@ pub fn divider(side: Side) -> impl IntoElement {
                 return;
             }
             let mut layout = Layout::get(cx);
-            let x = f32::from(event.event.position.x) / f32::from(layout.size);
+            let x = f32::from(event.event.position.x) / layout.rem();
             layout.resize(side, layout.width(window), x);
             layout.dragging = true;
             cx.set_global(layout);

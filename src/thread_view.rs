@@ -44,6 +44,7 @@ use crate::{
     engine::{self, APPROVAL_MODES, Engine, EngineConfig, EngineEvent, Source},
     folder::{self, Git},
     goal::{self, Goal},
+    layout::{Layout, TITLE_HEIGHT},
     menu::Menu,
     oneoff, outbox,
     picker::{self, Entry},
@@ -51,7 +52,7 @@ use crate::{
     prompts,
     reveal::Reveal,
     subagents::{self, Subagent},
-    threads, tools,
+    theme, threads, tools,
     transcript::{Changed, Item, Sent, Task as Todo, TaskStatus, ToolStatus, Transcript},
     usage::{self, Level, Usage},
     widgets::{self, Block, Tone, Widget},
@@ -78,12 +79,8 @@ pub use scroll::Place;
 pub use session::ThreadEvent;
 use session::{Dialog, Model, Phase, Question, Queued, Request, Session};
 
-/// The most width that the messages and the message box take. Lines get at most about
-/// 90 characters, because longer ones are hard to read.
-const READING_WIDTH: Rems = Rems(46.);
-
 /// From this width, the message box has room for the name of the Steer button.
-const ROOMY_WIDTH: f32 = 52.;
+const ROOMY_WIDTH: f32 = 58.;
 
 /// Often enough to look continuous, because each bit also fades in.
 const REVEAL_INTERVAL: Duration = Duration::from_millis(30);
@@ -2617,6 +2614,12 @@ impl ThreadView {
                         .child(button)
                 };
                 let view = cx.entity();
+                let color = if progress {
+                    cx.theme().muted_foreground
+                } else {
+                    cx.theme().foreground
+                };
+                let prose = theme::prose(cx.theme(), color);
                 let done = !self.reveals.contains_key(&ix)
                     && !self.session.transcript.streaming().contains(&ix);
                 let copy = Clipboard::new(("copy", ix))
@@ -2640,6 +2643,7 @@ impl ThreadView {
                     )
                     .child(
                         TextView::new(&state)
+                            .style(prose)
                             .selectable(true)
                             .on_link_click(move |link, _, window, cx| {
                                 view.update(cx, |this, cx| this.open_link(link, window, cx));
@@ -2941,7 +2945,7 @@ impl ThreadView {
                     .id("dialog-change")
                     .max_h(rems(room))
                     .overflow_y_scroll()
-                    .text_xs()
+                    .text_sm()
                     .font_family(theme.mono_font_family.clone())
                     .children(lines),
             )
@@ -3171,7 +3175,7 @@ impl Render for ThreadView {
 
         let paste = view.clone();
         let open = self.panel_open(window, cx);
-        let layout = crate::layout::Layout::get(cx);
+        let layout = Layout::get(cx);
         let width = layout.width(window);
         let chat_width = width
             - layout.left(width)
@@ -3180,9 +3184,9 @@ impl Render for ThreadView {
             } else {
                 0.
             };
-        let compact = chat_width < 40.;
+        let compact = chat_width < 47.;
         let suggestions = self.suggestions(cx);
-        let height = f32::from(window.viewport_size().height) / f32::from(layout.size);
+        let height = f32::from(window.viewport_size().height) / layout.rem();
         let fit = ComposerLayout::fit(chat_width, height, !suggestions.is_empty());
         if self.composer_layout != Some(fit) {
             self.composer_layout = Some(fit);
@@ -3204,7 +3208,7 @@ impl Render for ThreadView {
         // Without the list, the window buttons of macOS reach into the conversation.
         let mac_inset = cfg!(target_os = "macos") && !layout.list_open(width);
         let inset = if mac_inset {
-            80. - layout.left(width) * f32::from(layout.size)
+            88. - layout.left(width) * layout.rem()
         } else {
             0.
         };
@@ -3255,9 +3259,9 @@ impl Render for ThreadView {
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(READING_WIDTH)
+                    .max_w(layout.reading_width())
                     .mx_auto()
-                    .px_5()
+                    .px(layout.margin())
                     .pt_1()
                     .pb_3()
                     .gap_2()
@@ -3385,6 +3389,7 @@ impl Render for ThreadView {
                                     }))
                                     .child(
                                         Textarea::new(&self.input)
+                                            .text_size(rems(1.))
                                             .appearance(false)
                                             .bordered(false)
                                             .disabled(self.session.phase == Phase::Stopped)

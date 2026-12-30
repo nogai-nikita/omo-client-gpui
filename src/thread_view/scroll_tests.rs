@@ -365,7 +365,10 @@ const EVENTS: [Event; 16] = [
     ("the text gets bigger", |rig| {
         let view = rig.view.clone();
         rig.window(|window, cx| {
-            window.set_rem_size(px(18.));
+            let mut layout = Layout::get(cx);
+            layout.size = 22;
+            cx.set_global(layout);
+            window.set_rem_size(px(layout.rem()));
             view.update(cx, |view, cx| view.layout_changed(cx));
         });
     }),

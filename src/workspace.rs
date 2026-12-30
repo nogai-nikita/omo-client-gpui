@@ -128,7 +128,7 @@ impl Row {
         match self {
             Self::Heading(_) => 2.,
             Self::Fold(..) => 2.25,
-            Self::Draft(_) | Self::Thread(..) => 3.25,
+            Self::Draft(_) | Self::Thread(..) => 3.,
         }
     }
 
@@ -208,7 +208,7 @@ impl Workspace {
         let panel = Layout::load(cx);
         let layout = panel.as_ref().copied().unwrap_or_default();
         cx.set_global(layout);
-        theme::set_size(layout.size, cx);
+        theme::set_size(layout, cx);
         theme::follow_system(window, cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads"));
         if start.is_none() {
@@ -300,7 +300,7 @@ impl Workspace {
             return;
         }
         if layout.size != previous.size {
-            theme::set_size(layout.size, cx);
+            theme::set_size(layout, cx);
             theme::follow_system(window, cx);
         }
         if let Err(error) = layout.apply(cx) {
@@ -1081,10 +1081,9 @@ impl Workspace {
             .role(Role::Button)
             .aria_label(title.clone())
             .w_full()
-            .h(rems(3.25))
+            .h(rems(3.))
             .px_3()
             .justify_center()
-            .gap_1()
             .rounded_sm()
             .border_1()
             .border_color(gpui_kit::transparent_black())
@@ -1185,7 +1184,6 @@ impl Workspace {
             .flex_1()
             .h_full()
             .justify_center()
-            .gap_1()
             .cursor_pointer()
             .role(Role::Button)
             .aria_label(title.clone())
@@ -1243,7 +1241,7 @@ impl Workspace {
             .id(SharedString::from(format!("thread-{}", thread.session_id)))
             .relative()
             .w_full()
-            .h(rems(3.25))
+            .h(rems(3.))
             .pl_3()
             .pr_1()
             .gap_1()
@@ -1407,7 +1405,11 @@ impl Render for Workspace {
                     .flex_none()
                     .bg(theme.sidebar)
                     .items_center()
-                    .pt(rems(if cfg!(target_os = "macos") { 2.75 } else { 0.5 }))
+                    .pt(if cfg!(target_os = "macos") {
+                        layout::TITLE_HEIGHT
+                    } else {
+                        px(8.)
+                    })
                     .child(
                         Button::new("show-list")
                             .ghost()
@@ -1429,7 +1431,7 @@ impl Render for Workspace {
                     .child(
                         TitleBar::new()
                             .window_controls(false)
-                            .h(rems(3.25))
+                            .h(layout::TITLE_HEIGHT)
                             .pr_2()
                             .border_0()
                             .bg(theme.sidebar)
@@ -1886,7 +1888,7 @@ mod tests {
                 window.press(key, cx);
                 window.render_frame(cx);
                 let layout = Layout::get(cx);
-                assert_eq!(cx.theme().font_size, px(f32::from(layout.size)));
+                assert_eq!(cx.theme().font_size, px(layout.rem()));
                 layout
             })
             .unwrap()
