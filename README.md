@@ -201,9 +201,11 @@ The right panel shows the working folder, Git branch, and changed file count. Se
 | **Subagents** | Stop individual agents started by the main agent, or select **Output** to read what they wrote. |
 | **In the background** | Track commands and watches that keep a thread in **Waiting**. **Stop** ends one job. omo can’t end one of several commands alone, so **Ask to stop** sends the agent a request instead. **Stop all** ends all commands and running code. For running code, **Output** shows what it printed. If a command keeps printing numbers, omo draws charts of its progress. |
 | **MCP servers** | See which servers don’t work, and why. To see all of them, select **Show all**. |
-| **Limits used** | Check subscription usage across threads or select **Accounts** to sign in and manage accounts and API keys. |
+| **Limits used** | Check subscription usage across threads, with the provider of the thread’s model first. Point to a limit to read it as a sentence. Select **Accounts** to sign in and manage accounts and API keys. |
 
-**Connected** with **Limits unavailable** means the engine hasn’t supplied usage figures. It doesn’t mean your quota is exhausted. If a sign-in is rejected, select **Sign in** and continue in your browser. After a blocked account’s limit resets, select **Unblock** and resend your message.
+A limit turns yellow from 90%. It also turns yellow from 50% if you use it faster than its time passes, because it would then run out before it resets. If that happens to the provider you use, a warning also appears above the message box. With several accounts, it appears only when none of them has room. If you close the warning, it stays away until the limit resets, is used up, or you restart Vellkite.
+
+After a limit resets, it can take a few minutes until omo has new numbers. **Limits unavailable** means the engine hasn’t supplied usage figures. It doesn’t mean your quota is exhausted. If a sign-in is rejected, select **Sign in** and continue in your browser. After a blocked account’s limit resets, select **Unblock** and resend your message.
 
 ### Manage accounts and API keys
 

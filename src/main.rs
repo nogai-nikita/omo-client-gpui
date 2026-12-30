@@ -11,6 +11,7 @@ mod folder;
 mod goal;
 mod host;
 mod layout;
+mod limits;
 mod menu;
 mod notify;
 mod oneoff;

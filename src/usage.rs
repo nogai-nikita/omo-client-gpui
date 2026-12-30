@@ -1,6 +1,5 @@
 //! How full a thread's context is, what the thread used, and what the accounts have left.
 
-use chrono::{DateTime, Local};
 use serde_json::Value;
 
 use crate::transcript::{Compaction, Stats};
@@ -11,7 +10,7 @@ pub struct Usage {
     pub show_compaction: bool,
     stats: Value,
     /// The latest report of each subscription account.
-    accounts: Vec<Value>,
+    pub accounts: Vec<Value>,
 }
 
 /// How close a limit or the end of the context is.
@@ -127,35 +126,6 @@ impl Usage {
             .as_u64()
             .unwrap_or_default()
     }
-
-    /// The limits of a provider's accounts.
-    pub fn limits(&self, provider: &str) -> Vec<Limit> {
-        let accounts = self.accounts.iter();
-        let mut limits: Vec<_> = accounts
-            .filter(|account| account["provider"] == provider)
-            .flat_map(|account| account["windows"].as_array().into_iter().flatten())
-            .filter_map(|window| {
-                let resets = window["resetsAt"].as_str();
-                let resets = resets.and_then(|time| time.parse::<DateTime<Local>>().ok());
-                Some(Limit {
-                    label: window["label"].as_str().unwrap_or_default().into(),
-                    percent: window["usedPercent"].as_f64()?,
-                    resets: resets.map(|time| time.format("%a %H:%M").to_string()),
-                })
-            })
-            .collect();
-        limits.sort_by(|a, b| a.label.cmp(&b.label));
-        limits
-    }
-}
-
-/// How much of a subscription is used.
-#[derive(Debug, PartialEq)]
-pub struct Limit {
-    /// The time that the limit covers, such as `5h`.
-    pub label: String,
-    pub percent: f64,
-    pub resets: Option<String>,
 }
 
 pub fn provider_name(provider: &str) -> &str {
@@ -293,13 +263,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_limits_are_not_zero_usage() {
-        let mut usage = Usage::default();
-        usage.set_accounts(&json!([{"provider":"p", "windows":[{"usedPercent":null}]}]));
-        assert!(usage.limits("p").is_empty());
-    }
-
-    #[test]
     fn keeps_the_latest_report_of_each_account() {
         let report = |provider: &str, used: u64| {
             json!({"provider": provider, "account": "default",
@@ -311,12 +274,12 @@ mod tests {
             report("chatgpt-subscription", 13)
         ]));
         usage.update_account(&report("anthropic-subscription", 8));
-        let limit = |percent: f64| Limit {
-            label: "5h".into(),
-            percent,
-            resets: None,
-        };
-        assert_eq!(usage.limits("anthropic-subscription"), [limit(8.)]);
-        assert_eq!(usage.limits("chatgpt-subscription"), [limit(13.)]);
+        assert_eq!(
+            usage.accounts,
+            [
+                report("chatgpt-subscription", 13),
+                report("anthropic-subscription", 8)
+            ]
+        );
     }
 }

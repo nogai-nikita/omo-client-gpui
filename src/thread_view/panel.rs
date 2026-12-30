@@ -2,7 +2,7 @@
 
 use gpui_kit::{
     Hsla,
-    component::{TitleBar, progress::Progress},
+    component::{TitleBar, progress::Progress, tooltip::Tooltip},
 };
 
 use super::{inspector::Inspector, *};
@@ -822,7 +822,8 @@ impl ThreadView {
         let view = cx.entity();
         let sign_in = Button::new("sign-in")
             .ghost()
-            .small()
+            .xsmall()
+            .px_0()
             .label("Accounts")
             .disabled(self.session.phase != Phase::Ready || self.session.signing_in.is_some())
             .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
@@ -842,66 +843,36 @@ impl ThreadView {
                 }))
             });
         let mut rows = Vec::new();
-        for provider in accounts::PROVIDERS {
-            let name = usage::provider_name(provider);
-            let limits = self.session.usage.limits(provider);
-            let connected = self.session.signed_in.contains(provider);
-            if !connected && limits.is_empty() {
+        // The model's provider matters most now.
+        let mut providers = accounts::PROVIDERS;
+        providers.sort_by_key(|provider| *provider != self.session.provider);
+        for provider in providers {
+            let accounts = limits::accounts(&self.session.usage.accounts, provider);
+            if accounts.is_empty() && !self.session.signed_in.contains(provider) {
                 continue;
             }
-            let mut account = v_flex().gap_2().child(
-                h_flex()
-                    .justify_between()
-                    .child(div().font_medium().child(name))
-                    .children(connected.then(|| {
-                        h_flex()
-                            .text_xs()
-                            .gap_1()
+            let several = accounts.len() > 1;
+            let mut row = v_flex()
+                .gap_1()
+                .text_xs()
+                .child(div().font_medium().child(usage::provider_name(provider)));
+            if accounts.iter().all(|account| account.limits.is_empty()) {
+                row = row.child(div().text_color(muted).child("Limits unavailable"));
+            }
+            for (ix, account) in accounts.into_iter().enumerate() {
+                let name = several.then(|| account.name.clone());
+                row = row
+                    .children(name.map(|name| div().text_color(muted).truncate().child(name)))
+                    .children(account.limits.iter().enumerate().map(|(limit_ix, limit)| {
+                        limit_row((provider, ix * 100 + limit_ix), limit, cx)
+                    }))
+                    .children(account.error.map(|error| {
+                        div()
                             .text_color(muted)
-                            .child(Icon::new(IconName::Check).size(rems(0.75)))
-                            .child("Connected")
-                    })),
-            );
-            if limits.is_empty() {
-                account = account.child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child("Limits unavailable"),
-                );
+                            .child(format!("The last update failed: {error}"))
+                    }));
             }
-            for (ix, limit) in limits.into_iter().enumerate() {
-                let (bar, color) = colors(Level::of(limit.percent), cx);
-                let progress = Progress::new((provider, ix))
-                    .small()
-                    .accessibility_label(format!("{name} {} used", limit.label))
-                    .value(limit.percent as f32)
-                    .color(bar);
-                account =
-                    account.child(
-                        v_flex()
-                            .gap_1()
-                            .text_xs()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(div().min_w_0().truncate().child(limit.label))
-                                    .child(
-                                        div()
-                                            .ml_auto()
-                                            .flex_none()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_color(color)
-                                            .child(usage::percentage(limit.percent)),
-                                    ),
-                            )
-                            .child(meter(progress, cx))
-                            .children(limit.resets.map(|time| {
-                                div().text_color(muted).child(format!("Resets {time}"))
-                            })),
-                    );
-            }
-            rows.push(account);
+            rows.push(row);
         }
         section("Limits used", Some(sign_in.into_any_element()), cx)
             .children(rows.is_empty().then(|| {
@@ -912,6 +883,51 @@ impl ThreadView {
             }))
             .children(rows)
     }
+}
+
+/// How much of a limit is used, and when it starts again. All rows have the same columns.
+fn limit_row(id: (&'static str, usize), limit: &limits::Limit, cx: &App) -> impl IntoElement {
+    let now = chrono::Local::now();
+    let muted = cx.theme().muted_foreground;
+    let sentence: SharedString = limit.sentence(now).into();
+    let row = h_flex().id(id).gap_2().child(
+        div()
+            .w(rems(4.75))
+            .flex_none()
+            .truncate()
+            .child(limit.name()),
+    );
+    if limit.is_over(now) {
+        return row.child(
+            div()
+                .text_color(muted)
+                .child("Reset, waiting for new numbers"),
+        );
+    }
+    let (bar, color) = colors(limit.level(now), cx);
+    let progress = Progress::new("used")
+        .small()
+        .accessibility_label(sentence.clone())
+        .value(limit.percent as f32)
+        .color(bar);
+    row.tooltip(move |window, cx| Tooltip::new(sentence.clone()).build(window, cx))
+        .child(div().flex_1().min_w_0().child(progress))
+        .child(
+            div()
+                .w(rems(2.25))
+                .flex_none()
+                .text_right()
+                .text_color(color)
+                .child(usage::percentage(limit.percent)),
+        )
+        .child(
+            div()
+                .w(rems(5.25))
+                .flex_none()
+                .text_right()
+                .text_color(muted)
+                .children(limit.resets(now)),
+        )
 }
 
 /// A subagent or a job: what it does, and details below.

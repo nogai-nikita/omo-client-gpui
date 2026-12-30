@@ -45,6 +45,7 @@ use crate::{
     folder::{self, Git},
     goal::{self, Goal},
     layout::{Layout, TITLE_HEIGHT},
+    limits,
     menu::Menu,
     oneoff, outbox,
     picker::{self, Entry},
@@ -2131,6 +2132,43 @@ impl ThreadView {
         )
     }
 
+    /// Says that the limits of the model's provider run short, also without the panel.
+    fn render_limit_warning(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let provider = &self.session.provider;
+        // An account that reached its limit has a message of its own.
+        let problems = &mut self.session.problems.iter();
+        if problems.any(|problem| problem.provider == *provider) {
+            return None;
+        }
+        let model = self.session.model_id.as_deref().unwrap_or_default();
+        let now = chrono::Local::now();
+        let warning = limits::warning(&self.session.usage.accounts, provider, model, now)?;
+        let closed = cx.try_global::<limits::Closed>();
+        if closed.is_some_and(|closed| closed.has(&warning, now)) {
+            return None;
+        }
+        let text = warning.text.clone();
+        let close = Button::new("close-limit-warning")
+            .ghost()
+            .small()
+            .icon(IconName::Close)
+            .accessibility_label("Close until the limit resets")
+            .tooltip("Close until the limit resets")
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.default_global::<limits::Closed>().close(&warning);
+                cx.notify();
+            }));
+        Some(
+            h_flex()
+                .gap_2()
+                .px_1()
+                .text_sm()
+                .text_color(cx.theme().warning)
+                .child(div().min_w_0().flex_1().child(text))
+                .child(close),
+        )
+    }
+
     /// The messages that the agent gets later. You can still change or remove them.
     fn render_queue(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let queue = &self.session.queue;
@@ -3254,6 +3292,7 @@ impl Render for ThreadView {
                     .when(fit.tight, |row| row.px_2().pb_1().gap_1())
                     .children(self.render_outage(cx))
                     .children(self.render_accounts(cx))
+                    .children(self.render_limit_warning(cx))
                     .children(self.render_trust(cx))
                     .children(self.render_paused(cx))
                     .children(self.render_queue(cx))
