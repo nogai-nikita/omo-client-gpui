@@ -118,6 +118,7 @@ struct Thread {
     busy: bool,
     asks: bool,
     waits: bool,
+    paused: bool,
     /// Whether someone must answer, and whether the work ended. None until known.
     known: Option<(bool, bool)>,
     told: Option<&'static str>,
@@ -167,6 +168,8 @@ impl Host<'_> {
                     let thread = self.threads.entry(handle.into()).or_default();
                     thread.id = id.into();
                     thread.busy = ["running", "compacting", "waiting_input"].contains(&status);
+                    // Only paused threads have one.
+                    thread.paused = record["hold"].is_object();
                 }
                 let changes = [
                     "rename",
@@ -203,6 +206,7 @@ impl Host<'_> {
             Thread { asks: true, .. } => Some("Needs an answer"),
             Thread { busy: true, .. } => Some("Working"),
             Thread { waits: true, .. } => Some("Waiting"),
+            Thread { paused: true, .. } => Some("Paused"),
             _ => None,
         };
         if std::mem::replace(&mut thread.told, status) != status {
@@ -274,6 +278,12 @@ mod tests {
         assert_eq!(told(), [is("a", None)]);
         host.receive(&status("a", "idle", "rename"));
         assert_eq!(told(), [Update::Listed]);
+        let mut held = status("a", "idle", "hold");
+        held["hold"] = json!({"kind": "stop", "key": "session_hold", "queueDepth": 0});
+        host.receive(&held);
+        assert_eq!(told(), [is("a", Some("Paused"))]);
+        host.receive(&status("a", "idle", "release"));
+        assert_eq!(told(), [is("a", None)]);
 
         let state = |state: &str, kind: &str| {
             json!({"type": "session_lifecycle", "sessionId": "a",

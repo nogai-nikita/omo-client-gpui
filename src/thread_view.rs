@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -95,6 +95,25 @@ const LATER_KEYS: &str = if cfg!(target_os = "macos") {
 } else {
     "Ctrl+Enter"
 };
+
+/// Answers an approval from the keyboard.
+const ALLOW_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌘⇧A"
+} else {
+    "Ctrl+Shift+A"
+};
+const DENY_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌘⇧D"
+} else {
+    "Ctrl+Shift+D"
+};
+
+/// How long an approval must be in view, and its keys released, before they answer it.
+/// Otherwise a held key would also answer the next one, which nobody has read.
+const UNREAD: Duration = Duration::from_millis(500);
+
+/// How many lines of a change an approval shows. The rest opens in the full window.
+const MAX_CHANGE_LINES: usize = 200;
 
 /// How many images a message or step shows before you open them.
 const MAX_THUMBNAILS: usize = 4;
@@ -195,6 +214,10 @@ pub struct ThreadView {
     /// Hides what you type for the agent's tools.
     secret_input: Entity<InputState>,
     answering: Option<String>,
+    /// The id of the question in view, and since when.
+    asked: Option<(String, Instant)>,
+    /// When a key for approvals was last pressed.
+    decided: Option<Instant>,
     /// The message box holds a new text for a message of the thread.
     revising: Option<Revising>,
     /// The engine takes the thread back to an earlier message.
@@ -324,6 +347,8 @@ impl ThreadView {
             queue_input,
             secret_input,
             answering: None,
+            asked: None,
+            decided: None,
             revising: None,
             rewinding: Task::ready(()),
             show_todos: false,
@@ -620,7 +645,7 @@ impl ThreadView {
         self.releasing = true;
         if self.session.phase != Phase::Ready || self.session.engine.is_none() {
             self.disconnect();
-        } else if self.session.status().is_some() {
+        } else if self.session.work().is_some() {
             // Closing the thread now would cancel an approval that waits for an answer.
             self.release_later(cx);
         } else if !self.session.engine.as_ref().is_some_and(Engine::is_own) {
@@ -755,7 +780,7 @@ impl ThreadView {
 
     /// Whether the thread can be read again from its file, and nothing else is lost.
     pub fn is_idle(&self, cx: &App) -> bool {
-        self.session.engine.is_none() && self.session.status().is_none() && !self.has_draft(cx)
+        self.session.engine.is_none() && self.session.work().is_none() && !self.has_draft(cx)
     }
 
     /// The first line of the draft, and the name of its folder.
@@ -1252,7 +1277,8 @@ impl ThreadView {
         } else if self.peeking {
             self.peeking = false;
             cx.notify();
-        } else if self.session.busy {
+        } else if self.session.busy && self.session.dialogs.is_empty() {
+            // While the agent asks something, only the Stop button ends the turn.
             self.stop(cx);
         }
     }
@@ -2263,6 +2289,27 @@ impl ThreadView {
         cx.notify();
     }
 
+    /// Answers the approval in view with one of its choices, unless it only just appeared.
+    pub fn decide(&mut self, choice: &str, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let pressed = self.decided.replace(now);
+        let Some(dialog) = self.session.dialogs.front() else {
+            return;
+        };
+        let read = |since: Instant| now.duration_since(since) >= UNREAD;
+        let seen = self.asked.as_ref().filter(|(id, _)| *id == dialog.id);
+        if dialog.permission.is_none()
+            || !seen.is_some_and(|(_, since)| read(*since))
+            || !pressed.is_none_or(read)
+        {
+            return;
+        }
+        let choice = dialog.choices.iter().position(|(label, _)| label == choice);
+        if let Some(choice) = choice {
+            self.answer(choice, cx);
+        }
+    }
+
     /// Runs an update of the transcript and brings the list and Markdown in line with it.
     fn change(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut Self) -> Vec<Changed>) {
         let known = self.session.transcript.items().len();
@@ -2768,8 +2815,49 @@ impl ThreadView {
             )
     }
 
-    fn render_dialog(&self, dialog: &Dialog, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The lines that a call would write. They scroll in this many rems.
+    fn render_change(&self, change: &Arc<str>, room: f32, cx: &Context<Self>) -> Div {
+        let (theme, count) = (cx.theme(), change.lines().count());
+        let lines = change.lines().take(MAX_CHANGE_LINES).map(|line| {
+            div()
+                .min_h(rems(1.))
+                .when(line.starts_with('-'), |row| row.text_color(theme.danger))
+                .child(line.to_string())
+        });
+        v_flex()
+            .p_2()
+            .gap_1()
+            .rounded_md()
+            .bg(theme.muted)
+            // Messages in the thread count from the start.
+            .child(self.output_bar(usize::MAX, "Change", change.clone(), cx))
+            .children((count > MAX_CHANGE_LINES).then(|| {
+                div().text_xs().child(format!(
+                    "Showing {MAX_CHANGE_LINES} of {count} lines. Open the change to see all of it."
+                ))
+            }))
+            .child(
+                v_flex()
+                    .id("dialog-change")
+                    .max_h(rems(room))
+                    .overflow_y_scroll()
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .children(lines),
+            )
+    }
+
+    fn render_dialog(
+        &self,
+        dialog: &Dialog,
+        room: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let typed = dialog.typed.is_some() || !dialog.questions.is_empty();
+        let approval = dialog.permission.is_some();
+        let change = dialog.tool.as_ref().filter(|_| approval);
+        let change = change.and_then(|call| self.session.transcript.proposed_change(call));
+        let unknown = change.is_none() && dialog.permission.as_deref() == Some("edit");
         v_flex()
             .gap_2()
             .p_3()
@@ -2804,6 +2892,13 @@ impl ThreadView {
                             .map(|(ix, question)| self.render_question(ix, question, cx)),
                     ),
             )
+            .children(change.map(|change| self.render_change(change, room, cx)))
+            .children(unknown.then(|| {
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().warning)
+                    .child("omo didn't say what would change in the file.")
+            }))
             // Stays in view however long the code above is.
             .when(!dialog.details.is_empty(), |pane| {
                 pane.child(
@@ -2844,15 +2939,25 @@ impl ThreadView {
                             .iter()
                             .enumerate()
                             .map(|(choice, (label, _))| {
-                                Button::new(("choice", choice))
-                                    .outline()
-                                    .label(label.clone())
-                                    .on_click(
-                                        cx.listener(move |this, _, _, cx| this.answer(choice, cx)),
-                                    )
+                                let button = Button::new(("choice", choice)).label(label.clone());
+                                let button = match &**label {
+                                    "Allow once" if approval => button.primary(),
+                                    "Deny" => button.outline(),
+                                    _ if approval => button.ghost(),
+                                    _ => button.outline(),
+                                };
+                                button.on_click(
+                                    cx.listener(move |this, _, _, cx| this.answer(choice, cx)),
+                                )
                             }),
                     ),
             )
+            .children(approval.then(|| {
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("{ALLOW_KEYS} allows once · {DENY_KEYS} denies"))
+            }))
     }
 }
 
@@ -2933,6 +3038,11 @@ fn diff_height(text: &str) -> Rems {
 impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prepare_answer(window, cx);
+        let front = self.session.dialogs.front().map(|dialog| &dialog.id);
+        if front != self.asked.as_ref().map(|(id, _)| id) {
+            let now = cx.background_executor().now();
+            self.asked = front.map(|id| (id.clone(), now));
+        }
         if self.editing.is_none() && self.queue_input.focus_handle(cx).is_focused(window) {
             self.focus(window, cx);
         }
@@ -3089,7 +3199,7 @@ impl Render for ThreadView {
                         self.session
                             .dialogs
                             .front()
-                            .map(|dialog| self.render_dialog(dialog, cx)),
+                            .map(|dialog| self.render_dialog(dialog, (height * 0.25).max(4.), cx)),
                     )
                     .children(self.reading_file.is_some().then(|| {
                         let count = self.pending_files.len() + 1;
@@ -3175,13 +3285,9 @@ impl Render for ThreadView {
                                                 Some(this.input.read(cx).value().to_string());
                                             cx.stop_propagation();
                                             cx.notify();
-                                        } else if this.peeking {
+                                        } else if this.peeking || this.session.busy {
                                             cx.stop_propagation();
-                                            this.peeking = false;
-                                            cx.notify();
-                                        } else if this.session.busy {
-                                            cx.stop_propagation();
-                                            this.stop(cx);
+                                            this.escape(cx);
                                         }
                                     }))
                                     .child(
@@ -3340,8 +3446,6 @@ impl Render for ThreadView {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use gpui_kit::{App, TestAppContext, base::Root, test::TestWindowExt as _};
 
     use super::*;
@@ -3627,6 +3731,58 @@ mod tests {
             assert!(view.session.trust.is_none());
         });
         assert_eq!(next()["type"], "get_commands");
+    }
+
+    #[gpui_kit::test]
+    fn keys_answer_only_an_approval_that_was_in_view(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (engine, sent) = Engine::recording();
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let thread = cx.new(|cx| ThreadView::new(window, cx));
+            view = Some(thread.clone());
+            Root::new(thread, window, cx)
+        });
+        let view = view.unwrap();
+        view.update(cx, |view, cx| {
+            view.session.phase = Phase::Ready;
+            view.session.engine = Some(engine);
+            view.session.busy = true;
+            for id in ["a", "b"] {
+                let approval = json!({"type": "extension_ui_request", "id": id,
+                    "method": "select", "options": ["Allow once", "Deny"],
+                    "permissionRequest": {"permission": "edit"}});
+                view.receive(vec![EngineEvent::Record(approval)], cx);
+            }
+        });
+        let show = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        };
+        let press = |choice: &str, cx: &mut TestAppContext| {
+            view.update(cx, |view, cx| view.decide(choice, cx));
+            let answer = sent.try_recv().ok()?;
+            let answer: Value = serde_json::from_str(&answer).unwrap();
+            Some((answer["id"].to_string(), answer["value"].to_string()))
+        };
+        let answered = |id: &str, value: &str| Some((format!("\"{id}\""), format!("\"{value}\"")));
+
+        show(cx);
+        assert_eq!(press("Allow once", cx), None);
+        cx.executor().advance_clock(UNREAD);
+        assert_eq!(press("Allow once", cx), answered("a", "Allow once"));
+        // The key is still down when the next one appears.
+        show(cx);
+        for _ in 0..3 {
+            cx.executor().advance_clock(UNREAD / 2);
+            assert_eq!(press("Allow once", cx), None);
+        }
+        cx.executor().advance_clock(UNREAD);
+        view.update(cx, |view, cx| view.escape(cx));
+        assert!(sent.try_recv().is_err());
+        assert_eq!(press("Deny", cx), answered("b", "Deny"));
+        view.update(cx, |view, cx| view.escape(cx));
+        assert!(sent.try_recv().unwrap().contains("abort"));
     }
 
     #[gpui_kit::test]

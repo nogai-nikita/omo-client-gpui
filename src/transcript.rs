@@ -192,6 +192,8 @@ pub struct Details {
     pub entry: Option<String>,
     /// The file of an HTML page that the agent made for you.
     pub page: Option<PathBuf>,
+    /// What a call that hasn't ended is about to write, for you to approve.
+    change: Option<Arc<str>>,
 }
 
 #[derive(Default)]
@@ -258,6 +260,12 @@ impl Transcript {
 
     pub fn details(&self, ix: usize) -> Option<&Details> {
         self.details.get(&ix)
+    }
+
+    /// What the tool call with this id is about to write. None if it writes nothing, or
+    /// if the call isn't in the thread, because code made it.
+    pub fn proposed_change(&self, call: &str) -> Option<&Arc<str>> {
+        self.details.get(self.tools.get(call)?)?.change.as_ref()
     }
 
     /// Shows a sent message, if it isn't shown yet, instead of waiting for the engine.
@@ -865,6 +873,7 @@ impl Transcript {
             .as_str()
             .filter(|_| name == "bash")
             .map(str::to_owned);
+        info.change = proposed_change(name.as_str().unwrap_or_default(), args).map(Arc::from);
         self.items.push(Item::Tool {
             name: name.as_str().unwrap_or("tool").into(),
             summary: summarize(args),
@@ -892,6 +901,8 @@ impl Transcript {
                 .filter(|&start| at >= start)
                 .map(|start| (at - start) as u64)
         });
+        // The patch in the result says what really changed.
+        info.change = None;
         info.exit = result["details"]["exitCode"]
             .as_i64()
             .or(result["exitCode"].as_i64());
@@ -976,6 +987,28 @@ pub fn text_of(message: &Value) -> String {
     texts.join("\n")
 }
 
+/// What a call would write, with `-` before old lines and `+` before new ones.
+fn proposed_change(name: &str, args: &Value) -> Option<String> {
+    let marked = |mark: char, text: &Value| -> Vec<String> {
+        let lines = text.as_str().unwrap_or_default().lines();
+        lines.map(|line| format!("{mark}{line}")).collect()
+    };
+    match name {
+        "write" => Some(marked('+', &args["content"]).join("\n")),
+        "edit" => {
+            let edits = args["edits"].as_array()?.iter();
+            let edits = edits.map(|edit| {
+                let mut lines = marked('-', &edit["oldText"]);
+                lines.extend(marked('+', &edit["newText"]));
+                lines.join("\n")
+            });
+            Some(edits.collect::<Vec<_>>().join("\n\n"))
+        }
+        "apply_patch" => args["input"].as_str().map(str::to_owned),
+        _ => None,
+    }
+}
+
 /// The argument that best says what a call does, on one line.
 fn summarize(args: &Value) -> String {
     let known = [
@@ -1047,6 +1080,27 @@ mod tests {
         let fixed = end(json!([{"type": "text", "text": "Hello"}]));
         assert_eq!(thread.apply(&fixed), Some(Changed(0)));
         assert_eq!(thread.items(), [Item::Assistant("Hello".into())]);
+    }
+
+    #[test]
+    fn knows_what_a_call_would_write_until_it_ends() {
+        let mut thread = Transcript::default();
+        let edits = json!([{"oldText": "a\nb", "newText": "c"}, {"oldText": "d", "newText": ""}]);
+        for (id, name, args) in [
+            ("w", "write", json!({"path": "x", "content": "one\ntwo\n"})),
+            ("e", "edit", json!({"path": "x", "edits": edits})),
+            ("r", "read", json!({"path": "x"})),
+        ] {
+            thread.apply(&json!({"type": "tool_execution_start", "toolCallId": id,
+                "toolName": name, "args": args}));
+        }
+        let change = |thread: &Transcript, id| thread.proposed_change(id).map(|c| c.to_string());
+        assert_eq!(change(&thread, "w").as_deref(), Some("+one\n+two"));
+        assert_eq!(change(&thread, "e").as_deref(), Some("-a\n-b\n+c\n\n-d"));
+        assert_eq!(change(&thread, "r"), None);
+        thread.apply(&json!({"type": "tool_execution_end", "toolCallId": "w",
+            "result": {"content": "ok"}, "isError": false}));
+        assert_eq!(change(&thread, "w"), None);
     }
 
     #[test]

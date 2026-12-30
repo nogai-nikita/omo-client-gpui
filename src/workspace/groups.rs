@@ -33,9 +33,22 @@ pub(super) fn relative_time(active: i64, now: i64) -> String {
 
 /// Input is newest first. Preserve that order both within groups and between
 /// projects, keeping pinned threads above them, and completed and archived ones below.
-pub(super) fn rows(threads: &[ThreadInfo], by_project: bool, shown: &HashSet<Fold>) -> Vec<Row> {
+/// Threads that wait for your answer are above all others.
+pub(super) fn rows(
+    threads: &[ThreadInfo],
+    by_project: bool,
+    shown: &HashSet<Fold>,
+    asks: impl Fn(&ThreadInfo) -> bool,
+) -> Vec<Row> {
     let today = Local::now().date_naive();
+    let (asking, threads): (Vec<_>, Vec<_>) = threads.iter().partition(|thread| asks(thread));
     let mut rows = Vec::new();
+    if !asking.is_empty() {
+        rows.push(Row::Heading("Needs you".into()));
+    }
+    let asking = asking.into_iter();
+    rows.extend(asking.map(|thread| Row::Thread(thread.clone().into(), None)));
+    let mut pinned = false;
     let mut groups = Vec::new();
     let mut indices = HashMap::new();
     let (mut done, mut archived) = (Vec::new(), Vec::new());
@@ -45,7 +58,7 @@ pub(super) fn rows(threads: &[ThreadInfo], by_project: bool, shown: &HashSet<Fol
         } else if thread.done {
             done.push(thread);
         } else if thread.pinned {
-            if rows.is_empty() {
+            if !std::mem::replace(&mut pinned, true) {
                 rows.push(Row::Heading("Pinned".into()));
             }
             rows.push(Row::Thread(thread.clone().into(), None));

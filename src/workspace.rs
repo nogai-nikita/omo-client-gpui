@@ -57,7 +57,9 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
-        CheckForUpdates
+        CheckForUpdates,
+        AllowOnce,
+        Deny
     ]
 );
 
@@ -83,6 +85,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(bundle::shortcut!("shift-="), ZoomIn, None),
         KeyBinding::new(bundle::shortcut!("-"), ZoomOut, None),
         KeyBinding::new(bundle::shortcut!("0"), ZoomReset, None),
+        KeyBinding::new(bundle::shortcut!("shift-a"), AllowOnce, None),
+        KeyBinding::new(bundle::shortcut!("shift-d"), Deny, None),
         KeyBinding::new("escape", StopTurn, Some(CONTEXT)),
     ]);
 }
@@ -788,7 +792,11 @@ impl Workspace {
                 rows.push(Row::Heading("Drafts".into()));
                 rows.extend(self.drafts.iter().cloned().map(Row::Draft));
             }
-            rows.extend(groups::rows(&self.threads, self.by_project, &self.unfolded));
+            let asks = |thread: &ThreadInfo| {
+                self.status_of(&thread.session_id, cx) == Some("Needs an answer")
+            };
+            let (by_project, unfolded) = (self.by_project, &self.unfolded);
+            rows.extend(groups::rows(&self.threads, by_project, unfolded, asks));
             return rows;
         }
         let (named, others): (Vec<_>, Vec<_>) = self.threads.iter().partition(|thread| {
@@ -1311,6 +1319,16 @@ impl Render for Workspace {
                     thread.update(cx, |thread, cx| thread.escape(cx));
                 }
             }))
+            .on_action(cx.listener(|this, _: &AllowOnce, _, cx| {
+                if let Some(thread) = &this.current {
+                    thread.update(cx, |thread, cx| thread.decide("Allow once", cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Deny, _, cx| {
+                if let Some(thread) = &this.current {
+                    thread.update(cx, |thread, cx| thread.decide("Deny", cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &TogglePanel, window, cx| {
                 if let Some(thread) = &this.current {
                     thread.update(cx, |thread, cx| thread.toggle_panel(window, cx));
@@ -1568,22 +1586,28 @@ mod tests {
         threads[4].done = true;
         threads[5].done = true;
         threads[5].archived = true;
-        let labels = |unfolded: &[Fold]| {
-            groups::rows(&threads, true, &unfolded.iter().copied().collect())
-                .into_iter()
-                .map(|row| match row {
-                    Row::Heading(label) => label,
-                    Row::Thread(thread, _) => thread.session_id,
-                    Row::Fold(fold, count) => format!("{fold:?} {count}"),
-                    Row::Draft(_) => unreachable!("only the workspace adds drafts"),
-                })
-                .collect::<Vec<_>>()
+        let labels = |unfolded: &[Fold], asks: &str| {
+            let unfolded = unfolded.iter().copied().collect();
+            groups::rows(&threads, true, &unfolded, |thread| {
+                thread.session_id == asks
+            })
+            .into_iter()
+            .map(|row| match row {
+                Row::Heading(label) => label,
+                Row::Thread(thread, _) => thread.session_id,
+                Row::Fold(fold, count) => format!("{fold:?} {count}"),
+                Row::Draft(_) => unreachable!("only the workspace adds drafts"),
+            })
+            .collect::<Vec<_>>()
         };
         let top = ["Pinned", "d", "test", "a", "c", "other", "b"];
         let with = |rest: &[&'static str]| [&top[..], rest].concat();
-        assert_eq!(labels(&[]), with(&["Done 1", "Archived 1"]));
+        assert_eq!(labels(&[], ""), with(&["Done 1", "Archived 1"]));
         let all = with(&["Done 1", "e", "Archived 1", "f"]);
-        assert_eq!(labels(&[Fold::Done, Fold::Archived]), all);
+        assert_eq!(labels(&[Fold::Done, Fold::Archived], ""), all);
+        // A question comes first, also from a pinned or done thread.
+        let asking = ["Needs you", "e", "Pinned", "d"];
+        assert_eq!(labels(&[], "e")[..4], asking);
     }
 
     #[gpui_kit::test]

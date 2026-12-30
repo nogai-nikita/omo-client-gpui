@@ -91,6 +91,8 @@ pub(super) struct Dialog {
     pub(super) request: String,
     /// Belongs to a sign-in, and ends with it.
     pub(super) sign_in: bool,
+    /// What the agent wants to do. None if this isn't an approval.
+    pub(super) permission: Option<String>,
     /// Questions from the agent. They stay until someone answers, also after the turn.
     pub(super) questions: Vec<Question>,
     pub(super) title: SharedString,
@@ -1287,6 +1289,9 @@ impl Session {
             sign_in: self.signing_in.is_some()
                 && record["raisedBy"].is_string()
                 && record["toolCallId"].is_null(),
+            permission: record["permissionRequest"]["permission"]
+                .as_str()
+                .map(str::to_string),
             questions: questions.map(Question::new).collect(),
             typed: typed.then(|| text("prefill")),
             title: title.trim().to_string().into(),
@@ -1299,6 +1304,11 @@ impl Session {
     }
 
     pub(super) fn status(&self) -> Option<&'static str> {
+        self.work().or(self.paused.map(|_| "Paused"))
+    }
+
+    /// What the engine still does for the thread, or waits for.
+    pub(super) fn work(&self) -> Option<&'static str> {
         if !self.dialogs.is_empty() {
             Some("Needs an answer")
         } else if self.busy {
