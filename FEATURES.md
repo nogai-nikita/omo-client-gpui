@@ -11,9 +11,9 @@ Last reviewed: 2026-12-30, against omo 5.1.203 (engine 2026.12.29-3). The suppor
 | Must | 9 | 0 | 0 | 9 |
 | Should | 11 | 0 | 0 | 11 |
 | Can | 6 | 0 | 0 | 6 |
-| Nice to have | 0 | 0 | 7 | 7 |
+| Nice to have | 7 | 1 | 0 | 8 |
 
-Vellkite sends 53 of the engine's 147 commands. Don't treat that as a score: many of the others are in [Shouldn't support](#shouldnt-support).
+Vellkite sends 58 of the engine's 147 commands. Don't treat that as a score: many of the others are in [Shouldn't support](#shouldnt-support).
 
 **Categories**
 
@@ -51,6 +51,7 @@ Vellkite was ready for v1 when both of these were true.
 | 7 (done) | Follow threads with `subscribe_sessions`, and store titles and **Done** in the engine | Live thread status, Titles and **Done** | No |
 | 8 (done) | Close the gaps in the **Should** features: output of subagents and code, accounts and API keys, unconfirmed messages after quitting, images in the queue, archiving, and notifications for more threads | Safe resend, Queued messages, Live thread status, Titles, **Done**, and archive, Background work, Subagents, Goals, Accounts | No |
 | 9 (done) | Build the **Can** features: fork, edit in place, send later, "Always allow" rules, cancel retries and compaction, and extensions and MCP servers | All **Can** features | No |
+| 10 (done) | Build the **Nice to have** features: fast mode, branches, export, provider waits, job charts, HTML pages, file paths, and an early start for the prompt cache | All **Nice to have** features | No |
 
 ## Must support
 
@@ -87,7 +88,7 @@ Vellkite was ready for v1 when both of these were true.
 | Feature | Support | Engine names | Gaps |
 | --- | --- | --- | --- |
 | Fork a thread | Full | `fork`, `clone`, `get_fork_messages` | Uses `forkFrom` of `open_session` instead, because these commands would replace the open thread. |
-| Edit a message in place | Full | `edit_user_message`, `edit_assistant_message` | Your messages use `navigate_tree` and `prompt`, because no turn can start after `edit_user_message`. You can't go back to the replaced messages in Vellkite. In the terminal, use `/tree`. |
+| Edit a message in place | Full | `edit_user_message`, `edit_assistant_message` | Your messages use `navigate_tree` and `prompt`, because no turn can start after `edit_user_message`. To go back to the replaced messages, use the branch view. |
 | Send after the current turn | Full | `follow_up` | Uses `prompt` with `streamingBehavior`. |
 | Review "Always allow" rules | Full | `list_remembered_permissions`, `remove_remembered_permission` | Shows the rules of the thread's folder. |
 | Control retries and cancel compaction | Full | `abort_retry`, `set_auto_retry`, `abort_compaction` | `rpc.md` doesn't describe `abort_compaction`. Vellkite has no switch for automatic retries: `set_auto_retry` changes the settings of all of omo, and the engine doesn't report the current value. |
@@ -97,13 +98,14 @@ Vellkite was ready for v1 when both of these were true.
 
 | Feature | Support | Engine names | Gaps |
 | --- | --- | --- | --- |
-| Fast mode | None | `set_fast_mode`, `get_fast_mode`, `service_tier_changed` | |
-| Branch view | None | `get_tree`, `navigate_tree`, `set_label`, `abort_branch_summary` | |
-| Export a thread | None | `export_html`, `export_jsonl` | |
-| "Waiting for the provider" status | None | `provider_wait` | |
-| Job progress widgets and inline HTML pages | None | None: uses `job_widget_state` and `inline_html` | |
-| Open file paths from messages | None | `resolve_path` | |
-| Warm the prompt cache while you type | None | `record_user_activity` | |
+| Fast mode | Full | `set_fast_mode`, `get_fast_mode`, `service_tier_changed` | The button appears only for ChatGPT subscription models, because omo refuses the others. Reads the mode from `get_state`. Tested with a stand-in for the provider, not with a real subscription. |
+| Branch view | Full | `get_tree`, `navigate_tree`, `set_label`, `abort_branch_summary` | You can't name a branch, or have omo summarize the one that you leave. Reads the thread's file instead of `get_tree`, which nests one level for each message, too deep for Vellkite's JSON reader in long threads. |
+| Export a thread | Full | `export_html`, `export_jsonl` | |
+| "Waiting for the provider" status | Full | `provider_wait` | omo reports a wait after 15 seconds. |
+| Job progress charts | Full | None: uses `job_widget_state` | Shown only while the job runs. |
+| HTML pages from the agent | Partial | None: `inline_html` isn't declared | A button opens the page in your browser. Vellkite has no web view, so it can't show pages in the thread. |
+| Open file paths from messages | Full | `resolve_path` | |
+| Warm the prompt cache while you type | Full | `record_user_activity` | Has an effect only if omo keeps the prompt cache alive for the model. |
 
 ## Shouldn't support
 

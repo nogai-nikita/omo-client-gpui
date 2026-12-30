@@ -28,7 +28,8 @@ icon_assets!(
         Search,
         Target,
         Terminal,
-        Wrench
+        Wrench,
+        Zap
     ]
 );
 
@@ -64,6 +65,7 @@ pub fn look(tool: &str) -> (IconName, SharedString) {
         "memory" => (IconName::Bookmark, "Memory"),
         "ask_user_question" => (IconName::MessageCircleQuestionMark, "Question"),
         "web_search" => (IconName::Globe, "Web search"),
+        "show_html_page" => (IconName::Globe, "Page"),
         "webfetch" => (IconName::Globe, "Web page"),
         "grep" | "glob" => (IconName::Search, "Search"),
         "tool_search" => (IconName::Search, "Tool search"),

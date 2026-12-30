@@ -28,6 +28,7 @@ mod threads;
 mod tools;
 mod transcript;
 mod usage;
+mod widgets;
 mod workspace;
 
 use std::path::PathBuf;

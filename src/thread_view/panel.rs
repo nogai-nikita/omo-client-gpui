@@ -562,7 +562,8 @@ impl ThreadView {
                 let details = div()
                     .text_xs()
                     .text_color(if agent.failed { danger } else { muted })
-                    .child(agent.details.clone());
+                    .child(agent.details.clone())
+                    .children(self.render_widget(&agent.id, cx));
                 let stop = agent.running.then(|| {
                     Button::new(("stop-subagent", ix))
                         .small()
@@ -613,6 +614,7 @@ impl ThreadView {
                 let read = json!({"type": "eval_cells.peek", "cellId": job.id, "tailBytes": 65536});
                 self.output_button(("job-output", ix), &job.title, read, cx)
             });
+            let details = details.children(self.render_widget(&job.id, cx));
             entry(job.title.clone(), details).children(output).child(
                 Button::new(("stop-job", ix))
                     .small()
@@ -635,6 +637,77 @@ impl ThreadView {
                 .into_any_element()
         });
         Some(section("In the background", all, cx).child(rows))
+    }
+
+    /// How a job or subagent is doing, as omo reads it from the output.
+    fn render_widget(&self, id: &str, cx: &App) -> Option<Div> {
+        let widget = self.session.widgets.iter().find(|widget| widget.id == id)?;
+        let theme = cx.theme();
+        let bar = |size: f32| {
+            let full = div().h(px(4.)).w_full().bg(theme.muted);
+            full.child(div().h_full().w(relative(size)).bg(theme.link))
+        };
+        let pair = |label: &str, value: &str| {
+            h_flex()
+                .justify_between()
+                .gap_2()
+                .child(div().min_w_0().truncate().child(label.to_string()))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(theme.foreground)
+                        .child(value.to_string()),
+                )
+        };
+        let named = |label: &str| (!label.is_empty()).then(|| div().child(label.to_string()));
+        let line = |text: &str, color| {
+            let line = div().truncate().text_color(color).child(text.to_string());
+            (!text.is_empty()).then_some(line)
+        };
+        let blocks = widget.blocks.iter().map(|block| match block {
+            Block::Spark(label, values, last) => {
+                let bars = values.iter().map(|value| {
+                    // The smallest value stays visible.
+                    let height = relative(0.08 + value * 0.92);
+                    div().flex_1().h(height).bg(theme.link)
+                });
+                let chart = h_flex().h(px(24.)).items_end().gap(px(1.)).children(bars);
+                v_flex().gap_1().child(pair(label, last)).child(chart)
+            }
+            Block::Bars(label, bars) => {
+                let bars = bars.iter().map(|(name, size, value)| {
+                    v_flex().gap_1().child(pair(name, value)).child(bar(*size))
+                });
+                v_flex().gap_1().children(named(label)).children(bars)
+            }
+            Block::Stats(stats) => {
+                v_flex().children(stats.iter().map(|(label, value)| pair(label, value)))
+            }
+            Block::Grid(label, cells) => {
+                let cells = cells.iter().map(|(name, tone)| {
+                    let color = match tone {
+                        Tone::Good => theme.success,
+                        Tone::Bad => theme.danger,
+                        Tone::Warning => theme.warning,
+                        Tone::Neutral => theme.muted_foreground,
+                    };
+                    let dot = div().flex_none().size(px(6.)).rounded_full().bg(color);
+                    h_flex().gap_1().child(dot).child(name.clone())
+                });
+                let cells = h_flex().flex_wrap().gap_x_2().children(cells);
+                v_flex().gap_1().children(named(label)).child(cells)
+            }
+            Block::Text(text) => div().line_clamp(2).child(text.clone()),
+        });
+        Some(
+            v_flex()
+                .pt_1()
+                .gap_1()
+                .text_color(theme.muted_foreground)
+                .children(line(&widget.headline, theme.foreground))
+                .children(line(&widget.stage, theme.muted_foreground))
+                .children(blocks),
+        )
     }
 
     /// The MCP servers that need your attention.

@@ -56,8 +56,20 @@ pub(super) fn builder(
                 });
             })
         };
+        let export = |label: &'static str, format: Format| {
+            let (workspace, thread) = (workspace.clone(), thread.clone());
+            PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                workspace.update(cx, |this, cx| this.export(&thread, format, cx));
+            })
+        };
+        let (page, data) = (
+            export("Export as web page…", Format::Page),
+            export("Export as JSONL…", Format::Data),
+        );
         let (workspace, thread) = (workspace.clone(), thread.clone());
         menu.item(fork)
+            .item(page)
+            .item(data)
             .separator()
             .item(
                 PopupMenuItem::new(if done { "Reopen" } else { "Done" }).on_click(
@@ -68,6 +80,13 @@ pub(super) fn builder(
             )
             .item(archive)
     }
+}
+
+/// What omo can turn a thread into.
+#[derive(Clone, Copy)]
+enum Format {
+    Page,
+    Data,
 }
 
 fn rename_dialog(
@@ -111,6 +130,42 @@ fn rename_dialog(
 }
 
 impl Workspace {
+    /// Asks for a place, saves the thread there, and shows the file.
+    fn export(&mut self, thread: &ThreadInfo, format: Format, cx: &mut Context<Self>) {
+        let (command, ending) = match format {
+            Format::Page => ("export_html", "html"),
+            Format::Data => ("export_jsonl", "jsonl"),
+        };
+        let name = file_name(&thread.title);
+        let folder = std::env::home_dir().unwrap_or_default();
+        let chosen = cx.prompt_for_new_path(&folder, Some(&format!("{name}.{ending}")));
+        let config = config_of(thread);
+        cx.spawn(async move |this, cx| {
+            let exported = match chosen.await {
+                Ok(Ok(Some(path))) => {
+                    let command = json!({"type": command, "outputPath": path});
+                    let export = cx
+                        .background_spawn(async move { host::change(&config, command) })
+                        .await;
+                    export.map(|()| path)
+                }
+                Ok(Err(error)) => Err(error),
+                // You closed the dialog.
+                Ok(Ok(None)) | Err(_) => return,
+            };
+            // Fails only if the window closed meanwhile.
+            let _ = this.update(cx, |this, cx| match exported {
+                Ok(path) => cx.reveal_path(&path),
+                Err(error) => {
+                    let text = format!("Could not export the thread: {error:#}");
+                    this.notice = Some((text.into(), true));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn saved_title(
         &mut self,
         result: anyhow::Result<()>,
@@ -138,5 +193,25 @@ impl Workspace {
         } else {
             self.refresh(cx);
         }
+    }
+}
+
+/// A title without what file systems don't allow in names.
+fn file_name(title: &str) -> String {
+    let allowed = |c: char| !c.is_control() && !r#"/\:*?"<>|"#.contains(c);
+    let name = title.chars().map(|c| if allowed(c) { c } else { '-' });
+    let name: String = name.take(80).collect();
+    let name = name.trim_matches(['.', ' ']);
+    if name.is_empty() { "Thread" } else { name }.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_name;
+
+    #[test]
+    fn a_title_becomes_a_file_name() {
+        assert_eq!(file_name("Fix src/main.rs: why?"), "Fix src-main.rs- why-");
+        assert_eq!(file_name(" .. "), "Thread");
     }
 }

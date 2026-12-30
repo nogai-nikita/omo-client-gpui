@@ -3,9 +3,9 @@
 use super::*;
 use crate::{picture::Picture, workspace};
 use gpui_kit::{
-    ClipboardItem, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PinchEvent, Point, RenderOnce, ScrollEvent, anchored,
-    base::FocusTrapElement as _, deferred,
+    ClipboardItem, FocusHandle, KeyDownEvent, MouseDownEvent, MouseMoveEvent, PinchEvent, Point,
+    RenderOnce, ScrollEvent, anchored, base::FocusTrapElement as _, component::input::Position,
+    deferred,
 };
 
 pub(super) struct Inspector {
@@ -13,6 +13,8 @@ pub(super) struct Inspector {
     content: Content,
     /// What to ask the engine for the current output.
     source: Option<Value>,
+    /// The file that is shown.
+    file: Option<PathBuf>,
     notice: String,
 }
 
@@ -53,6 +55,7 @@ impl Inspector {
                 drag: None,
             }),
             source: None,
+            file: None,
             notice: String::new(),
         }
     }
@@ -69,8 +72,27 @@ impl Inspector {
             focus: cx.focus_handle(),
             content: Content::Output(title, state),
             source: None,
+            file: None,
             notice: String::new(),
         }
+    }
+
+    pub(super) fn of_file(mut self, file: PathBuf) -> Self {
+        self.file = Some(file);
+        self
+    }
+
+    /// Starts at this place of the text.
+    pub(super) fn scrolled_to(
+        self,
+        place: Position,
+        window: &mut Window,
+        cx: &mut Context<ThreadView>,
+    ) -> Self {
+        if let Content::Output(_, state) = &self.content {
+            state.update(cx, |state, cx| state.set_cursor_position(place, window, cx));
+        }
+        self
     }
 
     pub(super) fn refreshed_by(mut self, command: Value) -> Self {
@@ -578,6 +600,17 @@ impl ThreadView {
             }
         };
         bar = bar
+            .children(inspector.file.clone().map(|file| {
+                Button::new("reveal-file")
+                    .small()
+                    .ghost()
+                    .label(if cfg!(target_os = "macos") {
+                        "Show in Finder"
+                    } else {
+                        "Show in folder"
+                    })
+                    .on_click(move |_, _, cx| cx.reveal_path(&file))
+            }))
             .child(
                 div()
                     .ml_auto()

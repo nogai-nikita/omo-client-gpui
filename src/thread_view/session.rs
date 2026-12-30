@@ -41,6 +41,9 @@ pub(super) enum Request {
     CancelRetry,
     CancelCompaction,
     Surfaces,
+    FastMode,
+    /// Told the engine that you type.
+    Typing,
     Subagents,
     StopSubagent(String),
     Providers,
@@ -207,6 +210,14 @@ pub(super) struct Session {
     pub(super) busy: bool,
     /// How many updates wait for the thread to continue. None if it isn't paused.
     pub(super) paused: Option<u64>,
+    /// Since when the model's provider sends nothing.
+    pub(super) silent: Option<DateTime<Local>>,
+    /// The model answers sooner, for more of your limits.
+    pub(super) fast: bool,
+    /// The engine knows that you type, so it can prepare the first request.
+    pub(super) typed: bool,
+    /// What omo shows about the progress of jobs and subagents.
+    pub(super) widgets: Vec<Widget>,
     /// When the engine repeats a failed request, while it waits for that.
     pub(super) retry: Option<String>,
     /// Your last message must be sent again in its place.
@@ -274,6 +285,10 @@ impl Session {
             phase: Phase::Opening,
             busy: false,
             paused: None,
+            silent: None,
+            fast: false,
+            typed: false,
+            widgets: Vec::new(),
             retry: None,
             repeats: false,
             unsaved: false,
@@ -430,6 +445,15 @@ impl Session {
 
     pub(super) fn request_surfaces(&mut self) {
         self.request(json!({"type": "get_loaded_surfaces"}), Request::Surfaces);
+    }
+
+    /// Lets the engine warm the provider's cache while you write.
+    pub(super) fn report_typing(&mut self) {
+        if !self.typed && !self.busy && self.phase == Phase::Ready {
+            self.typed = true;
+            let command = json!({"type": "record_user_activity", "kind": "draft"});
+            self.request(command, Request::Typing);
+        }
     }
 
     pub(super) fn request_stats(&mut self) {
@@ -646,10 +670,17 @@ impl Session {
                 }
                 self.busy = false;
                 self.retry = None;
+                self.silent = None;
                 // Another app may have answered these.
                 self.dialogs
                     .retain(|dialog| !dialog.questions.is_empty() || dialog.sign_in);
             }
+            "provider_wait" => {
+                let since = record["silentSince"].as_i64();
+                let since = since.and_then(DateTime::from_timestamp_millis);
+                self.silent = since.map(|time| time.with_timezone(&Local));
+            }
+            "service_tier_changed" => self.fast = record["fastMode"] == true,
             "auto_retry_start" | "summarization_retry_scheduled" => self.show_retry(record),
             "auto_retry_end"
             | "summarization_retry_attempt_start"
@@ -707,6 +738,11 @@ impl Session {
             "extension_event" if record["name"] == "omo.task.updated" => {
                 let tasks = record["data"]["tasks"].as_array().into_iter().flatten();
                 subagents::update(&mut self.subagents, tasks);
+            }
+            "extension_event" if record["name"] == "job_widget_state" => {
+                if let Some(widgets) = widgets::widgets(&record["data"]) {
+                    self.widgets = widgets;
+                }
             }
             "extension_event" if record["name"] == "permission_preset_changed" => {
                 self.request_approval();
@@ -817,6 +853,10 @@ impl Session {
                     "Could not compact"
                 }
                 Request::Surfaces => "Could not list the extensions and MCP servers",
+                Request::FastMode => "Could not change fast mode",
+                // This omo can't prepare a request.
+                Request::Typing if is_unknown(record) => return,
+                Request::Typing => "Could not tell omo that you are typing",
                 Request::CancelRetry => "Could not cancel the retry",
                 Request::CancelCompaction => "Could not cancel compacting",
                 Request::Retry if record["errorCode"] == "leaf_not_assistant" => {
@@ -888,6 +928,7 @@ impl Session {
                 self.auto_compaction = data["autoCompactionEnabled"] != false;
                 self.show_model(&data["model"]);
                 self.show_thinking(&data["thinkingLevel"]);
+                self.fast = data["fastMode"] == true;
                 self.show_approval(data);
                 self.file = data["sessionFile"]
                     .as_str()
@@ -1034,6 +1075,8 @@ impl Session {
             Request::Delivery(sent) => self.receive_delivery(sent, record),
             Request::History | Request::Abort | Request::Resume | Request::SetModel => {}
             Request::Compact | Request::Retry | Request::CancelCompaction => {}
+            // An event tells the new mode.
+            Request::FastMode | Request::Typing => {}
             Request::CancelRetry => self.retry = None,
             Request::Surfaces => self.surfaces = Surfaces::new(data),
             Request::Unload => self.kept = true,
@@ -1285,6 +1328,8 @@ impl Session {
         self.engine = None;
         self.busy = false;
         self.paused = None;
+        self.silent = None;
+        self.widgets.clear();
         self.retry = None;
         self.trust = None;
         self.unsaved = false;
@@ -1416,6 +1461,43 @@ mod tests {
             assert_eq!(session.engine.is_none(), !again);
             assert_eq!(session.phase == Phase::Stopped, !again);
         }
+    }
+
+    #[test]
+    fn follows_the_provider_fast_mode_and_jobs() {
+        let (mut session, _sent) = session();
+        session.receive_record(&json!({"type": "agent_start"}));
+        session.receive_record(&json!({"type": "provider_wait", "silentSince": 1000}));
+        let since = session.silent.map(|since| since.timestamp_millis());
+        assert_eq!(since, Some(1000));
+        session.receive_record(&json!({"type": "provider_wait"}));
+        assert!(session.silent.is_none());
+
+        session.receive_record(&json!({"type": "service_tier_changed", "fastMode": true}));
+        assert!(session.fast);
+
+        let report = |jobs: Value, version: u8| {
+            json!({"type": "extension_event", "name": "job_widget_state",
+                "data": {"v": version, "jobs": jobs}})
+        };
+        session.receive_record(&report(json!([{"id": "bash_1", "view": {}}]), 1));
+        session.receive_record(&report(json!([]), 2));
+        assert_eq!(session.widgets.len(), 1);
+        session.receive_record(&report(json!([]), 1));
+        assert!(session.widgets.is_empty());
+    }
+
+    #[test]
+    fn reports_typing_once_and_not_during_a_turn() {
+        let (mut session, sent) = session();
+        session.busy = true;
+        session.report_typing();
+        assert!(sent.try_recv().is_err());
+        session.busy = false;
+        session.report_typing();
+        session.report_typing();
+        assert!(sent.try_recv().unwrap().contains("record_user_activity"));
+        assert!(sent.try_recv().is_err());
     }
 
     #[test]

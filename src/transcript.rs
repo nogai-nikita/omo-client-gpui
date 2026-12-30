@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -189,6 +190,8 @@ pub struct Details {
     pub sent_id: Option<String>,
     /// The id of the stored message.
     pub entry: Option<String>,
+    /// The file of an HTML page that the agent made for you.
+    pub page: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -342,6 +345,10 @@ impl Transcript {
             next = id(entry, "parentId");
         }
         let mut thread = Self::default();
+        if let Some(leaf) = leaf.filter(|_| branch.is_empty()) {
+            // The branch ends before all of these entries.
+            thread.items.push(Item::Older(leaf.into()));
+        }
         if branch
             .last()
             .is_some_and(|oldest| oldest["parentId"].is_string())
@@ -889,6 +896,7 @@ impl Transcript {
             .as_i64()
             .or(result["exitCode"].as_i64());
         let Item::Tool {
+            name,
             output,
             patch,
             images,
@@ -898,6 +906,10 @@ impl Transcript {
         else {
             return None;
         };
+        let page = result["details"]["path"].as_str().map(PathBuf::from);
+        info.page = page.filter(|page| {
+            name == "show_html_page" && page.extension().is_some_and(|kind| kind == "html")
+        });
         let text = text_of(result);
         *output = tail(&text);
         info.full_output = (*output != text).then(|| text.into());
@@ -941,7 +953,7 @@ fn readable(error: &str) -> String {
 }
 
 /// When an entry was stored, in milliseconds since 1970.
-fn stored_at(entry: &Value) -> i64 {
+pub fn stored_at(entry: &Value) -> i64 {
     let time = entry["timestamp"]
         .as_str()
         .and_then(|time| time.parse::<DateTime<Utc>>().ok());
@@ -978,6 +990,7 @@ fn summarize(args: &Value) -> String {
         "url",
         "objective",
         "task",
+        "title",
     ];
     let text = known
         .iter()
@@ -1142,6 +1155,22 @@ mod tests {
         thread.apply(&json!({"type": "tool_execution_end", "toolCallId": "t",
             "result": {"content": [], "details": list("completed")}, "isError": false}));
         assert_eq!(status(&thread), TaskStatus::Done);
+    }
+
+    #[test]
+    fn knows_the_file_of_a_page_that_the_agent_made() {
+        let page = |name: &str, path: &str| {
+            let mut thread = Transcript::default();
+            thread.apply(&json!({"type": "tool_execution_start", "toolCallId": "t",
+                "toolName": name, "args": {"title": "Demo"}}));
+            thread.apply(&json!({"type": "tool_execution_end", "toolCallId": "t",
+                "result": {"content": [], "details": {"path": path}}, "isError": false}));
+            thread.details(0).unwrap().page.clone()
+        };
+        let file = PathBuf::from("/tmp/demo.html");
+        assert_eq!(page("show_html_page", "/tmp/demo.html"), Some(file));
+        assert_eq!(page("show_html_page", "/tmp/demo.command"), None);
+        assert_eq!(page("write", "/tmp/demo.html"), None);
     }
 
     #[test]

@@ -2,7 +2,7 @@ use super::*;
 use crate::transcript::Stats;
 use chrono::{DateTime, Local};
 
-fn timestamp(at: Option<i64>) -> Option<String> {
+pub(super) fn timestamp(at: Option<i64>) -> Option<String> {
     let time = DateTime::from_timestamp_millis(at?)?.with_timezone(&Local);
     let format = if time.date_naive() == Local::now().date_naive() {
         "%H:%M"
@@ -313,6 +313,7 @@ mod tests {
         view.update(cx, |this, cx| {
             this.session.phase = Phase::Ready;
             this.session.engine = Some(engine);
+            this.session.typed = true;
             this.show(Transcript::from_entries(&stored, None), cx);
         });
 
@@ -354,6 +355,57 @@ mod tests {
                 Item::user("other"),
             ];
             assert_eq!(this.session.transcript.items(), shown);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn goes_on_from_another_branch(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (engine, sent) = Engine::recording();
+        let mut view = None;
+        cx.add_window(|window, cx| {
+            let thread = cx.new(|cx| ThreadView::new(window, cx));
+            view = Some(thread.clone());
+            Root::new(thread, window, cx)
+        });
+        let view = view.unwrap();
+        let next = || -> Value { serde_json::from_str(&sent.try_recv().unwrap()).unwrap() };
+        let answer = |request: &Value, data: Value, cx: &mut TestAppContext| {
+            let answer =
+                json!({"type": "response", "id": request["id"], "success": true, "data": data});
+            view.update(cx, |view, cx| {
+                view.receive(vec![EngineEvent::Record(answer)], cx);
+            });
+            cx.run_until_parked();
+        };
+        let old = [
+            entry("a", None, "user", "one"),
+            entry("b", Some("a"), "assistant", "first"),
+        ];
+        let new = [entry("c", None, "user", "other")];
+        view.update(cx, |this, cx| {
+            this.session.phase = Phase::Ready;
+            this.session.engine = Some(engine);
+            this.show(Transcript::from_entries(&new, None), cx);
+            this.open_branch("b".into(), cx);
+            assert!(!this.can_switch());
+        });
+        cx.run_until_parked();
+        let go = next();
+        assert_eq!(
+            (&go["entryId"], &go["intent"]),
+            (&json!("b"), &json!("resume"))
+        );
+        answer(&go, json!({"outcome": "navigated", "leafId": "b"}), cx);
+        // The latest entries don't reach back to the branch.
+        answer(&next(), json!({"entries": new, "leafId": "b"}), cx);
+        view.update(cx, |this, cx| {
+            assert_eq!(this.session.transcript.items(), [Item::Older("b".into())]);
+            let older = Transcript::from_entries(&old, Some("b")).into_items();
+            this.insert_older("b", Ok(older), HashMap::new(), cx);
+            let shown = [Item::user("one"), Item::Assistant("first".into())];
+            assert_eq!(this.session.transcript.items(), shown);
+            assert!(this.can_switch());
         });
     }
 

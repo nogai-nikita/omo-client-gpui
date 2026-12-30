@@ -740,6 +740,11 @@ pub fn preview(file: &Path) -> Result<Vec<Value>> {
     read_tail(file, PREVIEW_BYTES)
 }
 
+/// All entries of a session file, also those of its other branches.
+pub fn entries(file: &Path) -> Result<Vec<Value>> {
+    read_tail(file, u64::MAX)
+}
+
 /// The entries up to the one named `last`, as many as fit in `limit` bytes, and
 /// whether these reach back to the start of the file.
 pub fn older(file: &Path, last: &str, limit: usize) -> Result<(Vec<Value>, bool)> {

@@ -10,9 +10,10 @@ use std::{
 use anyhow::Result;
 use gpui_kit::{
     Anchor, AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, EventEmitter,
-    ExternalPaths, Focusable as _, Image, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathPromptOptions, Pixels, Rems, Render, Role, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, Window,
+    ExternalPaths, Focusable as _, Image, InteractiveElement as _, IntoElement, MouseButton,
+    MouseUpEvent, ParentElement as _, PathPromptOptions, Pixels, Rems, Render, Role, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
+    Subscription, Task, Window,
     assets::IconName,
     base::{StyledExt as _, TestSupportExt as _},
     component::{
@@ -53,11 +54,14 @@ use crate::{
     threads, tools,
     transcript::{Changed, Item, Sent, Task as Todo, TaskStatus, ToolStatus, Transcript},
     usage::{self, Level, Usage},
+    widgets::{self, Block, Tone, Widget},
 };
 
 mod activity;
+mod branches;
 mod find;
 mod inspector;
+mod links;
 mod models;
 mod panel;
 mod rules;
@@ -142,6 +146,13 @@ struct Revising {
     entry: String,
     /// The agent wrote it.
     reply: bool,
+}
+
+/// Why the thread doesn't go on from another message.
+struct Stuck {
+    /// It does, but could not be read.
+    moved: bool,
+    reason: String,
 }
 
 pub struct ThreadView {
@@ -270,6 +281,9 @@ impl ThreadView {
                 InputEvent::Change => {
                     this.picked = 0;
                     this.picker_scroll.scroll_to_item(0);
+                    if !this.input.read(cx).value().is_empty() {
+                        this.session.report_typing();
+                    }
                     cx.notify();
                 }
                 _ => {}
@@ -397,6 +411,7 @@ impl ThreadView {
     fn opened(&mut self, engine: Engine, stored: bool, cx: &mut Context<Self>) {
         self.session.engine = Some(engine);
         self.session.requests.clear();
+        self.session.typed = false;
         self.session.dialogs.clear();
         self.session
             .request(json!({"type": "get_state"}), Request::State);
@@ -1023,34 +1038,78 @@ impl ThreadView {
         } else {
             json!({"type": "navigate_tree", "entryId": revising.entry})
         };
-        let changed = self.session.ask(command);
+        let moving = self.move_to(command, cx);
         self.rewinding = cx.spawn_in(window, async move |this, cx| {
-            let answer = changed.recv().await.unwrap_or_default();
-            let moved = answer["success"] == true && answer["data"]["outcome"] != "cancelled";
-            // Fails only if the window closed meanwhile, here and below.
-            let history = if moved {
-                let read = json!({"type": "get_entries", "tail": 1000});
-                let Ok(history) = this.update(cx, |this, _| this.session.ask(read)) else {
-                    return;
-                };
-                history.recv().await.unwrap_or_default()
-            } else {
-                Value::Null
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                if history["success"] != true {
-                    let answer = if moved { &history } else { &answer };
-                    let reason = answer["error"].as_str().unwrap_or("omo didn't answer");
+            let result = moving.await;
+            // Fails only if the window closed meanwhile.
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(history) => {
+                    this.rewind(&history, cx);
+                    if !revising.reply {
+                        this.send(text, images, cx);
+                    }
+                }
+                Err(Stuck { moved, reason }) => {
                     this.notice(format!("Could not change the message: {reason}"), true, cx);
                     this.insert_prompt(&text, window, cx);
                     this.attachments.extend(images);
                     // The thread already ends before the message, so the text is a new one.
                     this.revising = (!moved).then_some(revising);
-                    return;
                 }
-                this.rewind(&history["data"], cx);
-                if !revising.reply {
-                    this.send(text, images, cx);
+            });
+        });
+        cx.notify();
+    }
+
+    /// Runs a command that lets the thread go on from another message, and reads the
+    /// thread as it is then.
+    fn move_to(&mut self, command: Value, cx: &mut Context<Self>) -> Task<Result<Value, Stuck>> {
+        let changed = self.session.ask(command);
+        cx.spawn(async move |this, cx| {
+            let stuck = |answer: &Value, moved| {
+                let reason = answer["error"].as_str().unwrap_or("omo didn't answer");
+                let reason = reason.to_string();
+                Stuck { moved, reason }
+            };
+            let answer = changed.recv().await.unwrap_or_default();
+            if answer["success"] != true || answer["data"]["outcome"] == "cancelled" {
+                return Err(stuck(&answer, false));
+            }
+            let read = json!({"type": "get_entries", "tail": 1000});
+            let history = this.update(cx, |this, _| this.session.ask(read));
+            let Ok(history) = history else {
+                return Err(stuck(&Value::Null, true));
+            };
+            let mut history = history.recv().await.unwrap_or_default();
+            if history["success"] != true {
+                return Err(stuck(&history, true));
+            }
+            Ok(history["data"].take())
+        })
+    }
+
+    /// Whether the thread can go on from another branch now.
+    fn can_switch(&self) -> bool {
+        self.session.phase == Phase::Ready
+            && !self.session.busy
+            && self.revising.is_none()
+            && self.rewinding.is_ready()
+    }
+
+    /// Goes on from the end of another branch.
+    fn open_branch(&mut self, tip: String, cx: &mut Context<Self>) {
+        if !self.can_switch() {
+            return;
+        }
+        let command = json!({"type": "navigate_tree", "entryId": tip, "intent": "resume"});
+        let moving = self.move_to(command, cx);
+        self.rewinding = cx.spawn(async move |this, cx| {
+            let result = moving.await;
+            // Fails only if the window closed meanwhile.
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(history) => this.rewind(&history, cx),
+                Err(Stuck { reason, .. }) => {
+                    this.notice(format!("Could not open the branch: {reason}"), true, cx);
                 }
             });
         });
@@ -1132,6 +1191,10 @@ impl ThreadView {
             "/compact" => self.compact(rest.trim(), cx),
             "/model" => self.open_models(window, cx),
             "/thinking" => self.open_thinking(window, cx),
+            "/tree" => {
+                let view = cx.entity();
+                window.defer(cx, move |window, cx| branches::open(view, window, cx));
+            }
             "/trust" => self.session.request_trust(true),
             // With more words, omo itself can do something.
             "/mcp" if rest.trim().is_empty() => {
@@ -1780,6 +1843,38 @@ impl ThreadView {
         );
     }
 
+    /// omo has fast mode only for models of a ChatGPT subscription, and remembers it for
+    /// each model.
+    fn render_fast(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.session.provider != "chatgpt-subscription" {
+            return None;
+        }
+        let fast = self.session.fast;
+        let tooltip = if fast {
+            "Fast mode is on for this model"
+        } else {
+            "Turn on fast mode for this model, in all threads"
+        };
+        let button = Button::new("fast-mode")
+            .ghost()
+            .small()
+            .icon(IconName::Zap)
+            .text_color(if fast {
+                cx.theme().warning
+            } else {
+                cx.theme().muted_foreground
+            })
+            .tooltip(tooltip)
+            .accessibility_label(tooltip)
+            .disabled(self.session.phase != Phase::Ready)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let command = json!({"type": "set_fast_mode", "enabled": !fast});
+                this.session.request(command, Request::FastMode);
+                cx.notify();
+            }));
+        Some(button)
+    }
+
     /// Changes this thread only. It counts from the agent's next request.
     fn set_approval(&mut self, mode: &'static str, cx: &mut Context<Self>) {
         let command = json!({"type": "set_permission_preset", "permissionPreset": mode});
@@ -2390,6 +2485,7 @@ impl ThreadView {
                         .when(!keyboard, |row| row.invisible().group_hover("reply", hover))
                         .child(button)
                 };
+                let view = cx.entity();
                 let done = !self.reveals.contains_key(&ix)
                     && !self.session.transcript.streaming().contains(&ix);
                 let copy = Clipboard::new(("copy", ix))
@@ -2403,9 +2499,20 @@ impl ThreadView {
                     .relative()
                     // Leaves room for the button, so it never covers text.
                     .pr(rems(3.))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                            if event.modifiers.secondary(cx) {
+                                this.open_named(ix, event, window, cx);
+                            }
+                        }),
+                    )
                     .child(
                         TextView::new(&state)
                             .selectable(true)
+                            .on_link_click(move |link, _, window, cx| {
+                                view.update(cx, |this, cx| this.open_link(link, window, cx));
+                            })
                             .stream_fade(!cx.reduce_motion())
                             .code_block_actions(move |code, _, _| {
                                 let copy = Clipboard::new("copy-code").tooltip("Copy the code");
@@ -2469,6 +2576,13 @@ impl ThreadView {
                 let preview = self.diffs.get(&ix).filter(|_| expanded);
                 let command = info.and_then(|info| info.command.as_deref());
                 let full = info.and_then(|info| info.full_output.clone());
+                let page = info.and_then(|info| info.page.clone()).map(|page| {
+                    Button::new(("open-page", ix))
+                        .outline()
+                        .small()
+                        .label("Open in browser")
+                        .on_click(move |_, _, cx| cx.open_with_system(&page))
+                });
                 row.py(px(3.))
                     .child(
                         step(("tool", ix), icon, name, expanded, cx)
@@ -2498,6 +2612,7 @@ impl ThreadView {
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
                             .test_support(),
                     )
+                    .children(page.map(|page| h_flex().py_1().child(page)))
                     .children((!images.is_empty()).then(|| self.thumbnails(ix, images, cx)))
                     .children(
                         command
@@ -2836,10 +2951,15 @@ impl Render for ThreadView {
             (None, true) => "Steer",
             (None, false) => "Send",
         };
-        let status = match (self.session.compacting, self.session.busy) {
-            (true, _) => "Compacting…",
-            (_, true) => "Working…",
-            _ => "",
+        let silent = self.session.silent.filter(|_| self.session.busy);
+        let status: SharedString = match (self.session.compacting, silent, self.session.busy) {
+            (true, ..) => "Compacting…".into(),
+            (_, Some(since), _) => {
+                let since = since.format("%H:%M:%S");
+                format!("No response since {since}").into()
+            }
+            (.., true) => "Working…".into(),
+            _ => "".into(),
         };
 
         let paste = view.clone();
@@ -3102,6 +3222,7 @@ impl Render for ThreadView {
                                                 (self.session.thinking_levels.len() > 1)
                                                     .then(|| self.render_thinking(compact, cx)),
                                             )
+                                            .children(self.render_fast(cx))
                                             .when(self.session.phase == Phase::Ready, |row| {
                                                 row.child(self.render_approval(cx))
                                             })
@@ -3110,9 +3231,12 @@ impl Render for ThreadView {
                                                 (!open && !fit.tight)
                                                     .then(|| self.render_context(compact, cx)),
                                             )
-                                            .when(!compact || self.session.compacting, |row| {
-                                                row.child(status)
-                                            })
+                                            .when(
+                                                !compact
+                                                    || self.session.compacting
+                                                    || silent.is_some(),
+                                                |row| row.child(status),
+                                            )
                                             .when(self.session.compacting, |row| {
                                                 row.child(
                                                     Button::new("cancel-compaction")
@@ -3904,6 +4028,7 @@ mod tests {
             assert!(view.read(cx).can_send(cx));
             assert_eq!(window.find("send").label(), Some("Send"));
         });
+        assert_eq!(next()["type"], "record_user_activity");
         act(&|window, cx| window.press("enter", cx));
         let prompt = next();
         assert_eq!(prompt["type"], "prompt");

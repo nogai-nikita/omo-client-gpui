@@ -85,8 +85,8 @@ pub(super) fn gallery(items: &[Item], ix: usize, open: &HashSet<usize>) -> Optio
 }
 
 pub(super) fn pinned(item: &Item) -> bool {
-    matches!(item, Item::Tool { status, images, .. }
-        if *status == ToolStatus::Failed || !images.is_empty())
+    matches!(item, Item::Tool { name, status, images, .. }
+        if *status == ToolStatus::Failed || !images.is_empty() || name == "show_html_page")
 }
 
 pub(super) fn rows(items: &[Item], open: &HashSet<usize>) -> Vec<Row> {

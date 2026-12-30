@@ -96,6 +96,8 @@ On macOS, allow notifications when prompted. When running from Cargo rather than
 
 Open the model picker to search by model or provider. Star a model to keep it in **Favorites**. Vellkite remembers the last four selections and lists favorites only once. Use the thinking menu to adjust the level for this thread. In very narrow layouts, look for the brain icon.
 
+For models of a ChatGPT subscription, the lightning button turns fast mode on or off. omo remembers your choice for the model, in all threads.
+
 | Control | What it does |
 | --- | --- |
 | Bookmark · **Prompts** | Save the current message as a reusable prompt, or insert a saved prompt at the cursor. |
@@ -121,6 +123,7 @@ When the agent finishes, the empty message box proposes what you may want to say
 | --- | --- |
 | `/model` | Choose a model. |
 | `/thinking` | Choose a thinking level. |
+| `/tree` | Go back to an earlier branch of the thread, from before you changed a message. |
 | `/trust` | Choose whether omo loads the skills and settings of this project. |
 | `/login` | Manage accounts and API keys. |
 | `/mcp` | Show the extensions and MCP servers that omo loaded. |
@@ -158,14 +161,19 @@ Select a thumbnail to inspect an image. Use ← and → to browse, scroll to zoo
 
 Hover over a reply or code block to copy it. Hover over your message to copy it, or to do one of the following:
 
-- **Edit** (the pencil) replaces the message and everything after it, and the agent answers the new text. Files that the agent changed stay as they are. omo keeps the replaced messages in the thread’s file. To go back to them, use `/tree` in the terminal version of omo.
+- **Edit** (the pencil) replaces the message and everything after it, and the agent answers the new text. Files that the agent changed stay as they are. omo keeps the replaced messages in the thread’s file. To go back to them, use `/tree`.
 - **Resend** sends the message again at the end of the thread.
 - **Fork** opens a copy of the thread that ends before the message, with its text in the message box. The original thread doesn’t change. To copy a whole thread, select **Fork** in the thread’s menu.
 
 To change what the agent said, hover over the line below its reply and select **Edit reply**. The agent continues from your text when you send the next message. Finish or clear your draft before you edit.
 
+To open a file that a reply names, select its link. If the path isn’t a link, hold ⌘ on macOS or Ctrl on Windows, and click it. Vellkite shows text files and images. Other files and folders appear in Finder or File Explorer. If the agent made an HTML page for you, **Open in browser** shows it.
+
+To save a thread as a file, open its menu and select **Export as web page…** or **Export as JSONL…**.
+
 ### Recover from problems
 
+- **The provider doesn’t respond:** after 15 seconds of silence, the message box shows since when. You can wait or select **Stop**.
 - **A model request fails:** omo may repeat it or switch to a fallback model. The thread shows when the next try starts and which model answers. To stop waiting, select **Cancel**. If the reply still fails, **Retry** asks for it again without repeating your message in the thread.
 - **The connection ends:** select **Reconnect**. If the engine didn’t confirm your last message, Vellkite asks whether the engine has it and sends it again only if it’s missing. If the engine can’t tell, Vellkite warns you, and you decide.
 - **Vellkite closes before the engine confirms a message:** open the thread again. If the engine didn’t get the message, it’s back in the message box, and Vellkite doesn’t send it by itself.
@@ -181,7 +189,7 @@ The right panel shows the working folder, Git branch, and changed file count. Th
 | **Goal** | Pause, resume, or clear the current goal. |
 | **To-do** | Follow open tasks and reveal completed ones. |
 | **Subagents** | Stop individual agents started by the main agent, or select **Output** to read what they wrote. |
-| **In the background** | Track commands and watches that keep a thread in **Waiting**. **Stop** ends one job. omo can’t end one of several commands alone, so **Ask to stop** sends the agent a request instead. **Stop all** ends all commands and running code. For running code, **Output** shows what it printed. |
+| **In the background** | Track commands and watches that keep a thread in **Waiting**. **Stop** ends one job. omo can’t end one of several commands alone, so **Ask to stop** sends the agent a request instead. **Stop all** ends all commands and running code. For running code, **Output** shows what it printed. If a command keeps printing numbers, omo draws charts of its progress. |
 | **MCP servers** | See which servers don’t work, and why. To see all of them, select **Show all**. |
 | **Limits used** | Check subscription usage across threads or select **Accounts** to sign in and manage accounts and API keys. |
 

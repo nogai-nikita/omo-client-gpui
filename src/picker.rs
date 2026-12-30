@@ -6,7 +6,7 @@ use serde_json::Value;
 const TERMINAL_ONLY: [&str; 6] = ["tui", "redraw", "keybindings", "history", "answer", "help"];
 
 /// The engine leaves these to its clients.
-const OWN: [(&str, &str); 5] = [
+const OWN: [(&str, &str); 6] = [
     (
         "/compact",
         "Compact the thread. You can add what the summary should keep.",
@@ -16,6 +16,10 @@ const OWN: [(&str, &str); 5] = [
     (
         "/thinking",
         "Change how much the model thinks in this thread",
+    ),
+    (
+        "/tree",
+        "Go back to an earlier branch of this thread, from before you changed a message",
     ),
     (
         "/trust",
@@ -113,6 +117,7 @@ mod tests {
                 "/login",
                 "/model",
                 "/thinking",
+                "/tree",
                 "/trust"
             ]
         );
