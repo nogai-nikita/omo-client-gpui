@@ -1,6 +1,6 @@
 # Feature registry
 
-This file lists what the omo engine offers over RPC, how much of it Vellkite supports, and what is planned. Use it to spot new engine features, measure support, and decide when Vellkite is ready for v1.
+This file lists what the omo engine offers over RPC, how much of it Vellkite supports, and what is planned. Use it to spot new engine features, measure support, and plan releases.
 
 Last reviewed: 2026-12-30, against omo 5.1.203 (engine 2026.12.29-3). The support levels come from reading the code and the engine's `rpc.md`, not from testing each feature in the app.
 
@@ -37,6 +37,8 @@ Vellkite was ready for v1 when both of these were true.
 - [x] **Approval mode** and **Safe resend** have full support (now 2 of 2).
 
 **Vellkite 1.0.0 meets the criteria.** The approval dialogs, the approval mode menu, and the paused and retry messages were also checked on screen, on macOS in dark mode.
+
+**Vellkite 2.0.0 adds steps 8 to 10 of the roadmap.** Every feature that Vellkite should or can support has full support, and so do 7 of the 8 **Nice to have** features.
 
 ## Roadmap
 

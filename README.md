@@ -6,7 +6,15 @@ A native desktop client for the [omo coding agent](https://github.com/code-yeong
 
 Vellkite is built with Rust and [GPUI](https://github.com/zed-industries/gpui). It runs on the `omo` you use in the terminal and is an independent project, not made or endorsed by the makers of omo.
 
-[Quick start](#quick-start) · [Install](#install-and-update) · [Workspace](#workspace) · [Approvals](#control-what-the-agent-may-do) · [Shortcuts](#keyboard-shortcuts) · [Engine](#engine-and-sessions) · [Features and roadmap](FEATURES.md)
+[What you can do](#what-you-can-do) · [Quick start](#quick-start) · [Install](#install-and-update) · [Workspace](#workspace) · [Approvals](#control-what-the-agent-may-do) · [Shortcuts](#keyboard-shortcuts) · [Engine](#engine-and-sessions) · [Features and roadmap](FEATURES.md) · [Releases](https://github.com/nogai-nikita/omo-client-gpui/releases)
+
+## What you can do
+
+- **Continue any thread.** See which threads are working, waiting, or need an answer, also if they run in a terminal or in the OmO app.
+- **Decide what the agent may do.** Choose an [approval mode](#control-what-the-agent-may-do) for each thread, and review what you always allowed.
+- **Steer the work.** Send a follow-up during a turn, or a message for when the agent is done.
+- **Try another way.** [Edit a message, fork the thread, or go back to an earlier branch](#review-the-agents-work).
+- **Follow what happens.** Review edits, subagents, background jobs, and usage in one window.
 
 ## Quick start
 
@@ -23,6 +31,8 @@ irm https://get.omo.dev/install.ps1 | iex
 ```sh
 curl -fsSL https://get.omo.dev/install.sh | bash
 ```
+
+Vellkite 2.0.0 was tested with omo 5.1.203. If your version is older, run `omo update`.
 
 You don’t need the OmO desktop app. If `omo` is missing but the app is installed, Vellkite uses the engine inside the app.
 
@@ -153,9 +163,9 @@ If a project brings its own skills, settings, or extensions, Vellkite asks wheth
 
 ### Review the agent’s work
 
-Each assistant turn starts with the kite logo. Progress updates use quieter text than final answers. Expand the timing line below a reply to see token usage, caching and speed when available. The view follows live work until a reply outgrows it, then stops with the start of the reply at the top. After that, it moves only when you do. **Jump to latest** returns to live output. If a new reply came in the meantime, the button reads **New reply** and goes to its start.
+Each assistant turn starts with the kite logo. Progress updates use quieter text than final answers. Expand the timing line below a reply to see token usage, caching, and speed when available. The view follows live work until a reply outgrows it, then stops with the start of the reply at the top. After that, it moves only when you do. **Jump to latest** returns to live output. If a new reply came in the meantime, the button reads **New reply** and goes to its start.
 
-Select a **step count** to expand the activity between replies. Failed steps and a compact image gallery stay visible when the group is closed. Select a step for its command, output or diff. **Open** shows the available text in a full-window viewer.
+Select a **step count** to expand the activity between replies. Failed steps, HTML pages, and a compact image gallery stay visible when the group is closed. Select a step for its command, output, or diff. **Open** shows the available text in a full-window viewer.
 
 Select a thumbnail to inspect an image. Use ← and → to browse, scroll to zoom, drag to pan, and press `0` to fit. The viewer also has **Copy** and **Save as…** controls. Press Escape to close it.
 
@@ -228,6 +238,13 @@ To move the window, drag the conversation header or an empty area at the top of 
 
 On macOS, the menu bar lists these actions too.
 
+These shortcuts work in a thread:
+
+| Action | Windows | macOS |
+| --- | --- | --- |
+| Send a message for when the agent is done | `Ctrl+Enter` | `⌘Enter` |
+| Open a path in a reply | `Ctrl`-click | `⌘`-click |
+
 In the composer, **Enter** sends, **Shift+Enter** inserts a line break, and **↑** recalls your last message when the box is empty. **Escape** dismisses an open menu or suggestion list; in the composer it can also stop the current turn. On a focused activity group or step, **Space** or **Enter** toggles details.
 
 ## Engine and sessions
@@ -267,7 +284,7 @@ Switching threads or quitting Vellkite leaves running turns, background commands
 
 ### Open a folder or fork a session
 
-From the repository root, pass a project folder after `--`. Add `--fork` with a session ID or path to work on a copy of an existing conversation. The folder defaults to the current directory when you fork without specifying one.
+From the repository root, pass a project folder after `--`. Add `--fork` with a session ID or path to work on a copy of an existing conversation, like **Fork** in a thread’s menu. The folder defaults to the current directory when you fork without specifying one.
 
 ```sh
 cargo run --release --locked -- ../my-project
@@ -285,3 +302,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
+
+## License
+
+Vellkite is available under the [MIT License](LICENSE).
