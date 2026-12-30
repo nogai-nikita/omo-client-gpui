@@ -1,6 +1,7 @@
 //! The window content: the thread list and the selected thread.
 
 mod groups;
+mod settings;
 mod thread_menu;
 
 use std::{
@@ -14,22 +15,22 @@ use gpui_kit::{
     Anchor, AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, Focusable as _,
     FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyBinding,
     ParentElement as _, PathPromptOptions, PromptLevel, Render, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification, Task,
-    UniformListScrollHandle, Window, actions,
+    StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification, Task, Window,
+    actions,
     assets::IconName,
     base::StyledExt as _,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _, TitleBar,
+        ActiveTheme as _, Disableable as _, Sizable as _, TitleBar, VirtualListScrollHandle,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp},
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
         tooltip::Tooltip,
-        v_flex,
+        v_flex, v_virtual_list,
     },
     div, img,
     prelude::FluentBuilder as _,
-    px, rems, uniform_list,
+    px, rems, size,
 };
 use serde_json::{Value, json};
 
@@ -59,7 +60,8 @@ actions!(
         ZoomReset,
         CheckForUpdates,
         AllowOnce,
-        Deny
+        Deny,
+        OpenSettings
     ]
 );
 
@@ -87,6 +89,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(bundle::shortcut!("0"), ZoomReset, None),
         KeyBinding::new(bundle::shortcut!("shift-a"), AllowOnce, None),
         KeyBinding::new(bundle::shortcut!("shift-d"), Deny, None),
+        KeyBinding::new(bundle::shortcut!(","), OpenSettings, None),
         KeyBinding::new("escape", StopTurn, Some(CONTEXT)),
     ]);
 }
@@ -120,6 +123,15 @@ enum Target {
 }
 
 impl Row {
+    /// In rem.
+    fn height(&self) -> f32 {
+        match self {
+            Self::Heading(_) => 2.,
+            Self::Fold(..) => 2.25,
+            Self::Draft(_) | Self::Thread(..) => 3.25,
+        }
+    }
+
     fn matches_target(&self, target: &Target) -> bool {
         match (self, target) {
             (Self::Thread(thread, _), Target::Thread(id)) => thread.session_id == *id,
@@ -145,7 +157,7 @@ pub struct Workspace {
     by_project: bool,
     search: Entity<InputState>,
     highlighted: Option<Target>,
-    list_scroll: UniformListScrollHandle,
+    list_scroll: VirtualListScrollHandle,
     /// Lines with the searched text, by session id. None while the search runs.
     found: Option<HashMap<String, String>>,
     _search: Task<()>,
@@ -163,6 +175,8 @@ pub struct Workspace {
     /// News about omo or a problem with saving, and whether it is an error.
     notice: Option<(SharedString, bool)>,
     updates: Updates,
+    /// What the last look for updates said.
+    update_news: Option<SharedString>,
     checking_updates: bool,
     /// The OmO app is older than its latest release.
     app_outdated: bool,
@@ -207,7 +221,7 @@ impl Workspace {
             found: None,
             _search: Task::ready(()),
             highlighted: None,
-            list_scroll: UniformListScrollHandle::new(),
+            list_scroll: VirtualListScrollHandle::new(),
             _search_events: cx.subscribe_in(&search, window, |this, _, event, window, cx| {
                 match event {
                     InputEvent::Change => this.search(cx),
@@ -228,6 +242,7 @@ impl Workspace {
                 (text.into(), true)
             }),
             updates: Updates::Never,
+            update_news: None,
             checking_updates: false,
             app_outdated: false,
             titled: HashSet::new(),
@@ -359,12 +374,13 @@ impl Workspace {
         if let Some(app) = app.as_ref().filter(|_| self.app_outdated) {
             self.app_outdated = false;
             self.notice = None;
+            self.update_news = None;
             cx.open_with_system(app);
             cx.notify();
             return;
         }
         self.checking_updates = true;
-        self.notice = Some(("Checking for omo updates…".into(), false));
+        self.tell_update("Checking for omo updates…", false);
         let in_app = app.is_some();
         let checking = cx.background_spawn(async move {
             match app {
@@ -378,19 +394,40 @@ impl Workspace {
             // Fails only if the window closed meanwhile.
             let _ = this.update(cx, |this, cx| {
                 this.checking_updates = false;
-                this.notice = match checked {
+                let (text, error): (SharedString, bool) = match checked {
                     Ok(change) => {
                         this.app_outdated = in_app && change.is_some();
                         let text = change.unwrap_or("omo is up to date.".into());
-                        Some((text.into(), false))
+                        (text.into(), false)
                     }
-                    Err(error) => Some((format!("Could not update omo: {error:#}").into(), true)),
+                    Err(error) => (format!("Could not update omo: {error:#}").into(), true),
                 };
+                this.tell_update(text, error);
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
+    }
+
+    fn tell_update(&mut self, text: impl Into<SharedString>, error: bool) {
+        let text = text.into();
+        self.update_news = Some(text.clone());
+        self.notice = Some((text, error));
+    }
+
+    /// The button that looks for updates, and what it does. None if this omo has to stay
+    /// as it is.
+    fn update_label(&self) -> Option<(&'static str, &'static str)> {
+        match self.updates {
+            Updates::Never => None,
+            Updates::App(_) if self.app_outdated => Some((
+                "Open OmO to update",
+                "The OmO app installs its own updates.",
+            )),
+            Updates::App(_) => Some(("Check now", "Looks for a new version of the OmO app.")),
+            Updates::Terminal => Some(("Check now", "Updates the omo that your terminal uses.")),
+        }
     }
 
     /// Lets a model title the thread once it has a goal or a few messages.
@@ -703,11 +740,16 @@ impl Workspace {
     }
 
     /// The connection of an open thread knows more, and earlier.
-    fn status_of(&self, id: &str, cx: &App) -> Option<&'static str> {
+    fn status_of(&self, thread: &ThreadInfo, cx: &App) -> Option<&'static str> {
+        let id = &thread.session_id;
         let view = self.views.get(id).map(|view| view.read(cx));
         match view.filter(|view| view.is_connected()) {
             Some(view) => view.status(),
-            None => self.live.get(id).copied(),
+            // No engine tells about a paused thread once nobody has it open.
+            None => {
+                let live = self.live.get(id).copied();
+                live.or(thread.paused.then_some("Paused"))
+            }
         }
     }
 
@@ -792,9 +834,7 @@ impl Workspace {
                 rows.push(Row::Heading("Drafts".into()));
                 rows.extend(self.drafts.iter().cloned().map(Row::Draft));
             }
-            let asks = |thread: &ThreadInfo| {
-                self.status_of(&thread.session_id, cx) == Some("Needs an answer")
-            };
+            let asks = |thread: &ThreadInfo| self.status_of(thread, cx) == Some("Needs an answer");
             let (by_project, unfolded) = (self.by_project, &self.unfolded);
             rows.extend(groups::rows(&self.threads, by_project, unfolded, asks));
             return rows;
@@ -1090,8 +1130,7 @@ impl Workspace {
             .border_color(gpui_kit::transparent_black())
             .hover(move |row| row.bg(hover))
             .when(highlighted, |row| row.border_color(ring))
-            .w_full()
-            .h(rems(3.25))
+            .size_full()
             .px_3()
             .cursor_pointer()
             .text_sm()
@@ -1119,7 +1158,7 @@ impl Workspace {
             theme.muted
         };
         let unread = self.unread.contains(&thread.session_id);
-        let status = self.status_of(&thread.session_id, cx);
+        let status = self.status_of(&thread, cx);
         let status = status.or(unread.then_some("Finished"));
         let color = match status {
             Some("Needs an answer") => theme.warning,
@@ -1267,7 +1306,20 @@ impl Render for Workspace {
             (true, Some(_)) if rows.is_empty() => Some("No threads match."),
             _ => None,
         };
-        let (count, rows) = (rows.len(), Rc::new(rows));
+        let rem = window.rem_size();
+        let heights = rows.iter().map(|row| size(px(0.), row.height() * rem));
+        let (heights, rows) = (Rc::new(heights.collect()), Rc::new(rows));
+        let settings = Button::new("settings")
+            .ghost()
+            .small()
+            .icon(IconName::Settings)
+            .accessibility_label("Settings")
+            .tooltip(if cfg!(target_os = "macos") {
+                "Settings (⌘,)"
+            } else {
+                "Settings (Ctrl+,)"
+            })
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx));
         h_flex()
             .size_full()
             .key_context(CONTEXT)
@@ -1318,6 +1370,9 @@ impl Render for Workspace {
                 if let Some(thread) = this.current.as_ref().filter(|_| !searching) {
                     thread.update(cx, |thread, cx| thread.escape(cx));
                 }
+            }))
+            .on_action(cx.listener(|_, _: &OpenSettings, window, cx| {
+                settings::open(cx.entity(), window, cx);
             }))
             .on_action(cx.listener(|this, _: &AllowOnce, _, cx| {
                 if let Some(thread) = &this.current {
@@ -1376,31 +1431,34 @@ impl Render for Workspace {
                                     .child(img(LOGO.clone()).size(rems(1.8)))
                                     .child(div().text_lg().font_semibold().child("Vellkite"))
                             }))
-                            .child(h_flex().when(self.current.is_some(), |actions| {
-                                actions
-                                    .child(
-                                        Button::new("focus-mode")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::Maximize)
-                                            .accessibility_label("Focus mode")
-                                            .tooltip("Hide both sidebars")
-                                            .on_click(|_, window, cx| {
-                                                window.dispatch_action(Box::new(FocusMode), cx)
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("hide-list")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::PanelLeftClose)
-                                            .accessibility_label("Hide threads")
-                                            .tooltip("Hide threads")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.set_list(false, window, cx)
-                                            })),
-                                    )
-                            })),
+                            .child(h_flex().child(settings).when(
+                                self.current.is_some(),
+                                |actions| {
+                                    actions
+                                        .child(
+                                            Button::new("focus-mode")
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::Maximize)
+                                                .accessibility_label("Focus mode")
+                                                .tooltip("Hide both sidebars")
+                                                .on_click(|_, window, cx| {
+                                                    window.dispatch_action(Box::new(FocusMode), cx)
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("hide-list")
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::PanelLeftClose)
+                                                .accessibility_label("Hide threads")
+                                                .tooltip("Hide threads")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.set_list(false, window, cx)
+                                                })),
+                                        )
+                                },
+                            )),
                     )
                     .child(div().px_2().pb_2().child(self.render_new_thread(cx)))
                     .child(
@@ -1471,40 +1529,17 @@ impl Render for Workspace {
                         let color = if error { danger } else { muted };
                         div().px_3().pb_2().text_xs().text_color(color).child(text)
                     }))
-                    .children((self.updates != Updates::Never).then(|| {
-                        let (label, tooltip) = match self.updates {
-                            Updates::App(_) if self.app_outdated => {
-                                ("Open OmO to update", "The OmO app installs its own updates")
-                            }
-                            Updates::App(_) => (
-                                "Check for omo updates",
-                                "Looks for a new version of the OmO app",
-                            ),
-                            _ => (
-                                "Check for omo updates",
-                                "Updates the omo that your terminal uses",
-                            ),
-                        };
-                        div().px_2().pb_2().child(
-                            Button::new("update-omo")
-                                .ghost()
-                                .small()
-                                .label(label)
-                                .tooltip(tooltip)
-                                .disabled(self.checking_updates)
-                                .on_click(cx.listener(|this, _, _, cx| this.update_omo(cx))),
-                        )
-                    }))
                     .children(
                         nothing.map(|text| {
                             div().px_3().pb_2().text_xs().text_color(muted).child(text)
                         }),
                     )
                     .child(
-                        uniform_list(
+                        v_virtual_list(
+                            cx.entity(),
                             "threads",
-                            count,
-                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            heights,
+                            move |this, range: std::ops::Range<usize>, _, cx| {
                                 let row = |ix: usize| {
                                     let highlighted = searching_focused
                                         && this
@@ -1513,8 +1548,10 @@ impl Render for Workspace {
                                             .is_some_and(|target| rows[ix].matches_target(target));
                                     match &rows[ix] {
                                         Row::Heading(text) => h_flex()
-                                            .h(rems(3.25))
+                                            .size_full()
+                                            .items_end()
                                             .px_3()
+                                            .pb_1()
                                             .text_xs()
                                             .font_family(cx.theme().mono_font_family.clone())
                                             .text_color(muted)
@@ -1540,7 +1577,7 @@ impl Render for Workspace {
                                     }
                                 };
                                 range.map(row).collect::<Vec<_>>()
-                            }),
+                            },
                         )
                         .track_scroll(&self.list_scroll)
                         .flex_1(),

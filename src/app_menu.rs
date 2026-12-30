@@ -37,6 +37,8 @@ fn menus() -> [Menu; 6] {
             MenuItem::action("About Vellkite", About),
             MenuItem::action("Check for omo Updates", workspace::CheckForUpdates),
             MenuItem::separator(),
+            MenuItem::action("Settings…", workspace::OpenSettings),
+            MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
             MenuItem::action("Hide Vellkite", Hide),

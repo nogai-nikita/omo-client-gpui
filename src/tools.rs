@@ -26,6 +26,7 @@ icon_assets!(
         Paperclip,
         Pencil,
         Search,
+        Settings,
         Target,
         Terminal,
         Wrench,
@@ -123,6 +124,7 @@ mod tests {
             IconName::PanelLeftClose,
             IconName::Calendar,
             IconName::Folder,
+            IconName::Settings,
         ]) {
             assert!(Icons.load(&icon.path()).unwrap().is_some(), "{icon:?}");
         }

@@ -34,7 +34,11 @@ pub struct Entry {
     pub description: String,
 }
 
-/// Reads the engine's list, in alphabetical order.
+/// Commands of the engine that Vellkite has buttons or a dialog for.
+const SUPPORTED: [&str; 2] = ["/goal", "/mcp"];
+
+/// Reads the engine's list. The commands that do something in Vellkite come first, and
+/// each part is in alphabetical order.
 pub fn entries(commands: &Value) -> Vec<Entry> {
     let commands = commands.as_array().into_iter().flatten();
     let entry = |command: &Value| {
@@ -55,7 +59,8 @@ pub fn entries(commands: &Value) -> Vec<Entry> {
         description: description.into(),
     });
     let mut entries: Vec<_> = commands.filter_map(entry).chain(own).collect();
-    entries.sort_by(|a, b| a.text.cmp(&b.text));
+    let ours = |text: &str| SUPPORTED.contains(&text) || OWN.iter().any(|(own, _)| *own == text);
+    entries.sort_by(|a, b| (!ours(&a.text), &a.text).cmp(&(!ours(&b.text), &b.text)));
     entries
 }
 
@@ -112,13 +117,13 @@ mod tests {
             find("/"),
             [
                 "/compact",
-                "/diff",
                 "/goal",
                 "/login",
                 "/model",
                 "/thinking",
                 "/tree",
-                "/trust"
+                "/trust",
+                "/diff"
             ]
         );
         assert_eq!(find("$"), ["$git", "$github", "$ulw-plan"]);
@@ -135,6 +140,7 @@ mod tests {
         ] {
             assert_eq!(find(typed), Vec::<String>::new(), "{typed}");
         }
-        assert_eq!(complete("use\n$gi", &entries[0]), "use\n$git ");
+        let git = entries.iter().find(|entry| entry.text == "$git").unwrap();
+        assert_eq!(complete("use\n$gi", git), "use\n$git ");
     }
 }

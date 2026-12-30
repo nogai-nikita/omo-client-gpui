@@ -65,7 +65,7 @@ Vellkite was ready for v1 when both of these were true.
 | Compaction | Full | `compact`, `set_auto_compaction`, `compaction_start`, `compaction_end` | |
 | Send and steer | Full | `prompt` | |
 | Stop and resume | Full | `abort`, `interrupt`, `resume_session` | A thread that omo stopped for starting too many turns on its own (`engineTurnCap`) isn't shown as paused. |
-| Approvals and questions | Full | `extension_ui_response`, `extension_ui_progress` | Permanent grants for project skills (`grant_select`) are declared but not tested with a real skill. Typing an answer doesn't extend a question's time limit. |
+| Approvals and questions | Full | `extension_ui_response`, `extension_ui_progress` | omo sends no preview of a file change, so Vellkite shows the lines from the arguments of the tool call. For a change that code makes, it says that omo didn't tell. Permanent grants for project skills (`grant_select`) are declared but not tested with a real skill. Typing an answer doesn't extend a question's time limit. |
 | Failures and recovery | Full | `continue_from_leaf`, `auto_retry_start`, `auto_retry_end`, `retry_fallback_applied`, `retry_fallback_exhausted`, `retry_fallback_unavailable`, `summarization_retry_scheduled`, `summarization_retry_attempt_start`, `summarization_retry_finished`, `transcript_write_failed`, `session_recovered`, `extension_error` | |
 | Project trust | Full | `get_project_trust`, `set_project_trust` | |
 

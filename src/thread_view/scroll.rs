@@ -754,7 +754,9 @@ impl TranscriptElement {
                 let body = view.render_turn_row(row, keyboard, cx);
                 view.highlight_match(row, body, cx)
             });
-            let item = div().w_full().max_w(READING_WIDTH).mx_auto().child(item);
+            // A row of the list has no parent that could center it.
+            let item = div().w_full().max_w(READING_WIDTH).child(item);
+            let item = div().w_full().flex().justify_center().child(item);
             RowElement {
                 child: item.into_any_element(),
                 probe: probe.clone(),

@@ -41,6 +41,8 @@ pub struct ThreadInfo {
     pub done: bool,
     /// Hidden from the list in omo.
     pub archived: bool,
+    /// Someone stopped it, and nobody continued it since.
+    pub paused: bool,
     /// When someone last marked it done or reopened it in omo or the OmO app.
     pub done_in_omo: i64,
     pub reopened_in_omo: i64,
@@ -96,6 +98,7 @@ impl ThreadInfo {
             None => {}
         }
         self.archived = session.archived;
+        self.paused = session.paused;
     }
 
     /// Uses the approval mode you chose here, unless the thread's mode in the OmO app
@@ -494,6 +497,7 @@ struct Session {
     /// Whether it is done, and since when.
     settled: Option<(bool, i64)>,
     archived: bool,
+    paused: bool,
 }
 
 impl Session {
@@ -513,7 +517,8 @@ impl Session {
         let wanted = start.starts_with(r#"{"type":"session"#)
             || start.starts_with(r#"{"type":"message"#) && start.contains(r#""role":"user""#)
             || start.starts_with(r#"{"type":"custom","customType":"session_settled""#)
-            || start.starts_with(r#"{"type":"custom","customType":"session_archived""#);
+            || start.starts_with(r#"{"type":"custom","customType":"session_archived""#)
+            || start.starts_with(r#"{"type":"custom","customType":"session-lifecycle""#);
         if !wanted {
             return;
         }
@@ -535,6 +540,11 @@ impl Session {
                 self.used = time.map_or(self.used, |time| time.timestamp());
             }
             // A copy has the marks of its original, which don't count for it.
+            Some("custom") if entry["customType"] == "session-lifecycle" => {
+                if entry["data"]["rootSessionId"] == *self.id {
+                    self.paused = entry["data"]["state"] == "paused";
+                }
+            }
             Some("custom") if entry["data"]["sessionId"] == *self.id => {
                 let data = &entry["data"];
                 if let Some(archived) = data["archived"].as_bool() {
@@ -852,6 +862,25 @@ mod tests {
             (unnamed, named),
             (vec![thread("Fix it")], vec![thread("Repair")])
         );
+    }
+
+    #[test]
+    fn a_thread_is_paused_until_its_own_state_changes() {
+        let mut session = Session::default();
+        session.add(br#"{"type":"session","id":"a","cwd":"/project"}"#);
+        let mut after = |id: &str, state: &str| {
+            let data = json!({"state": state, "rootSessionId": id});
+            // The engine writes the fields in this order.
+            let line =
+                format!(r#"{{"type":"custom","customType":"session-lifecycle","data":{data}}}"#);
+            session.add(line.as_bytes());
+            session.paused
+        };
+        assert!(!after("a", "running"));
+        assert!(after("a", "paused"));
+        // A copy has the states of its original.
+        assert!(after("original", "running"));
+        assert!(!after("a", "running"));
     }
 
     #[test]

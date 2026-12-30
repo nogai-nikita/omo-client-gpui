@@ -41,7 +41,7 @@ You don’t need the OmO desktop app. If `omo` is missing but the app is install
 | Windows x64 | Rust via `rustup` and [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++** |
 | macOS on Apple silicon or Intel | Rust via `rustup`. If you installed `rustup` with Homebrew, add `/opt/homebrew/opt/rustup/bin` (Apple silicon) or `/usr/local/opt/rustup/bin` (Intel) to your `PATH`. |
 
-> **Updating omo:** Select **Check for omo updates** in the thread list. This runs `omo update`, so it also updates the `omo` you use in the terminal. Vellkite never updates omo by itself. If you installed the `omo-ai` package from npm or Bun, it can be older than the version from the installer. In that case, Vellkite tells you to install omo from `get.omo.dev`.
+> **Updating omo:** Open **Settings** with the gear button, and select **Check now**. On macOS, **Check for omo Updates** in the app menu does the same. This runs `omo update`, so it also updates the `omo` you use in the terminal. Vellkite never updates omo by itself. If you installed the `omo-ai` package from npm or Bun, it can be older than the version from the installer. In that case, Vellkite tells you to install omo from `get.omo.dev`.
 
 To try Vellkite without installing it, run these commands in PowerShell or a macOS terminal:
 
@@ -97,14 +97,14 @@ The Graphite interface keeps the conversation in the center, threads on the left
 - **Automatic titles** replace the first message as the title after your third message, or as soon as the thread has a goal. A new goal brings a new title. Titles that you choose stay, here or in the terminal, and after **Reset title** the thread keeps its original title.
 - To bring a thread back, select **Reopen** or **Unarchive**, or send it a message. Done and archived threads are at the end of the list.
 - **Titles, Done, and archived threads are shared with omo.** Vellkite saves them in omo’s own files, and shows changes that you make in the terminal. If omo can’t save a title or **Done**, Vellkite tells you and keeps it for itself. Titles that you chose before Vellkite shared them stay local until you rename the thread again.
-- **Status** shows which threads are working, waiting, or need an answer, also if they run in a terminal or in another app. A new engine can take a few seconds to appear.
+- **Status** shows which threads are working, waiting, paused, or need an answer, also if they run in a terminal or in another app. Threads that need an answer are at the top, under **Needs you**. A new engine can take a few seconds to appear.
 - **Notifications** tell you when a thread that you aren’t looking at finishes or needs an answer, also if another app runs it. For threads in a terminal, look there. Select a notification to open the thread, or look for a bold title in the list. Notifications stop when you quit Vellkite.
 
 On macOS, allow notifications when prompted. When running from Cargo rather than the installed app, notifications may appear under **Script Editor** and won’t open the thread when clicked.
 
 ### Write a message
 
-Open the model picker to search by model or provider. Star a model to keep it in **Favorites**. Vellkite remembers the last four selections and lists favorites only once. Use the thinking menu to adjust the level for this thread. In very narrow layouts, look for the brain icon.
+Open the model picker to search by model or provider. Star a model to keep it in **Favorites**. Vellkite remembers the last four selections and lists favorites only once. Use the thinking menu to adjust the level for this thread. It has a brain icon, which is all that you see in very narrow layouts.
 
 For models of a ChatGPT subscription, the lightning button turns fast mode on or off. omo remembers your choice for the model, in all threads.
 
@@ -114,7 +114,7 @@ For models of a ChatGPT subscription, the lightning button turns fast mode on or
 | Paperclip · **Attach files** | Choose files. You can also paste images or drop files onto the window. |
 | Up arrow · **Send** | Send a message. During a running turn, **Steer** queues your follow-up for the working agent. |
 | **Later** | Send a message that the agent gets only when it’s done. Press ⌘Enter on macOS or Ctrl+Enter on Windows. |
-| **Stop** | Interrupt the current turn and pause the thread. Closing a preview or search with Escape does not interrupt the agent. |
+| **Stop** | Interrupt the current turn and pause the thread. The button stays in the corner of the message box while the agent works. Closing a preview or search with Escape does not interrupt the agent. |
 | **Resume** | Continue a paused thread without a new message. |
 
 Images can total up to **11 MiB per message** across PNG, JPEG, GIF, and WebP files. For other files and folders, Vellkite inserts a local path for the agent to read. You can keep typing while files load. **Cancel** stops pending reads and keeps completed attachments.
@@ -123,7 +123,7 @@ The agent gets a follow-up after its current step. Until then, the message waits
 
 While a thread is paused, background commands and goals can’t start the agent. Their updates wait, and the agent gets them when you send a message or select **Resume**.
 
-Type `$` to choose a skill or `/` at the start of a message to choose a command. Press Tab or Enter to accept a suggestion.
+Type `$` to choose a skill or `/` at the start of a message to choose a command. The commands that Vellkite has its own view for come first. Press Tab or Enter to accept a suggestion.
 
 When the agent finishes, the empty message box proposes what you may want to say next. Press Tab to use the proposal, or type your own message.
 
@@ -157,7 +157,7 @@ Permission rules in your omo settings can allow or refuse more than the mode doe
 
 Threads from the OmO app start with the mode you chose there. Other threads use your omo settings. Vellkite remembers the mode you select until you change the thread’s mode in the OmO app. A new mode doesn’t answer a question that’s already open.
 
-When the agent asks, Vellkite shows the file, command, or code, and what **Allow always** covers. For code, that can be all code in the project. To see or remove what you always allowed, open the approval mode menu and select **Always allowed in this project…**. **Deny** can also refuse other requests that are waiting. The question says so if it does. If omo waits only for a limited time, the question says until when. Vellkite hides passwords and keys that a tool asks for while you type them.
+When the agent asks, Vellkite shows the command or code, or the file and the lines that would change, and what **Allow always** covers. If omo doesn’t say what would change in a file, the question tells you. To answer from the keyboard, press ⌘⇧A or Ctrl+Shift+A for **Allow once**, or ⌘⇧D or Ctrl+Shift+D for **Deny**. The keys work once the question has been in view for half a second. Escape doesn’t stop the agent while it asks something. For code, that can be all code in the project. To see or remove what you always allowed, open the approval mode menu and select **Always allowed in this project…**. **Deny** can also refuse other requests that are waiting. The question says so if it does. If omo waits only for a limited time, the question says until when. Vellkite hides passwords and keys that a tool asks for while you type them.
 
 If a project brings its own skills, settings, or extensions, Vellkite asks whether you trust it. **Trust only projects you know**, because these files can run commands on your computer. Until you trust the project, omo skips or limits them. Your answer also applies to omo in the terminal. To change it, use `/trust`.
 
@@ -185,13 +185,13 @@ To save a thread as a file, open its menu and select **Export as web page…** o
 
 - **The provider doesn’t respond:** after 15 seconds of silence, the message box shows since when. You can wait or select **Stop**.
 - **A model request fails:** omo may repeat it or switch to a fallback model. The thread shows when the next try starts and which model answers. To stop waiting, select **Cancel**. If the reply still fails, **Retry** asks for it again without repeating your message in the thread.
-- **The connection ends:** select **Reconnect**. If the engine didn’t confirm your last message, Vellkite asks whether the engine has it and sends it again only if it’s missing. If the engine can’t tell, Vellkite warns you, and you decide.
+- **The connection ends:** the message box says why. Select **Details** for what omo reported, or **Reconnect** to try again. If the engine didn’t confirm your last message, Vellkite asks whether the engine has it and sends it again only if it’s missing. If the engine can’t tell, Vellkite warns you, and you decide.
 - **Vellkite closes before the engine confirms a message:** open the thread again. If the engine didn’t get the message, it’s back in the message box, and Vellkite doesn’t send it by itself.
 - **omo can’t save messages:** the thread warns you, for example if the disk is full.
 
 ### Monitor a project
 
-The right panel shows the working folder, Git branch, and changed file count. The sections below it reflect what’s happening in the thread:
+The right panel shows the working folder, Git branch, and changed file count. Select the count to see all changes since the last commit in one diff, including new files, whoever made them. The sections below it reflect what’s happening in the thread:
 
 | Section | What you can do |
 | --- | --- |
@@ -214,9 +214,13 @@ In the right panel, select **Accounts** > **Accounts and API keys…**, or use `
 - **Sign out** disconnects an account. Vellkite asks first.
 - **Add an API key…** saves a key in omo. If the provider rejects the key, Vellkite doesn’t save it. You can remove keys that omo saved, but not keys from `models.json` or environment variables.
 
+### Change settings
+
+The gear button above the thread list opens **Settings**, where you change the text size and look for updates of omo. For the open thread, you also find project trust, extensions and MCP servers, earlier branches, and accounts there. The commands `/trust`, `/mcp`, `/tree`, and `/login` open the same views.
+
 ### Adjust the layout
 
-Drag either sidebar’s inner edge to resize it, or double-click to reset its width. Vellkite remembers sidebar widths, visibility, and text size. **Focus** hides both sidebars temporarily; **Exit focus** restores the previous layout.
+Drag either sidebar’s inner edge to resize it, or double-click to reset its width. Vellkite remembers sidebar widths, visibility, and text size. To change the text size, use the shortcuts below or **Settings**. **Focus** hides both sidebars temporarily; **Exit focus** restores the previous layout.
 
 In small windows, the thread list collapses to a strip. Select the sidebar icon to expand it. Select the context percentage in the composer to open the right panel over the conversation.
 
@@ -234,6 +238,7 @@ To move the window, drag the conversation header or an empty area at the top of 
 | Toggle focus mode | `Ctrl+Shift+J` | `⌘⇧J` |
 | Increase / decrease text size (14–24 px) | `Ctrl+=` / `Ctrl+-` | `⌘=` / `⌘-` |
 | Reset text size to 18 px | `Ctrl+0` | `⌘0` |
+| Open settings | `Ctrl+,` | `⌘,` |
 | Quit | `Ctrl+Q` | `⌘Q` |
 
 On macOS, the menu bar lists these actions too.
@@ -244,8 +249,10 @@ These shortcuts work in a thread:
 | --- | --- | --- |
 | Send a message for when the agent is done | `Ctrl+Enter` | `⌘Enter` |
 | Open a path in a reply | `Ctrl`-click | `⌘`-click |
+| Allow once, when the agent asks | `Ctrl+Shift+A` | `⌘⇧A` |
+| Deny, when the agent asks | `Ctrl+Shift+D` | `⌘⇧D` |
 
-In the composer, **Enter** sends, **Shift+Enter** inserts a line break, and **↑** recalls your last message when the box is empty. **Escape** dismisses an open menu or suggestion list; in the composer it can also stop the current turn. On a focused activity group or step, **Space** or **Enter** toggles details.
+In the composer, **Enter** sends, **Shift+Enter** inserts a line break, and **↑** recalls your last message when the box is empty. **Escape** dismisses an open menu or suggestion list; in the composer it can also stop the current turn, unless the agent asks something. On a focused activity group or step, **Space** or **Enter** toggles details.
 
 ## Engine and sessions
 
@@ -254,7 +261,7 @@ In the composer, **Enter** sends, **Shift+Enter** inserts a line break, and **�
 Vellkite uses the `omo` on your `PATH`, the same one that your terminal runs. Two cases differ:
 
 - If you set `OMO_BIN`, Vellkite uses that executable instead.
-- If there’s no `omo` on your `PATH`, Vellkite uses the engine inside the OmO desktop app. On macOS, **Check for omo updates** then looks for a new version of the app, and **Open OmO to update** opens the app so it can install the version.
+- If there’s no `omo` on your `PATH`, Vellkite uses the engine inside the OmO desktop app. On macOS, **Check now** in **Settings** then looks for a new version of the app, and **Open OmO to update** opens the app so it can install the version.
 
 To use a specific build, set `OMO_BIN` to its absolute path:
 

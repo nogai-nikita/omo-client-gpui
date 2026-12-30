@@ -41,7 +41,7 @@ use crate::{
     accounts::{self, Account, Problem, Provider},
     attachments::{self, Attachment},
     background::{self, Job, Kind},
-    engine::{APPROVAL_MODES, Engine, EngineConfig, EngineEvent, Source},
+    engine::{self, APPROVAL_MODES, Engine, EngineConfig, EngineEvent, Source},
     folder::{self, Git},
     goal::{self, Goal},
     menu::Menu,
@@ -78,9 +78,12 @@ pub use scroll::Place;
 pub use session::ThreadEvent;
 use session::{Dialog, Model, Phase, Question, Queued, Request, Session};
 
-/// The most width that the messages and the message box take. They fill all but very
-/// wide windows, where lines would get too long to read.
-const READING_WIDTH: Pixels = px(1600.);
+/// The most width that the messages and the message box take. Lines get at most about
+/// 90 characters, because longer ones are hard to read.
+const READING_WIDTH: Rems = Rems(46.);
+
+/// From this width, the message box has room for the name of the Steer button.
+const ROOMY_WIDTH: f32 = 52.;
 
 /// Often enough to look continuous, because each bit also fades in.
 const REVEAL_INTERVAL: Duration = Duration::from_millis(30);
@@ -204,10 +207,10 @@ pub struct ThreadView {
     /// What git says about the thread's folder.
     git: Option<Git>,
     _git: Task<()>,
+    _changes: Task<()>,
     /// What a summary should keep.
     compact_input: Entity<TextareaState>,
     /// Holds the typed answer to the dialog named in `answering`.
-    _changes: Task<()>,
     answer_input: Entity<TextareaState>,
     /// The queued message that you change, as it was, and its new text.
     editing: Option<Queued>,
@@ -219,10 +222,14 @@ pub struct ThreadView {
     asked: Option<(String, Instant)>,
     /// When a key for approvals was last pressed.
     decided: Option<Instant>,
+    /// When the message box last sent something.
+    sent: Option<Instant>,
     /// The message box holds a new text for a message of the thread.
     revising: Option<Revising>,
     /// The engine takes the thread back to an earlier message.
     rewinding: Task<()>,
+    /// Shows what was said when the connection ended.
+    show_outage: bool,
     show_todos: bool,
     show_subagents: bool,
     show_goal: bool,
@@ -338,6 +345,7 @@ impl ThreadView {
             peeking: false,
             git: None,
             _git: Task::ready(()),
+            _changes: Task::ready(()),
             compact_input: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(1, 4)
@@ -345,14 +353,15 @@ impl ThreadView {
             }),
             answer_input,
             editing: None,
-            _changes: Task::ready(()),
             queue_input,
             secret_input,
             answering: None,
             asked: None,
             decided: None,
+            sent: None,
             revising: None,
             rewinding: Task::ready(()),
+            show_outage: false,
             show_todos: false,
             show_subagents: false,
             show_goal: false,
@@ -383,6 +392,8 @@ impl ThreadView {
             return;
         }
         self.session.phase = Phase::Opening;
+        self.session.outage = None;
+        self.show_outage = false;
         self.session.label = "Opening…".into();
         self.session.config = Some(config.clone());
         self.session.unlisted = !matches!(config.source, Source::Session { .. });
@@ -391,7 +402,10 @@ impl ThreadView {
                 Source::Session { id, .. } => self.session.restore_unconfirmed(folder, id),
                 _ => self.session.outbox = Some(folder),
             },
-            Err(error) => self.fail(format!("{error:#}"), cx),
+            Err(error) => {
+                let text = format!("Vellkite can't keep unsent messages safe: {error:#}");
+                self.notice(text, true, cx);
+            }
         }
         if let Source::Session { file, .. } = &config.source {
             self.session.file = Some(file.clone());
@@ -401,11 +415,17 @@ impl ThreadView {
                     self.session.last_model = threads::last_model(&entries);
                     self.session.preview = entries;
                 }
-                Err(error) => self.fail(format!("Could not read the thread: {error:#}"), cx),
+                Err(error) => {
+                    let text = "Vellkite can't read the file of this thread.";
+                    self.fail(text, format!("{error:#}"), cx);
+                }
             }
         }
         let stored = !matches!(config.source, Source::New);
-        let opening = cx.background_spawn(async move { Engine::open(&config) });
+        let opening = cx.background_spawn(async move {
+            let opened = Engine::open(&config);
+            opened.map_err(|error| (error, engine::is_missing(&config.program)))
+        });
         self._events = cx.spawn(async move |this, cx| {
             let events = match opening.await {
                 Ok((engine, events)) => {
@@ -415,9 +435,14 @@ impl ThreadView {
                     }
                     events
                 }
-                Err(error) => {
+                Err((error, missing)) => {
+                    let text = if missing {
+                        "Vellkite can't find omo. Install it from get.omo.dev, and then reconnect."
+                    } else {
+                        "omo couldn't open this thread."
+                    };
                     // Fails only if the window closed meanwhile.
-                    let _ = this.update(cx, |this, cx| this.fail(format!("{error:#}"), cx));
+                    let _ = this.update(cx, |this, cx| this.fail(text, format!("{error:#}"), cx));
                     return;
                 }
             };
@@ -437,6 +462,7 @@ impl ThreadView {
 
     fn opened(&mut self, engine: Engine, stored: bool, cx: &mut Context<Self>) {
         self.session.engine = Some(engine);
+        self.session.outage = None;
         self.session.requests.clear();
         self.session.typed = false;
         self.session.dialogs.clear();
@@ -631,13 +657,9 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn fail(&mut self, reason: String, cx: &mut Context<Self>) {
-        self.session.phase = Phase::Stopped;
-        self.session.label = "Not running".into();
-        self.change(cx, |this| {
-            this.session.transcript.push_notice(reason, true);
-            Vec::new()
-        });
+    fn fail(&mut self, text: &'static str, details: String, cx: &mut Context<Self>) {
+        self.session.fail(text, details);
+        cx.notify();
     }
 
     /// Leaves the thread. A running turn, background work, and questions stay with
@@ -1047,7 +1069,16 @@ impl ThreadView {
             return;
         }
         let images = std::mem::take(&mut self.attachments);
+        self.sent = Some(cx.background_executor().now());
         self.send_when(later, text, images, cx);
+    }
+
+    /// Stop is where Send was, so the second click of a double-click must not count.
+    fn click_stop(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if self.sent.is_none_or(|at| now.duration_since(at) >= UNREAD) {
+            self.stop(cx);
+        }
     }
 
     /// Takes the thread back to a message, and goes on from there with a new text. The
@@ -1212,7 +1243,12 @@ impl ThreadView {
     }
 
     /// Runs a command that the engine leaves to its clients. False if it's none.
-    fn run_own_command(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub fn run_own_command(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let (command, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         match command {
             "/compact" => self.compact(rest.trim(), cx),
@@ -1825,10 +1861,8 @@ impl ThreadView {
                     button
                         .icon(IconName::Brain)
                         .accessibility_label(format!("Thinking: {label}"))
-                } else if compact {
-                    button.label(label)
                 } else {
-                    button.label(format!("Thinking: {label}"))
+                    button.icon(IconName::Brain).label(label)
                 }
             })
             .disabled(self.session.phase != Phase::Ready);
@@ -1975,6 +2009,54 @@ impl ThreadView {
             self.session.request(command, Request::SetTrust);
         }
         cx.notify();
+    }
+
+    /// Why there is no connection, and how to get one.
+    fn render_outage(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.session.config.as_ref()?;
+        if self.session.phase != Phase::Stopped {
+            return None;
+        }
+        let outage = self.session.outage.as_ref();
+        let text = outage.map_or("Disconnected".into(), |outage| outage.text.clone());
+        let details = outage.map(|outage| &*outage.details);
+        let toggle = details.map(|_| {
+            Button::new("outage-details")
+                .small()
+                .ghost()
+                .label(if self.show_outage {
+                    "Hide details"
+                } else {
+                    "Details"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_outage = !this.show_outage;
+                    cx.notify();
+                }))
+        });
+        let reconnect = Button::new("reconnect")
+            .small()
+            .outline()
+            .label("Reconnect")
+            .on_click(cx.listener(|this, _, _, cx| this.reopen(cx)));
+        let details = details.filter(|_| self.show_outage);
+        Some(
+            v_flex()
+                .gap_2()
+                // Above the buttons, so that they stay in place. Messages in the thread
+                // count from the start.
+                .children(
+                    details
+                        .map(|details| self.output_block(usize::MAX, "Details", details, None, cx)),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().min_w_0().flex_1().child(text))
+                        .children(toggle)
+                        .child(reconnect),
+                ),
+        )
     }
 
     /// Asks whether to trust the project. An answer reloads the thread's skills and
@@ -3064,14 +3146,11 @@ impl Render for ThreadView {
             (None, false) => "Send",
         };
         let silent = self.session.silent.filter(|_| self.session.busy);
-        let status: SharedString = match (self.session.compacting, silent, self.session.busy) {
-            (true, ..) => "Compacting…".into(),
-            (_, Some(since), _) => {
-                let since = since.format("%H:%M:%S");
-                format!("No response since {since}").into()
-            }
-            (.., true) => "Working…".into(),
-            _ => "".into(),
+        // The Stop button says that the agent works.
+        let status = match (self.session.compacting, silent) {
+            (true, _) => Some("Compacting…".to_string()),
+            (_, Some(since)) => Some(format!("No response since {}", since.format("%H:%M:%S"))),
+            _ => None,
         };
 
         let paste = view.clone();
@@ -3106,7 +3185,13 @@ impl Render for ThreadView {
                 input.set_placeholder(placeholder, window, cx);
             });
         }
+        // Without the list, the window buttons of macOS reach into the conversation.
         let mac_inset = cfg!(target_os = "macos") && !layout.list_open(width);
+        let inset = if mac_inset {
+            80. - layout.left(width) * f32::from(layout.size)
+        } else {
+            0.
+        };
 
         let thread = v_flex()
             .flex_1()
@@ -3124,6 +3209,7 @@ impl Render for ThreadView {
             .child(self.conversation_bar(
                 chat_width,
                 !open || self.peeking || mac_inset,
+                inset,
                 layout.focus,
                 cx,
             ))
@@ -3160,18 +3246,7 @@ impl Render for ThreadView {
                     .pb_3()
                     .gap_2()
                     .when(fit.tight, |row| row.px_2().pb_1().gap_1())
-                    .children(
-                        (self.session.phase == Phase::Stopped && self.session.config.is_some())
-                            .then(|| {
-                                h_flex().justify_between().child("Disconnected").child(
-                                    Button::new("reconnect")
-                                        .small()
-                                        .outline()
-                                        .label("Reconnect")
-                                        .on_click(cx.listener(|this, _, _, cx| this.reopen(cx))),
-                                )
-                            }),
-                    )
+                    .children(self.render_outage(cx))
                     .children(self.render_accounts(cx))
                     .children(self.render_trust(cx))
                     .children(self.render_paused(cx))
@@ -3339,12 +3414,7 @@ impl Render for ThreadView {
                                                 (!open && !fit.tight)
                                                     .then(|| self.render_context(compact, cx)),
                                             )
-                                            .when(
-                                                !compact
-                                                    || self.session.compacting
-                                                    || silent.is_some(),
-                                                |row| row.child(status),
-                                            )
+                                            .children(status)
                                             .when(self.session.compacting, |row| {
                                                 row.child(
                                                     Button::new("cancel-compaction")
@@ -3367,17 +3437,6 @@ impl Render for ThreadView {
                                                 (!open && fit.tight)
                                                     .then(|| self.render_context(true, cx)),
                                             )
-                                            .when(self.session.busy, |row| {
-                                                row.child(
-                                                    Button::new("stop")
-                                                        .danger()
-                                                        .when(compact, |button| button.small())
-                                                        .label("Stop")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.stop(cx)
-                                                        })),
-                                                )
-                                            })
                                             .child(self.render_prompts(compact, cx))
                                             .child(
                                                 Button::new("attach")
@@ -3404,30 +3463,40 @@ impl Render for ThreadView {
                                                         this.submit(true, window, cx)
                                                     }))
                                             }))
-                                            .children((!self.session.busy || can_send).then(
-                                                || {
-                                                    Button::new("send")
-                                                        .primary()
+                                            .children((!self.session.busy || can_send).then(|| {
+                                                Button::new("send")
+                                                    .primary()
+                                                    .when(compact, |button| button.small())
+                                                    .icon(IconName::ArrowUp)
+                                                    .tooltip(if self.session.busy {
+                                                        "Steer the running agent (Enter)"
+                                                    } else {
+                                                        "Send (Enter)"
+                                                    })
+                                                    .accessibility_label(send_label)
+                                                    .when(
+                                                        self.session.busy
+                                                            && chat_width >= ROOMY_WIDTH,
+                                                        |button| button.label("Steer"),
+                                                    )
+                                                    .disabled(!can_send)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.submit(false, window, cx)
+                                                    }))
+                                            }))
+                                            // At the end, so that it stays in the corner whatever
+                                            // comes before it.
+                                            .when(self.session.busy, |row| {
+                                                row.child(
+                                                    Button::new("stop")
+                                                        .danger()
                                                         .when(compact, |button| button.small())
-                                                        .icon(IconName::ArrowUp)
-                                                        .tooltip(if self.session.busy {
-                                                            "Steer the running agent (Enter)"
-                                                        } else {
-                                                            "Send (Enter)"
-                                                        })
-                                                        .accessibility_label(send_label)
-                                                        .when(
-                                                            self.session.busy && !compact,
-                                                            |button| button.label("Steer"),
-                                                        )
-                                                        .disabled(!can_send)
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.submit(false, window, cx)
-                                                            },
-                                                        ))
-                                                },
-                                            )),
+                                                        .label("Stop")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.click_stop(cx)
+                                                        })),
+                                                )
+                                            }),
                                     ),
                             ),
                     ),
@@ -4212,6 +4281,10 @@ mod tests {
         act(&|window, cx| window.input("after that", cx));
         act(&|window, cx| window.click("send-later", cx));
         assert_eq!(next()["streamingBehavior"], "followUp");
+        // The second click of a double-click on Send lands on Stop.
+        act(&|window, cx| window.click("stop", cx));
+        assert!(sent.try_recv().is_err());
+        act(&|_, cx| view.update(cx, |view, _| view.sent = None));
         act(&|window, cx| window.click("stop", cx));
         let stop = next();
         assert_eq!(

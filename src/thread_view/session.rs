@@ -110,6 +110,13 @@ pub(super) struct Dialog {
     pub(super) choices: Vec<(SharedString, Value)>,
 }
 
+/// Why there is no connection.
+pub(super) struct Outage {
+    pub(super) text: SharedString,
+    /// What the engine or the system said.
+    pub(super) details: String,
+}
+
 /// A project with files that omo loads only if you trust it.
 pub(super) struct Trust {
     pub(super) cwd: String,
@@ -210,6 +217,8 @@ pub(super) struct Session {
     pub(super) label: SharedString,
     pub(super) phase: Phase,
     pub(super) busy: bool,
+    /// None while there is a connection, or one is being made.
+    pub(super) outage: Option<Outage>,
     /// How many updates wait for the thread to continue. None if it isn't paused.
     pub(super) paused: Option<u64>,
     /// Since when the model's provider sends nothing.
@@ -286,6 +295,7 @@ impl Session {
             label: "Starting…".into(),
             phase: Phase::Opening,
             busy: false,
+            outage: None,
             paused: None,
             silent: None,
             fast: false,
@@ -464,10 +474,14 @@ impl Session {
 
     pub(super) fn lose(&mut self, reason: &str) {
         self.disconnect();
+        self.fail("The connection to omo ended.", reason.into());
+    }
+
+    pub(super) fn fail(&mut self, text: &'static str, details: String) {
         self.phase = Phase::Stopped;
         self.label = "Not running".into();
-        let text = format!("Lost the engine ({reason}). Select Reconnect to try again.");
-        self.transcript.push_notice(text, true);
+        let text = text.into();
+        self.outage = Some(Outage { text, details });
     }
 
     pub(super) fn request(&mut self, command: Value, request: Request) {
@@ -759,13 +773,8 @@ impl Session {
                 Some("handoff_parked" | "idle_evicted" | "host_shutdown") => self.closed = true,
                 reason => {
                     self.disconnect();
-                    self.phase = Phase::Stopped;
-                    self.label = "Not running".into();
-                    let text = format!(
-                        "The engine closed the thread ({}).",
-                        reason.unwrap_or("no reason given")
-                    );
-                    self.transcript.push_notice(text, true);
+                    let reason = reason.unwrap_or("omo gave no reason.");
+                    self.fail("omo closed this thread.", reason.into());
                 }
             },
             "model_changed" => {

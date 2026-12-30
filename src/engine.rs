@@ -112,6 +112,12 @@ pub fn installed(program: &Path) -> PathBuf {
         .unwrap_or(program.into())
 }
 
+/// Whether there is neither an `omo` of the terminal nor one in the OmO app. This blocks.
+pub fn is_missing(program: &Path) -> bool {
+    let program = installed(program);
+    program == Path::new(TERMINAL_OMO) && !bundle::on_path(TERMINAL_OMO)
+}
+
 /// Any other path in `OMO_BIN` names a certain omo, which has to stay as it is.
 pub fn updates(program: &Path) -> Updates {
     if program == Path::new(TERMINAL_OMO) {
