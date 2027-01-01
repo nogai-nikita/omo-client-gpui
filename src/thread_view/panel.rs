@@ -9,6 +9,9 @@ use super::{inspector::Inspector, *};
 use crate::layout::{self, Side};
 
 /// Reserve space for window controls when no sidebar holds them.
+///
+/// Buttons in a title bar have to occlude it. Otherwise, Windows takes a press on them
+/// for the start of a window move, and they never get the click.
 pub fn window_bar(window: &Window, cx: &App) -> Option<impl IntoElement + use<>> {
     let layout = Layout::get(cx);
     let focus = layout.focus;
@@ -18,13 +21,15 @@ pub fn window_bar(window: &Window, cx: &App) -> Option<impl IntoElement + use<>>
                 .border_0()
                 .bg(cx.theme().background)
                 .children(focus.then(|| {
-                    Button::new("exit-focus")
-                        .ghost()
-                        .small()
-                        .label("Exit focus")
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(crate::workspace::FocusMode), cx)
-                        })
+                    div().occlude().child(
+                        Button::new("exit-focus")
+                            .ghost()
+                            .small()
+                            .label("Exit focus")
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(crate::workspace::FocusMode), cx)
+                            }),
+                    )
                 })),
         )
     })
@@ -267,13 +272,15 @@ impl ThreadView {
                     .child(name.unwrap_or("Thread".into())),
             )
             .child(
-                Button::new("hide-panel")
-                    .ghost()
-                    .small()
-                    .icon(IconName::PanelRightClose)
-                    .tooltip("Hide panel")
-                    .accessibility_label("Hide panel")
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_panel(window, cx))),
+                div().occlude().child(
+                    Button::new("hide-panel")
+                        .ghost()
+                        .small()
+                        .icon(IconName::PanelRightClose)
+                        .tooltip("Hide panel")
+                        .accessibility_label("Hide panel")
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_panel(window, cx))),
+                ),
             );
         v_flex().flex_none().child(title).children(git)
     }

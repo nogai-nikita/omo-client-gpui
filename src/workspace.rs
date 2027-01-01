@@ -1486,7 +1486,7 @@ impl Render for Workspace {
                                     .child(img(LOGO.clone()).size(rems(1.8)))
                                     .child(div().text_lg().font_semibold().child("Vellkite"))
                             }))
-                            .child(h_flex().child(settings).when(
+                            .child(h_flex().occlude().child(settings).when(
                                 self.current.is_some(),
                                 |actions| {
                                     actions

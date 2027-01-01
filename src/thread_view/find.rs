@@ -196,6 +196,7 @@ impl ThreadView {
             )
             .child(
                 h_flex()
+                    .occlude()
                     .flex_none()
                     .gap_1()
                     .pr_2()
