@@ -263,7 +263,7 @@ In the composer, **Enter** sends, **Shift+Enter** inserts a line break, and **�
 Vellkite uses the `omo` on your `PATH`, the same one that your terminal runs. Two cases differ:
 
 - If you set `OMO_BIN`, Vellkite uses that executable instead.
-- If there’s no `omo` on your `PATH`, Vellkite uses the engine inside the OmO desktop app. On macOS, **Check now** in **Settings** then looks for a new version of the app, and **Open OmO to update** opens the app so it can install the version.
+- If there’s no `omo` on your `PATH`, Vellkite uses the engine inside the OmO desktop app. **Check now** in **Settings** then looks for a new version of the app, and **Open OmO to update** opens the app so it can install the version.
 
 To use a specific build, set `OMO_BIN` to its absolute path:
 
@@ -280,7 +280,7 @@ cargo run --release --locked
 OMO_BIN=/path/to/omo cargo run --release --locked
 ```
 
-Vellkite doesn’t offer updates for that build, or for the engine bundled with OmO on Windows. If omo is updated while work is running, Vellkite keeps the active engine until that work ends. If the selected engine lacks a thread’s previous model, Vellkite tells you when it switches models.
+Vellkite doesn’t offer updates for that build. If omo is updated while work is running, Vellkite keeps the active engine until that work ends. If the selected engine lacks a thread’s previous model, Vellkite tells you when it switches models.
 
 ### Share threads with the OmO app
 

@@ -38,8 +38,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Where the OmO app for macOS looks for its updates.
-const APP_RELEASE: &str = "https://get.omo.dev/stable/latest-mac.yml";
+/// Where the OmO app looks for its updates.
+const APP_RELEASE: &str = if cfg!(windows) {
+    "https://get.omo.dev/stable/latest.yml"
+} else {
+    "https://get.omo.dev/stable/latest-mac.yml"
+};
 
 /// Names the newest version of the `omo` of the terminal.
 const TERMINAL_RELEASE: &str = "https://get.omo.dev/channels/latest";
@@ -280,11 +284,23 @@ fn updated(output: &str) -> Option<String> {
 
 /// The newest version of the OmO app if the one at this path is older. This blocks.
 pub fn newer_app(app: &Path) -> Result<Option<String>> {
-    let mut installed = bundle::command("/usr/bin/plutil");
-    installed
-        .args(["-extract", "CFBundleShortVersionString", "raw"])
-        .arg(app.join("Contents/Info.plist"));
-    let mut release = bundle::command("/usr/bin/curl");
+    let installed = if cfg!(windows) {
+        let mut version = bundle::command("powershell");
+        version.env("OMO_APP", app).args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-Item -LiteralPath $env:OMO_APP -ErrorAction Stop).VersionInfo.ProductVersion",
+        ]);
+        version
+    } else {
+        let mut version = bundle::command("/usr/bin/plutil");
+        version
+            .args(["-extract", "CFBundleShortVersionString", "raw"])
+            .arg(app.join("Contents/Info.plist"));
+        version
+    };
+    let mut release = bundle::command("curl");
     release.args(["-fsSL", APP_RELEASE]);
     newer(&checked(release)?, &checked(installed)?)
 }

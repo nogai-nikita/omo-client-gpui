@@ -15,9 +15,6 @@ use crate::{bundle, host};
 /// The `omo` of the terminal, found on PATH.
 const TERMINAL_OMO: &str = "omo";
 
-/// The OmO app on macOS.
-const OMO_APP: &str = "/Applications/OmO.app";
-
 /// How the omo that runs the threads gets updates.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Updates {
@@ -80,13 +77,23 @@ pub struct Engine {
     own: bool,
 }
 
+/// The folder of the OmO app. On macOS, that is the app itself.
+fn omo_app() -> Option<PathBuf> {
+    if cfg!(windows) {
+        let data = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        Some(data.join(r"Programs\omo"))
+    } else {
+        Some("/Applications/OmO.app".into())
+    }
+}
+
 /// Where the OmO app keeps its engine.
 fn bundled_omo() -> Option<PathBuf> {
+    let app = omo_app()?;
     if cfg!(windows) {
-        let programs = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs");
-        Some(programs.join(r"omo\resources\omo-runtime\win32-x64\omo.exe"))
+        Some(app.join(r"resources\omo-runtime\win32-x64\omo.exe"))
     } else {
-        let runtimes = Path::new(OMO_APP).join("Contents/Resources/omo-runtime");
+        let runtimes = app.join("Contents/Resources/omo-runtime");
         let runtime = if cfg!(target_arch = "x86_64") {
             "darwin-x64"
         } else {
@@ -121,11 +128,12 @@ pub fn is_missing(program: &Path) -> bool {
 /// Any other path in `OMO_BIN` names a certain omo, which has to stay as it is.
 pub fn updates(program: &Path) -> Updates {
     if program == Path::new(TERMINAL_OMO) {
-        Updates::Terminal
-    } else if program.starts_with(OMO_APP) {
-        Updates::App(OMO_APP.into())
-    } else {
-        Updates::Never
+        return Updates::Terminal;
+    }
+    match omo_app().filter(|app| program.starts_with(app)) {
+        Some(app) if cfg!(windows) => Updates::App(app.join("OmO.exe")),
+        Some(app) => Updates::App(app),
+        None => Updates::Never,
     }
 }
 
@@ -273,6 +281,17 @@ mod tests {
         })
         .unwrap();
         assert_eq!(records, [json!({"a": "x\u{2028}y"}), json!({"a": "z"})]);
+    }
+
+    #[test]
+    fn updates_the_engine_of_the_app_with_the_app() {
+        let bundled = bundled_omo().unwrap();
+        let Updates::App(app) = updates(&bundled) else {
+            panic!("the app's engine gets no updates");
+        };
+        assert!(app.starts_with(omo_app().unwrap()));
+        assert_eq!(updates(Path::new(TERMINAL_OMO)), Updates::Terminal);
+        assert_eq!(updates(Path::new("/opt/omo")), Updates::Never);
     }
 
     #[test]
